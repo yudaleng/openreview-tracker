@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.1.5] - 2026-12-17
+
+### Highlights / 核心更新
+- **Desktop Orphan Worker & Spurious Alert Hotfix / 桌面端孤儿进程与升级误报通知根治（P0）**：Fixed macOS and Windows desktop sidecar teardown during in-app auto-update, app quit, and forced exit via Unix process-group isolation + stdin EOF watchdog, Windows `CREATE_SUSPENDED` Job Object (`KILL_ON_JOB_CLOSE`), fail-closed legacy orphan handoff with strict process-creation verification, automatic sidecar recovery on failed update install, and single-instance enforcement via `tauri-plugin-single-instance`, eliminating legacy `v0.1.x` orphan worker ping-pong alerts.
+- **Byte-Compatible Timestamp Storage & Drift Suppression / 兼容旧版快照的时间戳分离与漂移去噪**：Decoupled OpenReview metadata timestamps (`cdate`/`tcdate`/`mdate`/`tmdate`) into a dedicated `note_timestamps` table while keeping `snapshots.body` byte-compatible with `v0.1.0–v0.1.3`, and updated semantic diffing to ignore volatile timestamp-only drift so real review updates still notify reliably while upgrade/sync cycles produce zero spurious alerts.
+- **Singleton Worker Lock, Outbox Arbitration & Crash-Recoverable Deletes / 单例锁、外发仲裁与崩溃可恢复永久删除**：Added an OS-backed worker singleton lock (`worker.lock`), cross-process monotonic outbox delivery leases + pre-transport revocation arbitration (`outbox_dispatch.lock`), crash-recoverable 2-phase permanent paper deletion (`pending_paper_deletes`), per-paper monotonic fetch generation & lifecycle barriers (`paper_sync_meta`), and safe legacy `v0.1.3`/`v0.1.4` outbox ownership migration with immutable `msg_id` CAS.
+
+---
+
 ## [0.1.4] - 2026-12-16
 
 ### Highlights / 核心更新
