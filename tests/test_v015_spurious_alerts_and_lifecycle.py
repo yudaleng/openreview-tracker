@@ -21,7 +21,7 @@ from app import feishu_worker as w
 from app import milestone_reminders as mr
 from app import platform_compat as pc
 from app import score_history as sh
-from app.monitor_web import Store, create_app
+from app.monitor_web import Store, Supervisor, create_app
 
 HEADERS = {"X-Monitor-Request": "1"}
 
@@ -320,7 +320,9 @@ class SnapshotCompatibilityAndSpuriousAlertTests(unittest.TestCase):
                     self.assertEqual(details["score_history"][0]["recorded_at"], 1700000010.0)
                     exp = client.get("/api/monitors/P7/export?lang=en", headers=hdr)
                     self.assertEqual(exp.status_code, 200)
-                    self.assertIn("Updated after rebuttal.", exp.json()["markdown"])
+                    md_text = exp.json()["markdown"]
+                    self.assertIn("Updated after rebuttal.", md_text)
+                    self.assertIn("2023-11-14 22:13 UTC", md_text)
 
     def test_state_details_archive_reminders_hydrate_timestamps_and_read_tx_prevents_torn_reads(self):
         """P1-8 regression: all snapshot readers see hydrated tmdate and hold a consistent SQLite read snapshot."""
@@ -942,6 +944,573 @@ while not Path({str(ready_file)!r}).exists() and time.monotonic() < deadline:
                 with patch.object(w.stop, "wait"):
                     w.deliver(db, sent.append, now=1061.0)
                 self.assertEqual(sent, ["retry-card"])
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_r2_p1_1_legacy_orphan_cleanup_escalates_sigkill_and_supervisor_defers_on_survivors(self):
+        """R2-P1-1: SIGTERM timeout escalates to SIGKILL with full re-verification; survivors defer Supervisor.start()."""
+        exe = "/Applications/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server"
+        entry = {
+            "pid": 43210,
+            "ppid": 1,
+            "start_time": "1700000000.123456",
+            "exe_path": exe,
+            "argv": [exe, "--subcommand", "worker"],
+            "env": {"MONITOR_SETTINGS_DIR": "/data/ort", "STATE_DB": "/data/ort/monitor.sqlite3"},
+        }
+
+        # 1) SIGTERM times out -> re-verifies -> escalates to SIGKILL -> exits cleanly.
+        signals_sent = []
+        wait_calls = iter([False, True])
+        with (
+            patch.object(pc, "_list_process_entries", return_value=[entry]),
+            patch.object(pc, "_reverify_posix_orphan", return_value=True) as reverify,
+            patch.object(pc.os, "kill", side_effect=lambda p, s: signals_sent.append((p, s))),
+            patch.object(pc, "_wait_posix_exit", side_effect=lambda *a, **kw: next(wait_calls)),
+            patch.object(pc.sys, "platform", "darwin"),
+        ):
+            res = pc.cleanup_legacy_orphan_workers(
+                target_data_dir="/data/ort",
+                target_state_db="/data/ort/monitor.sqlite3",
+                expected_exe=exe,
+                wait_timeout=0.05,
+                kill_wait_timeout=0.05,
+            )
+        self.assertIsInstance(res, pc.OrphanCleanupResult)
+        self.assertEqual(res.terminated_pids, [43210])
+        self.assertEqual(res.still_alive_pids, [])
+        self.assertFalse(res.has_survivors)
+        self.assertEqual(signals_sent, [(43210, pc.signal.SIGTERM), (43210, pc.signal.SIGKILL)])
+        self.assertEqual(reverify.call_count, 2)
+
+        # 2) If process survives both SIGTERM and SIGKILL, still_alive_pids reports it.
+        with (
+            patch.object(pc, "_list_process_entries", return_value=[entry]),
+            patch.object(pc, "_reverify_posix_orphan", return_value=True),
+            patch.object(pc.os, "kill"),
+            patch.object(pc, "_wait_posix_exit", return_value=False),
+            patch.object(pc.sys, "platform", "darwin"),
+        ):
+            res_stuck = pc.cleanup_legacy_orphan_workers(
+                target_data_dir="/data/ort",
+                target_state_db="/data/ort/monitor.sqlite3",
+                expected_exe=exe,
+                wait_timeout=0.05,
+                kill_wait_timeout=0.05,
+            )
+        self.assertEqual(res_stuck.terminated_pids, [])
+        self.assertEqual(res_stuck.still_alive_pids, [43210])
+        self.assertTrue(res_stuck.has_survivors)
+
+        # 3) Full pre-signal re-verification rejects PID reuse (changed start_time or wrong DB dir).
+        reused_entry = {**entry, "start_time": "1700009999.000000"}
+        foreign_entry = {
+            **entry,
+            "env": {"MONITOR_SETTINGS_DIR": "/other/ort", "STATE_DB": "/other/ort/monitor.sqlite3"},
+        }
+        with patch.object(pc.sys, "platform", "darwin"):
+            with patch.object(pc, "_read_macos_proc_entry", return_value=reused_entry):
+                self.assertFalse(
+                    pc._reverify_posix_orphan(
+                        entry,
+                        target_data_dir="/data/ort",
+                        target_state_db="/data/ort/monitor.sqlite3",
+                        expected_exe=exe,
+                    )
+                )
+            with patch.object(pc, "_read_macos_proc_entry", return_value=foreign_entry):
+                self.assertFalse(
+                    pc._reverify_posix_orphan(
+                        entry,
+                        target_data_dir="/data/ort",
+                        target_state_db="/data/ort/monitor.sqlite3",
+                        expected_exe=exe,
+                    )
+                )
+
+        # 4) Supervisor.start() MUST defer spawning a competing worker while still_alive_pids is non-empty,
+        #    then proceed cleanly once the legacy orphan exits on the next check.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            with store.lock:
+                store.data["enabled"] = True
+                store.data["config"] = {"papers": ["P1"], "accounts": {}}
+                store.save()
+            sup = Supervisor(store)
+            with (
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": "tok-123"}, clear=False),
+                patch.object(sys, "frozen", True, create=True),
+                patch(
+                    "app.monitor_web.cleanup_legacy_orphan_workers",
+                    side_effect=[
+                        pc.OrphanCleanupResult(terminated_pids=[], still_alive_pids=[43210]),
+                        pc.OrphanCleanupResult(terminated_pids=[43210], still_alive_pids=[]),
+                    ],
+                ),
+                patch("app.monitor_web.subprocess.Popen") as popen_mock,
+            ):
+                started_first = sup.start()
+                self.assertFalse(started_first)
+                self.assertIsNone(sup.process)
+                popen_mock.assert_not_called()
+                self.assertTrue(sup._deferred_for_legacy_orphan)
+                self.assertTrue(any("43210" in line for line in sup.logs))
+
+                fake_proc = popen_mock.return_value
+                fake_proc.stdout = iter([])
+                fake_proc.poll.return_value = None
+                started_second = sup.start()
+                self.assertTrue(started_second)
+                popen_mock.assert_called_once()
+                self.assertFalse(sup._deferred_for_legacy_orphan)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group EOF cleanup test")
+    def test_r2_p1_2_eof_shutdown_reaps_inflight_subprocesses_and_process_group_without_orphans(self):
+        """R2-P1-2: Desktop stdin EOF reaps in-flight check-paper subprocesses and SIGTERM-ignoring group survivors."""
+        repo_backend = str(Path(__file__).resolve().parent.parent / "backend")
+        env = os.environ.copy()
+        env["PYTHONPATH"] = repo_backend
+
+        # Part A: In-flight tracked subprocess (simulating check-paper) is immediately reaped on EOF.
+        with tempfile.TemporaryDirectory() as tmp:
+            child_pid_file = Path(tmp) / "inflight.pid"
+            ready_file = Path(tmp) / "sidecar.ready"
+            sidecar_code = f"""
+import os, sys, threading, time
+from pathlib import Path
+from app import desktop_entry, monitor_web
+
+class FakeServer:
+    should_exit = False
+
+server = FakeServer()
+desktop_entry._start_parent_pipe_watchdog(
+    server,
+    on_shutdown=lambda: monitor_web.terminate_active_subprocesses(grace=1.0),
+    on_force_shutdown=lambda: monitor_web.terminate_active_subprocesses(grace=0.3),
+    hard_exit_seconds=3.0,
+)
+
+def run_inflight():
+    child_code = (
+        "import os, time; from pathlib import Path; "
+        f"Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    try:
+        monitor_web._run_tracked_subprocess([sys.executable, "-c", child_code], env=os.environ.copy(), timeout=30, text=True)
+    except Exception:
+        pass
+
+t = threading.Thread(target=run_inflight, daemon=True)
+t.start()
+deadline = time.monotonic() + 8.0
+while not Path({str(child_pid_file)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+Path({str(ready_file)!r}).write_text("ready")
+while not server.should_exit:
+    time.sleep(0.05)
+t.join(timeout=3.0)
+"""
+            proc = subprocess.Popen(
+                [sys.executable, "-c", sidecar_code],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                process_group=0,
+            )
+            child_pid = None
+            try:
+                deadline = time.monotonic() + 10.0
+                while not ready_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready_file.exists(), "sidecar fixture did not become ready")
+                child_pid = int(child_pid_file.read_text().strip())
+                self.assertTrue(pc.is_process_alive(child_pid))
+
+                # Simulate desktop SIGKILL by closing sidecar stdin pipe write end.
+                proc.stdin.close()
+                rc = proc.wait(timeout=8.0)
+                self.assertEqual(rc, 0)
+
+                gone = False
+                end = time.monotonic() + 5.0
+                while time.monotonic() < end:
+                    if not pc.is_process_alive(child_pid):
+                        gone = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(gone, f"in-flight child PID {child_pid} survived EOF shutdown as an orphan")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                if child_pid and pc.is_process_alive(child_pid):
+                    try:
+                        os.kill(child_pid, pc.signal.SIGKILL)
+                    except OSError:
+                        pass
+
+        # Part B: Hard-exit POSIX process-group fallback kills untracked SIGTERM-ignoring grandchildren too.
+        with tempfile.TemporaryDirectory() as tmp:
+            grandchild_pid_file = Path(tmp) / "grandchild.pid"
+            ready_file = Path(tmp) / "hard.ready"
+            hard_code = f"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+from app import desktop_entry
+
+signal.signal(signal.SIGTERM, lambda *_: None)
+
+class StuckServer:
+    should_exit = False
+
+gc = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import os, signal, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"Path({str(grandchild_pid_file)!r}).write_text(str(os.getpid())); "
+        "time.sleep(30)",
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+deadline = time.monotonic() + 8.0
+while not Path({str(grandchild_pid_file)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+
+desktop_entry._start_parent_pipe_watchdog(StuckServer(), hard_exit_seconds=0.4)
+Path({str(ready_file)!r}).write_text("ready")
+time.sleep(30)
+"""
+            proc2 = subprocess.Popen(
+                [sys.executable, "-c", hard_code],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                process_group=0,
+            )
+            gc_pid = None
+            try:
+                deadline = time.monotonic() + 10.0
+                while not ready_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready_file.exists(), "hard-exit fixture did not become ready")
+                gc_pid = int(grandchild_pid_file.read_text().strip())
+                self.assertTrue(pc.is_process_alive(gc_pid))
+
+                proc2.stdin.close()
+                proc2.wait(timeout=8.0)
+
+                gc_gone = False
+                end = time.monotonic() + 5.0
+                while time.monotonic() < end:
+                    if not pc.is_process_alive(gc_pid):
+                        gc_gone = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(gc_gone, f"SIGTERM-ignoring grandchild PID {gc_pid} survived EOF hard-exit")
+            finally:
+                if proc2.poll() is None:
+                    proc2.kill()
+                    proc2.wait(timeout=2)
+                if proc2.stderr is not None:
+                    proc2.stderr.close()
+                if gc_pid and pc.is_process_alive(gc_pid):
+                    try:
+                        os.kill(gc_pid, pc.signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    def test_r2_p1_3_observe_atomic_begin_immediate_blocks_stale_overwrite_and_duplicate_alerts(self):
+        """R2-P1-3: Late score-8 observation cannot stamp old time onto score-9; concurrent 9->10 emits 1 alert & 1 history."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "observe_race.sqlite3")
+            conn_a = w.connect(db_path)
+            conn_b = w.connect(db_path)
+            try:
+                def _snap(score: int, tmdate_ms: int):
+                    return {
+                        "P3": {
+                            "id": "P3",
+                            "content": {"title": {"value": "Race Paper"}, "venue": {"value": "ICLR 2026"}},
+                        },
+                        "R1": {
+                            "id": "R1",
+                            "replyto": "P3",
+                            "tcdate": 1700000001000,
+                            "tmdate": tmdate_ms,
+                            "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                            "signatures": ["ICLR.cc/2026/Conference/Reviewer_A1"],
+                            "content": {"rating": {"value": f"{score}: score {score}"}, "summary": {"value": f"v{score}"}},
+                        },
+                    }
+
+                w.observe(conn_a, "P3", _snap(8, 1700000010000), silent=True)
+
+                # Interleaving 1: conn_b holds BEGIN IMMEDIATE and commits rating 9 @ 1700000040000
+                # while conn_a is concurrently attempting a late timestamp-only observation of rating 8 @ 1700000030000.
+                snap_8_late = _snap(8, 1700000030000)
+                snap_9_new = _snap(9, 1700000040000)
+
+                conn_b.execute("BEGIN IMMEDIATE")
+                res_b = w.observe(conn_b, "P3", snap_9_new, lang="zh-CN")
+                self.assertEqual(res_b, {"changed": True, "notified": True, "silent_resync": False})
+
+                late_results = []
+                late_errors = []
+
+                def run_late_a():
+                    conn_late = w.connect(db_path)
+                    try:
+                        late_results.append(w.observe(conn_late, "P3", snap_8_late, lang="zh-CN"))
+                    except Exception as exc:  # pragma: no cover
+                        late_errors.append(exc)
+                    finally:
+                        conn_late.close()
+
+                t_late = threading.Thread(target=run_late_a)
+                t_late.start()
+                time.sleep(0.08)
+                conn_b.commit()
+                t_late.join(timeout=5.0)
+
+                self.assertEqual(late_errors, [])
+                self.assertEqual(late_results, [{"changed": False, "notified": False, "silent_resync": False}])
+
+                loaded = w.load_snapshot(conn_b, "P3")
+                self.assertEqual(loaded["R1"]["content"]["rating"]["value"], "9: score 9")
+                self.assertEqual(loaded["R1"]["tmdate"], 1700000040000)
+                hist = sh.load_score_history(conn_b, "P3")
+                latest_9 = [h for h in hist if h["new_numeric"] == 9.0]
+                self.assertEqual(len(latest_9), 1)
+                self.assertEqual(latest_9[0]["recorded_at"], 1700000040.0)
+                self.assertEqual(conn_b.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+
+                # Interleaving 2: Two concurrent observers (scheduled poll + manual check-paper) submit 9 -> 10 together.
+                snap_10 = _snap(10, 1700000050000)
+                barrier = threading.Barrier(2)
+                outcomes = []
+                outcomes_lock = threading.Lock()
+                race_errors = []
+
+                def concurrent_observe():
+                    conn = w.connect(db_path)
+                    try:
+                        barrier.wait(timeout=5.0)
+                        res = w.observe(conn, "P3", snap_10, lang="zh-CN")
+                        with outcomes_lock:
+                            outcomes.append(res)
+                    except Exception as exc:  # pragma: no cover
+                        race_errors.append(exc)
+                    finally:
+                        conn.close()
+
+                t1 = threading.Thread(target=concurrent_observe)
+                t2 = threading.Thread(target=concurrent_observe)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+
+                self.assertEqual(race_errors, [])
+                self.assertEqual(len(outcomes), 2)
+                self.assertEqual(sum(1 for o in outcomes if o["notified"]), 1)
+                self.assertEqual(sum(1 for o in outcomes if not o["changed"] and not o["notified"]), 1)
+                # Total outbox rows: 1 from (8->9) + strictly 1 from (9->10) = 2
+                self.assertEqual(conn_b.execute("SELECT count(*) FROM outbox").fetchone()[0], 2)
+                hist_10 = [h for h in sh.load_score_history(conn_b, "P3") if h["new_numeric"] == 10.0]
+                self.assertEqual(len(hist_10), 1)
+                self.assertEqual(hist_10[0]["recorded_at"], 1700000050.0)
+            finally:
+                conn_a.close()
+                conn_b.close()
+
+    def test_r2_p1_4_hydrate_prefers_note_timestamps_over_compat_body_across_state_details_and_reminders(self):
+        """R2-P1-4: Updated mdate in note_timestamps overrides stale compat mdate in body for all readers & tick()."""
+        with tempfile.TemporaryDirectory() as app_dir:
+            dbfile = Path(app_dir) / "monitor.sqlite3"
+            db = w.connect(str(dbfile))
+            try:
+                # Initial snapshot: Accept (200s) is newer than Reject (3s).
+                snap_v1 = {
+                    "P4": {
+                        "id": "P4",
+                        "content": {
+                            "title": {"value": "Decision Mdate Drift Paper"},
+                            "venue": {"value": "ICLR 2026"},
+                            "venueid": {"value": "ICLR.cc/2026/Conference"},
+                        },
+                    },
+                    "D_reject": {
+                        "id": "D_reject",
+                        "replyto": "P4",
+                        "mdate": 1700000003000,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Decision"],
+                        "signatures": ["ICLR.cc/2026/Conference/Program_Chairs"],
+                        "content": {"decision": {"value": "Reject"}},
+                    },
+                    "D_accept": {
+                        "id": "D_accept",
+                        "replyto": "P4",
+                        "mdate": 1700000200000,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Decision"],
+                        "signatures": ["ICLR.cc/2026/Conference/Program_Chairs"],
+                        "content": {"decision": {"value": "Accept (Poster)"}},
+                    },
+                }
+                w.observe(db, "P4", snap_v1, silent=True)
+
+                # Timestamp-only drift: Reject mdate advances to 1700000330000 (later than Accept!).
+                snap_v2 = json.loads(json.dumps(snap_v1))
+                snap_v2["D_reject"]["mdate"] = 1700000330000
+                res = w.observe(db, "P4", snap_v2, lang="zh-CN")
+                self.assertEqual(res, {"changed": False, "notified": False, "silent_resync": False})
+
+                # Compatibility body retains old mdate=1700000003000 (v0.1.3 safe), while note_timestamps has 1700000330000.
+                raw_body = json.loads(db.execute("SELECT body FROM snapshots WHERE paper='P4'").fetchone()[0])
+                self.assertEqual(raw_body["D_reject"]["mdate"], 1700000003000)
+                self.assertEqual(w.load_note_timestamps(db, "P4")["D_reject"]["mdate"], 1700000330000)
+
+                # Hydrated loader MUST prefer note_timestamps' 1700000330000!
+                hydrated = w.load_snapshot(db, "P4")
+                self.assertEqual(hydrated["D_reject"]["mdate"], 1700000330000)
+
+                # Real milestone_reminders.tick() sees hydrated Reject mdate=1700000330000 and Reject decision!
+                seen_progress = []
+                from app import paper_progress as pp
+
+                orig_load_progress = pp.load_progress
+
+                def spy_load_progress(conn, pid, snap, meta, **kw):
+                    prog = orig_load_progress(conn, pid, snap, meta, **kw)
+                    seen_progress.append((snap["D_reject"].get("mdate"), prog.get("detail")))
+                    return prog
+
+                runtime = {
+                    "enabled": True,
+                    "config": {
+                        "papers": ["P4"],
+                        "reminders": {"enabled": True, "lead_minutes": [60], "date_only_time": "09:00"},
+                        "notification_channels": [{"id": "ch1", "type": "feishu", "enabled": True, "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test"}}],
+                        "paper_metadata": {"P4": {"title": "Decision Mdate Drift Paper", "venue": "ICLR 2026", "venue_id": "ICLR.cc/2026/Conference"}},
+                    },
+                }
+                with patch.object(pp, "load_progress", side_effect=spy_load_progress):
+                    mr.tick(db, runtime, now=1700000400.0)
+                self.assertEqual(seen_progress, [(1700000330000, "Reject")])
+
+                # External legacy v0.1.3 content-edit guard: if body content changes without updating note_timestamps,
+                # hydration must NOT stamp stale mdate/tmdate from prior content version onto the new body!
+                edited_by_v013 = json.loads(json.dumps(raw_body))
+                edited_by_v013["D_reject"]["content"]["decision"]["value"] = "Withdraw"
+                edited_by_v013["D_reject"]["mdate"] = 1700000999000
+                with db:
+                    db.execute("UPDATE snapshots SET body=? WHERE paper='P4'", (w.canonical(edited_by_v013),))
+                hydrated_after_v013 = w.load_snapshot(db, "P4")
+                self.assertEqual(hydrated_after_v013["D_reject"]["mdate"], 1700000999000)
+
+                # Restore raw_body for HTTP API assertions.
+                with db:
+                    db.execute("UPDATE snapshots SET body=? WHERE paper='P4'", (w.canonical(raw_body),))
+            finally:
+                db.close()
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = False
+                store.data["config"] = {
+                    "papers": ["P4"],
+                    "paper_accounts": {"P4": None},
+                    "paper_metadata": {"P4": {"title": "Decision Mdate Drift Paper", "venue": "ICLR 2026", "venue_id": "ICLR.cc/2026/Conference"}},
+                    "accounts": {},
+                }
+                store.save()
+
+            token = "test-desktop-token-0123456789abcdef"
+            with patch("app.monitor_web.Supervisor.start"), patch.dict(
+                os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+                    st = client.get("/api/state", headers=hdr).json()
+                    det = client.get("/api/monitors/P4/details", headers=hdr).json()
+                    self.assertEqual(st["monitors"][0]["progress"]["detail"], "Reject")
+                    self.assertEqual(det["progress"]["detail"], "Reject")
+                    rej_note = next(n for n in det["notes"] if n["id"] == "D_reject")
+                    self.assertEqual(rej_note["modified_at"], 1700000330.0)
+
+    def test_r2_p1_5_outbox_lease_heartbeat_prevents_duplicate_delivery_during_slow_send(self):
+        """R2-P1-5: Active slow send crossing original lease window renews lease so second worker cannot re-deliver."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "outbox_heartbeat.sqlite3")
+            with closing(w.connect(db_path)) as db, db:
+                db.execute("INSERT INTO outbox(body, channel_id, next_try) VALUES (?, '', 0)", ("slow-card",))
+
+            send_started = threading.Event()
+            b_checked = threading.Event()
+            deliveries = []
+            deliveries_lock = threading.Lock()
+            errors = []
+
+            def worker_a():
+                conn_a = w.connect(db_path)
+                try:
+                    def slow_sender(body):
+                        send_started.set()
+                        # Hold send longer than original 0.45s lease so heartbeat must renew it.
+                        time.sleep(0.85)
+                        b_checked.wait(timeout=3.0)
+                        with deliveries_lock:
+                            deliveries.append(("A", body))
+
+                    with patch.object(w.stop, "wait"):
+                        w.deliver(conn_a, slow_sender, now=1000.0, lease_seconds=0.45)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    conn_a.close()
+
+            def worker_b():
+                conn_b = w.connect(db_path)
+                try:
+                    self.assertTrue(send_started.wait(timeout=3.0))
+                    # Wait past original 1000.0 + 0.45 = 1000.45 lease window while Worker A is still sending.
+                    time.sleep(0.60)
+
+                    def second_sender(body):
+                        with deliveries_lock:
+                            deliveries.append(("B", body))
+
+                    with patch.object(w.stop, "wait"):
+                        w.deliver(conn_b, second_sender, now=1000.60, lease_seconds=0.45)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    b_checked.set()
+                    conn_b.close()
+
+            ta = threading.Thread(target=worker_a)
+            tb = threading.Thread(target=worker_b)
+            ta.start()
+            tb.start()
+            ta.join(timeout=10.0)
+            tb.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                deliveries,
+                [("A", "slow-card")],
+                "Lease renewal heartbeat must prevent Worker B from re-delivering an active slow send",
+            )
+            with closing(w.connect(db_path)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
 
 

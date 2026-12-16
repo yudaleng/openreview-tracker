@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -254,6 +255,52 @@ def _windows_handle_creation_time(kernel32, filetime_cls, handle) -> str | None:
     return str(ticks) if ticks > 0 else None
 
 
+def _read_macos_proc_bsdinfo(pid: int) -> tuple[int, str] | None:
+    """Read (ppid, microsecond start_time token) via macOS libproc proc_pidinfo(PROC_PIDTBSDINFO)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        class _ProcBsdInfo(ctypes.Structure):
+            _fields_ = [
+                ("pbi_flags", ctypes.c_uint32),
+                ("pbi_status", ctypes.c_uint32),
+                ("pbi_xstatus", ctypes.c_uint32),
+                ("pbi_pid", ctypes.c_uint32),
+                ("pbi_ppid", ctypes.c_uint32),
+                ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32),
+                ("pbi_ruid", ctypes.c_uint32),
+                ("pbi_rgid", ctypes.c_uint32),
+                ("pbi_svuid", ctypes.c_uint32),
+                ("pbi_svgid", ctypes.c_uint32),
+                ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16),
+                ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32),
+                ("pbi_pgid", ctypes.c_uint32),
+                ("pbi_pjobc", ctypes.c_uint32),
+                ("e_tdev", ctypes.c_uint32),
+                ("e_tpgid", ctypes.c_uint32),
+                ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64),
+                ("pbi_start_tvusec", ctypes.c_uint64),
+            ]
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        libc.proc_pidinfo.restype = ctypes.c_int
+        info = _ProcBsdInfo()
+        PROC_PIDTBSDINFO = 3
+        n = libc.proc_pidinfo(int(pid), PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info))
+        if n != ctypes.sizeof(info) or int(info.pbi_pid) != int(pid):
+            return None
+        if info.pbi_start_tvsec == 0 and info.pbi_start_tvusec == 0:
+            return None
+        return int(info.pbi_ppid), f"{int(info.pbi_start_tvsec)}.{int(info.pbi_start_tvusec):06d}"
+    except Exception:
+        return None
+
+
 def process_start_time(pid: int) -> str | None:
     """Return an OS-specific process creation token used to guard against PID reuse."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -282,6 +329,10 @@ def process_start_time(pid: int) -> str | None:
             return fields[19] if len(fields) > 19 else None
         except OSError:
             return None
+    if sys.platform == "darwin":
+        bsd = _read_macos_proc_bsdinfo(pid)
+        if bsd is not None:
+            return bsd[1]
     try:
         proc = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(pid)],
@@ -603,6 +654,43 @@ def _read_macos_proc_details(pid: int) -> tuple[str | None, list[str] | None, di
         return None, None, None
 
 
+def _read_macos_proc_entry(pid: int) -> dict | None:
+    """Read full macOS orphan candidate metadata (ppid, microsecond start_time, exe_path, argv, env)."""
+    bsd = _read_macos_proc_bsdinfo(pid)
+    if bsd is not None:
+        ppid, start_time = bsd
+    else:
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "ppid=,lstart=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if proc.returncode != 0:
+                return None
+            parts = proc.stdout.strip().split(None, 1)
+            if len(parts) < 2:
+                return None
+            ppid = int(parts[0])
+            start_time = parts[1].strip()
+        except Exception:
+            return None
+    if ppid != 1 or not start_time:
+        return None
+    exe_path, argv, env = _read_macos_proc_details(pid)
+    if not exe_path or not argv or env is None:
+        return None
+    return {
+        "pid": pid,
+        "ppid": ppid,
+        "start_time": start_time,
+        "exe_path": exe_path,
+        "argv": argv,
+        "env": env,
+    }
+
+
 def _list_process_entries() -> list[dict]:
     entries: list[dict] = []
     if sys.platform.startswith("win"):
@@ -626,7 +714,7 @@ def _list_process_entries() -> list[dict]:
     if sys.platform == "darwin":
         try:
             proc = subprocess.run(
-                ["ps", "-axo", "pid=,ppid=,lstart="],
+                ["ps", "-axo", "pid=,ppid="],
                 capture_output=True,
                 text=True,
                 timeout=4,
@@ -637,8 +725,8 @@ def _list_process_entries() -> list[dict]:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                parts = stripped.split(None, 2)
-                if len(parts) < 3:
+                parts = stripped.split()
+                if len(parts) < 2:
                     continue
                 try:
                     pid = int(parts[0])
@@ -647,17 +735,9 @@ def _list_process_entries() -> list[dict]:
                     continue
                 if ppid != 1 or pid <= 1:
                     continue
-                start_time = parts[2].strip()
-                exe_path, argv, env = _read_macos_proc_details(pid)
-                if exe_path and argv and env is not None:
-                    entries.append({
-                        "pid": pid,
-                        "ppid": ppid,
-                        "start_time": start_time,
-                        "exe_path": exe_path,
-                        "argv": argv,
-                        "env": env,
-                    })
+                entry = _read_macos_proc_entry(pid)
+                if entry is not None:
+                    entries.append(entry)
         except Exception:
             return []
         return entries
@@ -665,29 +745,55 @@ def _list_process_entries() -> list[dict]:
     return entries
 
 
-def _reverify_posix_orphan(entry: dict, *, expected_exe=None) -> bool:
-    """Re-verify PID creation token, ppid==1, and real exe path right before signaling."""
+@dataclass
+class OrphanCleanupResult:
+    """Structured result distinguishing reaped orphans from verified survivors still running."""
+
+    terminated_pids: list[int] = field(default_factory=list)
+    still_alive_pids: list[int] = field(default_factory=list)
+
+    @property
+    def has_survivors(self) -> bool:
+        return bool(self.still_alive_pids)
+
+
+def _reverify_posix_orphan(
+    entry: dict,
+    *,
+    target_data_dir,
+    target_state_db,
+    exclude_pids=(),
+    expected_exe=None,
+) -> bool:
+    """Re-verify PID creation token, ppid==1, real exe, exact argv, and DB/dir ownership right before signaling."""
     pid = entry["pid"]
     expected_start = entry.get("start_time")
-    if expected_start:
-        actual_start = process_start_time(pid)
-        if actual_start is None or actual_start != expected_start:
-            return False
+    if not expected_start:
+        return False
     if sys.platform.startswith("linux"):
         fresh = _read_linux_proc_entry(pid)
-        if fresh is None:
-            return False
-        return is_exact_sidecar_worker_argv(
-            fresh.get("argv"), exe_path=fresh.get("exe_path"), expected_exe=expected_exe
-        )
-    if sys.platform == "darwin":
-        exe_path, argv, _env = _read_macos_proc_details(pid)
-        return is_exact_sidecar_worker_argv(argv, exe_path=exe_path, expected_exe=expected_exe)
-    return True
+    elif sys.platform == "darwin":
+        fresh = _read_macos_proc_entry(pid)
+    else:
+        actual_start = process_start_time(pid)
+        return actual_start is not None and actual_start == expected_start
+    if fresh is None:
+        return False
+    if fresh.get("start_time") != expected_start:
+        return False
+    matched = find_legacy_orphan_worker_entries(
+        [fresh],
+        current_pid=os.getpid(),
+        exclude_pids=exclude_pids,
+        target_data_dir=target_data_dir,
+        target_state_db=target_state_db,
+        expected_exe=expected_exe,
+    )
+    return len(matched) == 1 and matched[0]["pid"] == pid
 
 
 def _wait_posix_exit(pid: int, *, expected_start_time: str | None = None, timeout: float = 2.0) -> bool:
-    deadline = time.monotonic() + max(0.1, float(timeout))
+    deadline = time.monotonic() + max(0.05, float(timeout))
     while time.monotonic() < deadline:
         if not is_process_alive(pid, expected_start_time=expected_start_time):
             return True
@@ -702,8 +808,9 @@ def cleanup_legacy_orphan_workers(
     exclude_pids=(),
     expected_exe: str | Path | None = None,
     wait_timeout: float = 2.0,
-) -> list[int]:
-    """Conservatively terminate proven-owned orphaned legacy sidecar worker processes and wait for exit."""
+    kill_wait_timeout: float = 2.0,
+) -> OrphanCleanupResult:
+    """Conservatively terminate proven-owned orphaned legacy sidecar worker processes and report survivors."""
     try:
         entries = _list_process_entries()
         orphans = find_legacy_orphan_worker_entries(
@@ -715,9 +822,10 @@ def cleanup_legacy_orphan_workers(
             expected_exe=expected_exe,
         )
     except Exception:
-        return []
+        return OrphanCleanupResult()
 
     terminated: list[int] = []
+    still_alive: list[int] = []
     for entry in orphans:
         pid = entry["pid"]
         start_time = entry.get("start_time")
@@ -726,6 +834,7 @@ def cleanup_legacy_orphan_workers(
                 PROCESS_TERMINATE = 0x0001
                 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
                 SYNCHRONIZE = 0x00100000
+                WAIT_OBJECT_0 = 0
                 kernel32, filetime_cls, _wintypes = _get_win32_kernel32()
                 handle = kernel32.OpenProcess(
                     PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -733,6 +842,8 @@ def cleanup_legacy_orphan_workers(
                     int(pid),
                 )
                 if not handle:
+                    if is_process_alive(pid, expected_start_time=start_time):
+                        still_alive.append(pid)
                     continue
                 try:
                     if start_time:
@@ -740,19 +851,66 @@ def cleanup_legacy_orphan_workers(
                         if actual is None or actual != start_time:
                             continue
                     if kernel32.TerminateProcess(handle, 1):
-                        kernel32.WaitForSingleObject(handle, int(max(100, wait_timeout * 1000)))
-                        terminated.append(pid)
+                        wait_rc = kernel32.WaitForSingleObject(handle, int(max(100, wait_timeout * 1000)))
+                        if wait_rc == WAIT_OBJECT_0 or not is_process_alive(pid, expected_start_time=start_time):
+                            terminated.append(pid)
+                        else:
+                            still_alive.append(pid)
+                    elif is_process_alive(pid, expected_start_time=start_time):
+                        still_alive.append(pid)
                 finally:
                     kernel32.CloseHandle(handle)
             else:
-                if not _reverify_posix_orphan(entry, expected_exe=expected_exe):
+                if not _reverify_posix_orphan(
+                    entry,
+                    target_data_dir=target_data_dir,
+                    target_state_db=target_state_db,
+                    exclude_pids=exclude_pids,
+                    expected_exe=expected_exe,
+                ):
                     continue
-                os.kill(pid, signal.SIGTERM)
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    terminated.append(pid)
+                    continue
+                except (PermissionError, OSError):
+                    if is_process_alive(pid, expected_start_time=start_time):
+                        still_alive.append(pid)
+                    continue
+
                 if _wait_posix_exit(pid, expected_start_time=start_time, timeout=wait_timeout):
                     terminated.append(pid)
+                    continue
+
+                # Timed out waiting for SIGTERM: re-verify full identity before escalating to SIGKILL.
+                if _reverify_posix_orphan(
+                    entry,
+                    target_data_dir=target_data_dir,
+                    target_state_db=target_state_db,
+                    exclude_pids=exclude_pids,
+                    expected_exe=expected_exe,
+                ):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        terminated.append(pid)
+                        continue
+                    except (PermissionError, OSError):
+                        if is_process_alive(pid, expected_start_time=start_time):
+                            still_alive.append(pid)
+                        continue
+                    if _wait_posix_exit(pid, expected_start_time=start_time, timeout=kill_wait_timeout):
+                        terminated.append(pid)
+                    else:
+                        still_alive.append(pid)
+                elif not is_process_alive(pid, expected_start_time=start_time):
+                    terminated.append(pid)
         except (ProcessLookupError, PermissionError, OSError):
+            if is_process_alive(pid, expected_start_time=start_time):
+                still_alive.append(pid)
             continue
-    return terminated
+    return OrphanCleanupResult(terminated_pids=terminated, still_alive_pids=still_alive)
 
 
 def supports_sigalrm() -> bool:

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -437,16 +438,41 @@ struct ManagedSidecar {
     job: Option<WindowsJobHandle>,
 }
 
+#[derive(Clone)]
+struct SidecarLaunchConfig {
+    sidecar_exe: PathBuf,
+    data_dir_str: String,
+    token: String,
+}
+
 #[derive(Clone, Default)]
 struct SidecarManager {
     inner: Arc<Mutex<Option<ManagedSidecar>>>,
+    launch_config: Arc<Mutex<Option<SidecarLaunchConfig>>>,
+    polling_started: Arc<AtomicBool>,
 }
 
 impl SidecarManager {
     fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            launch_config: Arc::new(Mutex::new(None)),
+            polling_started: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn set_launch_config(&self, config: SidecarLaunchConfig) {
+        if let Ok(mut guard) = self.launch_config.lock() {
+            *guard = Some(config);
+        }
+    }
+
+    fn launch_config(&self) -> Option<SidecarLaunchConfig> {
+        self.launch_config.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn claim_polling_loop_start(&self) -> bool {
+        !self.polling_started.swap(true, Ordering::SeqCst)
     }
 
     fn publish(&self, sidecar: ManagedSidecar) {
@@ -457,6 +483,11 @@ impl SidecarManager {
 
     fn take(&self) -> Option<ManagedSidecar> {
         self.inner.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    #[cfg(test)]
+    fn current_pid(&self) -> Option<u32> {
+        self.inner.lock().ok().and_then(|guard| guard.as_ref().map(|s| s.pid))
     }
 }
 
@@ -1052,7 +1083,21 @@ fn resume_windows_process_threads(pid: u32) -> Result<(), String> {
                 if entry.th32OwnerProcessID == pid {
                     let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
                     if thread != 0 {
-                        if ResumeThread(thread) != u32::MAX {
+                        const MAX_RESUME_ATTEMPTS: usize = 16;
+                        let mut thread_running = false;
+                        for _ in 0..MAX_RESUME_ATTEMPTS {
+                            let prev_suspend_count = ResumeThread(thread);
+                            if prev_suspend_count == u32::MAX {
+                                break;
+                            }
+                            // ResumeThread returns the previous suspend count: <= 1 means the thread's
+                            // new suspend count reached 0 and it is now runnable.
+                            if prev_suspend_count <= 1 {
+                                thread_running = true;
+                                break;
+                            }
+                        }
+                        if thread_running {
                             resumed += 1;
                         }
                         CloseHandle(thread);
@@ -1205,16 +1250,21 @@ async fn run_sidecar_lifecycle(
     ready_handles: TrayHandles,
     ready_client: reqwest::Client,
     ready_token: String,
+    mut ready_notify: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
 ) {
     let mut cmd = build_sidecar_command(&sidecar_exe, &data_dir_str, &ready_token);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
-            eprintln!(
-                "[openreview-tracker] failed to spawn sidecar '{}': {}",
+            let msg = format!(
+                "failed to spawn sidecar '{}': {}",
                 sidecar_exe.display(),
                 err
             );
+            eprintln!("[openreview-tracker] {}", msg);
+            if let Some(tx) = ready_notify.take() {
+                let _ = tx.send(Err(msg));
+            }
             return;
         }
     };
@@ -1224,7 +1274,11 @@ async fn run_sidecar_lifecycle(
         _ => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            eprintln!("[openreview-tracker] spawned sidecar returned invalid PID; aborted");
+            let msg = "spawned sidecar returned invalid PID; aborted".to_string();
+            eprintln!("[openreview-tracker] {}", msg);
+            if let Some(tx) = ready_notify.take() {
+                let _ = tx.send(Err(msg));
+            }
             return;
         }
     };
@@ -1237,20 +1291,22 @@ async fn run_sidecar_lifecycle(
                 drop(job);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                eprintln!(
-                    "[openreview-tracker] failed to resume sidecar after Job attach ({}); terminated",
-                    err
-                );
+                let msg = format!("failed to resume sidecar after Job attach ({}); terminated", err);
+                eprintln!("[openreview-tracker] {}", msg);
+                if let Some(tx) = ready_notify.take() {
+                    let _ = tx.send(Err(msg));
+                }
                 return;
             }
         },
         Err(err) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            eprintln!(
-                "[openreview-tracker] failed to bind sidecar to Windows Job Object ({}); terminated",
-                err
-            );
+            let msg = format!("failed to bind sidecar to Windows Job Object ({}); terminated", err);
+            eprintln!("[openreview-tracker] {}", msg);
+            if let Some(tx) = ready_notify.take() {
+                let _ = tx.send(Err(msg));
+            }
             return;
         }
     };
@@ -1278,9 +1334,13 @@ async fn run_sidecar_lifecycle(
         job: job_handle,
     });
 
-    let Some(stdout) = stdout else { return };
+    let Some(stdout) = stdout else {
+        if let Some(tx) = ready_notify.take() {
+            let _ = tx.send(Err("sidecar stdout pipe unavailable".into()));
+        }
+        return;
+    };
     let mut reader = BufReader::new(stdout).lines();
-    let mut polling_started = false;
 
     while let Ok(Some(line)) = reader.next_line().await {
         let trimmed = line.trim();
@@ -1311,17 +1371,122 @@ async fn run_sidecar_lifecycle(
                     let _ = popover.navigate(url);
                 }
 
-                if !polling_started {
-                    polling_started = true;
+                if ready_sidecar.claim_polling_loop_start() {
                     spawn_polling_loop(
                         ready_app.clone(),
                         ready_client.clone(),
                         Arc::clone(&ready_shared),
                         ready_handles.clone(),
                     );
+                } else {
+                    let poll_app = ready_app.clone();
+                    let poll_client = ready_client.clone();
+                    let poll_shared = Arc::clone(&ready_shared);
+                    let poll_handles = ready_handles.clone();
+                    tauri::async_runtime::spawn(async move {
+                        poll_sidecar_once(&poll_app, &poll_client, &poll_shared, &poll_handles)
+                            .await;
+                    });
+                }
+
+                if let Some(tx) = ready_notify.take() {
+                    let _ = tx.send(Ok(signal.url.clone()));
                 }
             }
         }
+    }
+
+    if let Some(tx) = ready_notify.take() {
+        let _ = tx.send(Err("sidecar exited before reporting readiness".into()));
+    }
+}
+
+async fn restart_sidecar_and_wait(
+    app: AppHandle,
+    shared: Arc<Mutex<DesktopState>>,
+    sidecar: SidecarManager,
+    handles: TrayHandles,
+    client: reqwest::Client,
+) -> Result<(), String> {
+    let config = match sidecar.launch_config() {
+        Some(cfg) => cfg,
+        None => {
+            let sidecar_exe = resolve_sidecar_executable(&app)?;
+            let (data_dir_str, token) = shared
+                .lock()
+                .map_err(|_| "desktop state lock poisoned".to_string())
+                .map(|guard| {
+                    let dir = guard
+                        .data_dir
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| {
+                            app.path()
+                                .app_data_dir()
+                                .unwrap_or_else(|_| std::env::temp_dir().join("OpenReviewTracker"))
+                                .to_string_lossy()
+                                .to_string()
+                        });
+                    (dir, guard.token.clone())
+                })?;
+            SidecarLaunchConfig {
+                sidecar_exe,
+                data_dir_str,
+                token,
+            }
+        }
+    };
+
+    let tray_snap = shared.lock().ok().map(|mut guard| {
+        guard.base_url = None;
+        guard.running = false;
+        guard.tray_snapshot()
+    });
+    if let Some(snap) = tray_snap {
+        handles.apply_snapshot(&snap);
+    }
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    tauri::async_runtime::spawn(run_sidecar_lifecycle(
+        config.sidecar_exe,
+        config.data_dir_str,
+        app,
+        shared,
+        sidecar,
+        handles,
+        client,
+        config.token,
+        Some(ready_tx),
+    ));
+
+    match tokio::time::timeout(Duration::from_secs(15), ready_rx).await {
+        Ok(Ok(Ok(_url))) => Ok(()),
+        Ok(Ok(Err(err))) => Err(err),
+        Ok(Err(_)) => Err("sidecar recovery task terminated unexpectedly".into()),
+        Err(_) => Err("timed out waiting for recovered sidecar to become ready".into()),
+    }
+}
+
+async fn install_with_sidecar_recovery<InstallFn, RecoverFn, RecoverFut>(
+    sidecar: &SidecarManager,
+    install_fn: InstallFn,
+    recover_fn: RecoverFn,
+) -> Result<(), String>
+where
+    InstallFn: FnOnce() -> Result<(), String>,
+    RecoverFn: FnOnce() -> RecoverFut,
+    RecoverFut: std::future::Future<Output = Result<(), String>>,
+{
+    kill_sidecar_async(sidecar).await;
+    match install_fn() {
+        Ok(()) => Ok(()),
+        Err(install_err) => match recover_fn().await {
+            Ok(()) => Err(install_err),
+            Err(recover_err) => Err(format!(
+                "{} (failed to restore local monitoring backend: {})",
+                install_err, recover_err
+            )),
+        },
     }
 }
 
@@ -1915,6 +2080,9 @@ fn dispatch_update_progress(
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
+    shared: tauri::State<'_, Arc<Mutex<DesktopState>>>,
+    handles: tauri::State<'_, TrayHandles>,
+    http_client: tauri::State<'_, reqwest::Client>,
     sidecar: tauri::State<'_, SidecarManager>,
     pending: tauri::State<'_, PendingUpdateState>,
     on_event: Channel<UpdateProgressEvent>,
@@ -1996,11 +2164,30 @@ async fn install_update(
         .await
         .map_err(|e| format!("Failed to download update: {}", e))?;
 
-    kill_sidecar_async(sidecar.inner()).await;
+    let recover_app = app.clone();
+    let recover_shared = Arc::clone(shared.inner());
+    let recover_sidecar = sidecar.inner().clone();
+    let recover_handles = handles.inner().clone();
+    let recover_client = http_client.inner().clone();
 
-    update
-        .install(bytes)
-        .map_err(|e| format!("Failed to install update: {}", e))?;
+    install_with_sidecar_recovery(
+        sidecar.inner(),
+        move || {
+            update
+                .install(bytes)
+                .map_err(|e| format!("Failed to install update: {}", e))
+        },
+        move || {
+            restart_sidecar_and_wait(
+                recover_app,
+                recover_shared,
+                recover_sidecar,
+                recover_handles,
+                recover_client,
+            )
+        },
+    )
+    .await?;
 
     app.restart();
 }
@@ -2355,6 +2542,12 @@ pub fn run() {
             let sidecar_exe = resolve_sidecar_executable(&app_handle)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
 
+            sidecar_setup.set_launch_config(SidecarLaunchConfig {
+                sidecar_exe: sidecar_exe.clone(),
+                data_dir_str: data_dir_str.clone(),
+                token: token.clone(),
+            });
+
             let ready_app = app_handle.clone();
             let ready_shared = Arc::clone(&shared_setup);
             let ready_sidecar = sidecar_setup;
@@ -2371,6 +2564,7 @@ pub fn run() {
                 ready_handles,
                 ready_client,
                 ready_token,
+                None,
             ));
 
             Ok(())
@@ -3004,6 +3198,11 @@ mod tests {
     fn sidecar_manager_take_is_single_owner_and_idempotent() {
         let mgr = SidecarManager::new();
         assert!(mgr.take().is_none());
+        assert!(mgr.claim_polling_loop_start());
+        assert!(
+            !mgr.claim_polling_loop_start(),
+            "polling loop must only be spawned once even after sidecar recovery restarts"
+        );
         mgr.publish(ManagedSidecar {
             pid: 4242,
             child: None,
@@ -3011,8 +3210,132 @@ mod tests {
             #[cfg(windows)]
             job: None,
         });
+        assert_eq!(mgr.current_pid(), Some(4242));
         let first = mgr.take();
         assert_eq!(first.as_ref().map(|s| s.pid), Some(4242));
         assert!(mgr.take().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_failure_triggers_sidecar_recovery_and_restores_live_process() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let mgr = SidecarManager::new();
+
+            let mut old_cmd = tokio::process::Command::new("/bin/sh");
+            old_cmd
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let mut old_child = old_cmd.spawn().expect("spawn initial sidecar");
+            let old_pid = old_child.id().expect("initial sidecar pid");
+            let old_stdin = old_child.stdin.take();
+            mgr.publish(ManagedSidecar {
+                pid: old_pid,
+                child: Some(old_child),
+                _stdin_pipe: old_stdin,
+            });
+            assert_eq!(unsafe { libc::kill(old_pid as libc::pid_t, 0) }, 0);
+
+            let install_saw_stopped_sidecar = Arc::new(AtomicBool::new(false));
+            let install_check = Arc::clone(&install_saw_stopped_sidecar);
+            let mgr_for_install = mgr.clone();
+            let mgr_for_recover = mgr.clone();
+
+            let res = install_with_sidecar_recovery(
+                &mgr,
+                move || {
+                    // Verify old sidecar was stopped & removed BEFORE update.install() ran.
+                    let old_gone = mgr_for_install.current_pid().is_none()
+                        && !unix_process_group_alive(old_pid);
+                    install_check.store(old_gone, Ordering::SeqCst);
+                    Err("Failed to install update: simulated installer error".into())
+                },
+                move || async move {
+                    // Recovery spawns a fresh replacement sidecar and publishes it into SidecarManager.
+                    let mut new_cmd = tokio::process::Command::new("/bin/sh");
+                    new_cmd
+                        .args(["-c", "sleep 30"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .process_group(0);
+                    let mut new_child = new_cmd
+                        .spawn()
+                        .map_err(|e| format!("failed to respawn sidecar: {}", e))?;
+                    let new_pid = new_child
+                        .id()
+                        .ok_or_else(|| "missing replacement pid".to_string())?;
+                    let new_stdin = new_child.stdin.take();
+                    mgr_for_recover.publish(ManagedSidecar {
+                        pid: new_pid,
+                        child: Some(new_child),
+                        _stdin_pipe: new_stdin,
+                    });
+                    Ok(())
+                },
+            )
+            .await;
+
+            assert!(
+                install_saw_stopped_sidecar.load(Ordering::SeqCst),
+                "old sidecar must be terminated before update.install() executes"
+            );
+            assert_eq!(
+                res,
+                Err("Failed to install update: simulated installer error".to_string())
+            );
+            let recovered_pid = mgr
+                .current_pid()
+                .expect("failed install must recover and publish a live replacement sidecar");
+            assert_ne!(recovered_pid, old_pid);
+            assert_eq!(
+                unsafe { libc::kill(recovered_pid as libc::pid_t, 0) },
+                0,
+                "recovered sidecar must be alive and running"
+            );
+
+            // Clean up replacement sidecar and verify no orphan survives.
+            kill_sidecar_async(&mgr).await;
+            assert!(!unix_process_group_alive(recovered_pid));
+
+            // Also verify the success path: terminates sidecar before install and NEVER runs recovery.
+            let mut ok_cmd = tokio::process::Command::new("/bin/sh");
+            ok_cmd
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let mut ok_child = ok_cmd.spawn().expect("spawn sidecar for success path");
+            let ok_pid = ok_child.id().expect("ok sidecar pid");
+            let ok_stdin = ok_child.stdin.take();
+            mgr.publish(ManagedSidecar {
+                pid: ok_pid,
+                child: Some(ok_child),
+                _stdin_pipe: ok_stdin,
+            });
+            let recovery_called = Arc::new(AtomicBool::new(false));
+            let recovery_flag = Arc::clone(&recovery_called);
+            let ok_res = install_with_sidecar_recovery(
+                &mgr,
+                || Ok(()),
+                move || async move {
+                    recovery_flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(ok_res, Ok(()));
+            assert!(!recovery_called.load(Ordering::SeqCst));
+            assert!(!unix_process_group_alive(ok_pid));
+        });
     }
 }

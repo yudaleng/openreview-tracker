@@ -90,7 +90,7 @@ from .i18n import (
     normalize_locale,
     validate_locale,
 )
-from .platform_compat import cleanup_legacy_orphan_workers, process_start_time
+from .platform_compat import OrphanCleanupResult, cleanup_legacy_orphan_workers, process_start_time
 from .runtime_exec import build_subcommand, resolve_static_monitor_dir
 from .totp import normalize_totp_secret
 from .version import APP_VERSION, check_latest_release, get_github_repo
@@ -259,6 +259,78 @@ class Store:
         return env
 
 
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ACTIVE_SUBPROCESSES_LOCK = threading.Lock()
+_ACTIVE_SUBPROCESSES: set[subprocess.Popen] = set()
+
+
+def _run_tracked_subprocess(cmd, *, env, timeout: float, text: bool = True) -> subprocess.CompletedProcess:
+    """Run a short-lived child subprocess while tracking its Popen handle for immediate shutdown cleanup."""
+    if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+        # Preserve unit tests that patch app.monitor_web.subprocess.run directly.
+        return subprocess.run(cmd, env=env, capture_output=True, text=text, timeout=timeout)
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+    )
+    with _ACTIVE_SUBPROCESSES_LOCK:
+        _ACTIVE_SUBPROCESSES.add(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise
+    finally:
+        with _ACTIVE_SUBPROCESSES_LOCK:
+            _ACTIVE_SUBPROCESSES.discard(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+def terminate_active_subprocesses(*, grace: float = 1.5) -> int:
+    """Terminate and reap all tracked short-lived child subprocesses (check-paper, probes, test sends)."""
+    with _ACTIVE_SUBPROCESSES_LOCK:
+        procs = [p for p in _ACTIVE_SUBPROCESSES if p.poll() is None]
+    if not procs:
+        return 0
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.05, float(grace))
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc in procs):
+            break
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    return len(procs)
+
+
 class Supervisor:
     def __init__(self, store, *, defer_start_seconds: float = 0.0):
         self.store = store
@@ -267,6 +339,7 @@ class Supervisor:
         self.log_lock = threading.Lock()
         self.halt = threading.Event()
         self._defer_start_seconds = max(0.0, float(defer_start_seconds))
+        self._deferred_for_legacy_orphan = False
         self.thread = threading.Thread(target=self.watch, daemon=True)
 
     def record(self, message):
@@ -279,14 +352,29 @@ class Supervisor:
 
     def start(self):
         if is_desktop_mode() and getattr(sys, "frozen", False):
-            reaped = cleanup_legacy_orphan_workers(
+            cleanup = cleanup_legacy_orphan_workers(
                 target_data_dir=self.store.directory,
                 target_state_db=self.store.directory / "monitor.sqlite3",
                 exclude_pids=(self.process.pid,) if self.process and self.process.pid else (),
                 expected_exe=sys.executable,
             )
+            if isinstance(cleanup, OrphanCleanupResult):
+                reaped = cleanup.terminated_pids
+                survivors = cleanup.still_alive_pids
+            else:
+                reaped = list(cleanup or ())
+                survivors = []
             if reaped:
                 self.record(f"已清理 {len(reaped)} 个历史遗留后台监控进程。")
+            if survivors:
+                self._deferred_for_legacy_orphan = True
+                pids_text = ", ".join(str(p) for p in survivors)
+                self.record(
+                    f"检测到 {len(survivors)} 个同库历史监控进程尚未退出（PID: {pids_text}），"
+                    "已推迟启动新监控进程，将在下一轮检查中继续确认退出。"
+                )
+                return False
+        self._deferred_for_legacy_orphan = False
         env = self.store.environment()
         env["MONITOR_PARENT_PID"] = str(os.getpid())
         parent_start = process_start_time(os.getpid())
@@ -298,15 +386,20 @@ class Supervisor:
         )
         threading.Thread(target=self.capture, args=(self.process,), daemon=True).start()
         self.record("监控进程已启动；正在读取 OpenReview。")
+        return True
 
-    def stop_process(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+    def stop_process(self, *, grace: float = 5.0):
+        proc = self.process
+        if proc and proc.poll() is None:
             try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=max(0.1, float(grace)))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            except OSError:
+                pass
         self.process = None
 
     def restart(self):
@@ -330,14 +423,19 @@ class Supervisor:
             with self.store.lock:
                 if (self.store.data.get("enabled") and active_papers(self.store.data.get("config", {}))
                         and (self.process is None or self.process.poll() is not None)):
-                    self.record("监控进程退出，正在自动恢复。")
+                    if self._deferred_for_legacy_orphan:
+                        self.record("正在复查历史遗留监控进程是否已退出…")
+                    else:
+                        self.record("监控进程退出，正在自动恢复。")
                     self.start()
 
     def close(self):
         self.halt.set()
+        terminate_active_subprocesses(grace=1.5)
         self.thread.join(timeout=6)
         with self.store.lock:
             self.stop_process()
+        terminate_active_subprocesses(grace=0.5)
 
 
 class PasswordInput(BaseModel):
@@ -700,8 +798,12 @@ def _raise_subprocess_error(body, fallback_message):
 
 def detect_paper(pid, env):
     try:
-        result = subprocess.run(build_subcommand("probe-paper", "app.paper_probe", pid), env=env,
-                                capture_output=True, text=True, timeout=90)
+        result = _run_tracked_subprocess(
+            build_subcommand("probe-paper", "app.paper_probe", pid),
+            env=env,
+            timeout=90,
+            text=True,
+        )
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "检测超时，请稍后重试。") from None
     try:
@@ -719,7 +821,7 @@ def sync_single_paper(pid, env, *, silent=False):
         args.append("--silent")
     cmd = build_subcommand("check-paper", "app.feishu_worker", *args)
     try:
-        result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+        result = _run_tracked_subprocess(cmd, env=env, timeout=90, text=True)
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "单篇同步超时，请稍后重试。") from None
     try:
@@ -1170,8 +1272,12 @@ def create_app(directory=None, static_dir=None):
         env.pop('FEISHU_WEBHOOK_URL',None);env.pop('FEISHU_SECRET',None)
         success=False
         try:
-            result=subprocess.run(build_subcommand('probe-schedule','app.schedule_probe',venue,pid),env=env,
-                                  capture_output=True,text=True,timeout=60)
+            result = _run_tracked_subprocess(
+                build_subcommand('probe-schedule', 'app.schedule_probe', venue, pid),
+                env=env,
+                timeout=60,
+                text=True,
+            )
             success=result.returncode==0 and json.loads(result.stdout).get('ok',False)
         except Exception: pass
         if not success:
@@ -2020,8 +2126,12 @@ def create_app(directory=None, static_dir=None):
             # An explicit test uses the saved source even while automatic notifications are paused.
             env["FEISHU_WEBHOOK_URL"] = app.state.store.data["config"]["webhook"]
         try:
-            result = subprocess.run(build_subcommand("worker", "app.feishu_worker", "--test-notification"),
-                                    env=env, capture_output=True, timeout=30)
+            result = _run_tracked_subprocess(
+                build_subcommand("worker", "app.feishu_worker", "--test-notification"),
+                env=env,
+                timeout=30,
+                text=False,
+            )
         except subprocess.TimeoutExpired:
             raise HTTPException(502, "飞书请求超时，请检查服务器网络") from None
         if result.returncode:

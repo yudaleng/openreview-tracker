@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import sys
 import threading
+import time
 import webbrowser
 
 from .platform_compat import default_data_dir
@@ -130,8 +132,56 @@ def _display_url(host: str, port: int) -> str:
     return f"http://{display_host}:{port}"
 
 
-def _start_parent_pipe_watchdog(server, *, stream=None, on_eof=None, hard_exit_seconds: float = 6.0) -> threading.Thread | None:
-    """Watch inherited desktop stdin pipe; trigger graceful shutdown immediately on EOF (desktop crash/SIGKILL)."""
+def _terminate_own_posix_process_group(*, grace: float = 0.4) -> None:
+    """When this sidecar leads its own isolated POSIX process group, wipe any remaining child processes."""
+    if os.name != "posix":
+        return
+    try:
+        pid = os.getpid()
+        pgid = os.getpgrp()
+    except OSError:
+        return
+    if pgid <= 1 or pgid != pid:
+        return
+    # Only broadcast SIGTERM to the group if our own SIGTERM disposition won't kill us before
+    # we can escalate any SIGTERM-ignoring survivors to SIGKILL.
+    try:
+        sigterm_handler = signal.getsignal(signal.SIGTERM)
+    except Exception:
+        sigterm_handler = signal.SIG_DFL
+    if sigterm_handler not in (signal.SIG_DFL, None):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+        if grace > 0:
+            time.sleep(grace)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _hard_exit_sidecar_process(*, on_force_shutdown=None, group_grace: float = 0.4) -> None:
+    if on_force_shutdown is not None:
+        try:
+            on_force_shutdown()
+        except Exception:
+            pass
+    _terminate_own_posix_process_group(grace=group_grace)
+    os._exit(0)
+
+
+def _start_parent_pipe_watchdog(
+    server,
+    *,
+    stream=None,
+    on_eof=None,
+    on_shutdown=None,
+    on_force_shutdown=None,
+    hard_exit_seconds: float = 6.0,
+) -> threading.Thread | None:
+    """Watch inherited desktop stdin pipe; trigger graceful + group-safe shutdown immediately on EOF."""
     target = stream if stream is not None else getattr(sys.stdin, "buffer", sys.stdin)
     if target is None:
         return None
@@ -149,9 +199,18 @@ def _start_parent_pipe_watchdog(server, *, stream=None, on_eof=None, hard_exit_s
             return
         server.should_exit = True
         if hard_exit_seconds > 0:
-            timer = threading.Timer(hard_exit_seconds, lambda: os._exit(0))
+            timer = threading.Timer(
+                hard_exit_seconds,
+                _hard_exit_sidecar_process,
+                kwargs={"on_force_shutdown": on_force_shutdown},
+            )
             timer.daemon = True
             timer.start()
+        if on_shutdown is not None:
+            try:
+                on_shutdown()
+            except Exception:
+                pass
 
     thread = threading.Thread(target=_watch, name="desktop-parent-watchdog", daemon=True)
     thread.start()
@@ -161,7 +220,7 @@ def _start_parent_pipe_watchdog(server, *, stream=None, on_eof=None, hard_exit_s
 def run_server(args: argparse.Namespace) -> None:
     from uvicorn.config import Config as UvicornConfig
     from uvicorn.server import Server as UvicornServer
-    from .monitor_web import create_app
+    from .monitor_web import create_app, terminate_active_subprocesses
 
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -197,7 +256,23 @@ def run_server(args: argparse.Namespace) -> None:
     )
     server = _ReadySignalServer(config)
     if args.desktop_mode and _env_truthy("MONITOR_DESKTOP_PARENT_PIPE"):
-        _start_parent_pipe_watchdog(server)
+        def _eof_shutdown():
+            # Immediately terminate in-flight short-lived children (check-paper, probes) so blocked
+            # request handlers release Uvicorn to run lifespan teardown and stop Supervisor cleanly.
+            terminate_active_subprocesses(grace=1.5)
+
+        def _force_shutdown():
+            terminate_active_subprocesses(grace=0.4)
+            sup = getattr(getattr(app, "state", None), "supervisor", None)
+            if sup is not None:
+                sup.halt.set()
+                sup.stop_process(grace=0.4)
+
+        _start_parent_pipe_watchdog(
+            server,
+            on_shutdown=_eof_shutdown,
+            on_force_shutdown=_force_shutdown,
+        )
     try:
         server.run(sockets=[sock])
     finally:

@@ -1,6 +1,6 @@
 """Headless single-process monitor with a durable SQLite notification outbox."""
 import base64
-from contextlib import contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 import hashlib
 import hmac
 import inspect
@@ -131,26 +131,87 @@ def extract_note_timestamps(snapshot):
     return result
 
 
+def _semantic_note_hash(note) -> str:
+    """Stable content-version hash ignoring volatile OpenReview timestamps."""
+    if not isinstance(note, dict):
+        return ""
+    stripped = {k: v for k, v in note.items() if k not in VOLATILE_TIMESTAMP_KEYS}
+    return hashlib.sha256(canonical(stripped).encode("utf-8")).hexdigest()[:16]
+
+
+def _note_mod_ts_ms(note) -> int | None:
+    if not isinstance(note, dict):
+        return None
+    return _clean_timestamp_ms(note.get("tmdate")) or _clean_timestamp_ms(note.get("mdate"))
+
+
+def _is_stale_observation(previous_hydrated: dict, incoming: dict) -> bool:
+    """Return True if a non-silent incoming snapshot is strictly older than already-committed notes."""
+    if not isinstance(previous_hydrated, dict) or not isinstance(incoming, dict):
+        return False
+    saw_strictly_older = False
+    for nid, inc_note in incoming.items():
+        if nid not in previous_hydrated:
+            return False
+        prev_note = previous_hydrated[nid]
+        if notes_semantically_equal(prev_note, inc_note):
+            continue
+        cur_ts = _note_mod_ts_ms(prev_note)
+        inc_ts = _note_mod_ts_ms(inc_note)
+        if cur_ts is None or inc_ts is None or inc_ts >= cur_ts:
+            return False
+        saw_strictly_older = True
+    return saw_strictly_older
+
+
+def _ensure_note_timestamps_columns(db):
+    cols = {row[1] for row in db.execute("PRAGMA table_info(note_timestamps)").fetchall()}
+    if "content_hash" not in cols:
+        try:
+            db.execute("ALTER TABLE note_timestamps ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+def _max_ts(a, b):
+    if a is not None and b is not None:
+        return max(a, b)
+    return b if b is not None else a
+
+
 def save_note_timestamps(db, pid, snapshot, *, previous_snapshot=None):
     """Persist per-note OpenReview timestamps in note_timestamps (caller owns transaction).
 
     Creation timestamps (cdate/tcdate) may be preserved across edits when omitted by an
     incoming payload, whereas modification timestamps (mdate/tmdate) are only inherited when
     the note's semantic content version did not change—preventing a stale tmdate from masking
-    a newer mdate after a genuine edit.
+    a newer mdate after a genuine edit. Each row also records content_hash so readers never
+    attach stale note_timestamps onto a body modified externally by a legacy v0.1.3 worker.
     """
     if db is None or not isinstance(snapshot, dict):
         return 0
+    has_hash_col = True
     try:
         existing = {
-            row[0]: (row[1], row[2], row[3], row[4])
+            row[0]: (row[1], row[2], row[3], row[4], row[5] or "")
             for row in db.execute(
-                "SELECT note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps WHERE paper=?",
+                "SELECT note_id, cdate, tcdate, mdate, tmdate, content_hash FROM note_timestamps WHERE paper=?",
                 (pid,),
             ).fetchall()
         }
     except sqlite3.OperationalError:
-        return 0
+        has_hash_col = False
+        try:
+            existing = {
+                row[0]: (row[1], row[2], row[3], row[4], "")
+                for row in db.execute(
+                    "SELECT note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps WHERE paper=?",
+                    (pid,),
+                ).fetchall()
+            }
+        except sqlite3.OperationalError:
+            return 0
 
     incoming = extract_note_timestamps(snapshot)
     writes = 0
@@ -159,7 +220,8 @@ def save_note_timestamps(db, pid, snapshot, *, previous_snapshot=None):
             continue
         prev = existing.get(nid)
         inc_c, inc_tc, inc_m, inc_tm = incoming.get(nid, (None, None, None, None))
-        prev_c, prev_tc, prev_m, prev_tm = prev or (None, None, None, None)
+        prev_c, prev_tc, prev_m, prev_tm, prev_hash = prev or (None, None, None, None, "")
+        note_hash = _semantic_note_hash(note)
 
         same_content_version = (
             isinstance(previous_snapshot, dict)
@@ -169,25 +231,39 @@ def save_note_timestamps(db, pid, snapshot, *, previous_snapshot=None):
         merged_c = inc_c if inc_c is not None else prev_c
         merged_tc = inc_tc if inc_tc is not None else prev_tc
         if same_content_version:
-            merged_m = inc_m if inc_m is not None else prev_m
-            merged_tm = inc_tm if inc_tm is not None else prev_tm
+            merged_m = _max_ts(prev_m, inc_m)
+            merged_tm = _max_ts(prev_tm, inc_tm)
         else:
             merged_m = inc_m
             merged_tm = inc_tm
         merged = (merged_c, merged_tc, merged_m, merged_tm)
 
         if any(v is not None for v in merged):
-            if prev != merged:
-                db.execute(
-                    """INSERT INTO note_timestamps(paper, note_id, cdate, tcdate, mdate, tmdate)
-                       VALUES (?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(paper, note_id) DO UPDATE SET
-                           cdate=excluded.cdate,
-                           tcdate=excluded.tcdate,
-                           mdate=excluded.mdate,
-                           tmdate=excluded.tmdate""",
-                    (pid, nid, *merged),
-                )
+            target_tuple = (*merged, note_hash) if has_hash_col else (*merged, "")
+            if prev != target_tuple:
+                if has_hash_col:
+                    db.execute(
+                        """INSERT INTO note_timestamps(paper, note_id, cdate, tcdate, mdate, tmdate, content_hash)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(paper, note_id) DO UPDATE SET
+                               cdate=excluded.cdate,
+                               tcdate=excluded.tcdate,
+                               mdate=excluded.mdate,
+                               tmdate=excluded.tmdate,
+                               content_hash=excluded.content_hash""",
+                        (pid, nid, *merged, note_hash),
+                    )
+                else:
+                    db.execute(
+                        """INSERT INTO note_timestamps(paper, note_id, cdate, tcdate, mdate, tmdate)
+                           VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(paper, note_id) DO UPDATE SET
+                               cdate=excluded.cdate,
+                               tcdate=excluded.tcdate,
+                               mdate=excluded.mdate,
+                               tmdate=excluded.tmdate""",
+                        (pid, nid, *merged),
+                    )
                 writes += 1
         elif prev is not None:
             db.execute("DELETE FROM note_timestamps WHERE paper=? AND note_id=?", (pid, nid))
@@ -222,39 +298,68 @@ def read_transaction(db):
                 pass
 
 
-def load_note_timestamps(db, pid):
-    """Load persisted OpenReview timestamps for a paper; degrades cleanly if table absent."""
+def _load_note_timestamps_with_hashes(db, pid):
+    """Load persisted OpenReview timestamps and optional content_hash per note."""
     if db is None:
-        return {}
+        return {}, {}
     try:
         rows = db.execute(
-            "SELECT note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps WHERE paper=?",
+            "SELECT note_id, cdate, tcdate, mdate, tmdate, content_hash FROM note_timestamps WHERE paper=?",
             (pid,),
         ).fetchall()
     except sqlite3.OperationalError:
-        return {}
-    result = {}
-    for nid, cdate, tcdate, mdate, tmdate in rows:
+        try:
+            rows = [
+                (*row, "")
+                for row in db.execute(
+                    "SELECT note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps WHERE paper=?",
+                    (pid,),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            return {}, {}
+    ts_map = {}
+    hashes = {}
+    for nid, cdate, tcdate, mdate, tmdate, content_hash in rows:
         entry = {}
         for key, val in (("cdate", cdate), ("tcdate", tcdate), ("mdate", mdate), ("tmdate", tmdate)):
             cleaned = _clean_timestamp_ms(val)
             if cleaned is not None:
                 entry[key] = cleaned
         if entry:
-            result[nid] = entry
-    return result
+            ts_map[nid] = entry
+            if content_hash:
+                hashes[nid] = str(content_hash)
+    return ts_map, hashes
 
 
-def _merge_timestamps_into_snapshot(snapshot, ts_map):
+def load_note_timestamps(db, pid):
+    """Load persisted OpenReview timestamps for a paper; degrades cleanly if table absent."""
+    ts_map, _hashes = _load_note_timestamps_with_hashes(db, pid)
+    return ts_map
+
+
+def _merge_timestamps_into_snapshot(snapshot, ts_map, *, content_hashes=None):
     if not isinstance(snapshot, dict) or not snapshot or not ts_map:
         return snapshot
+    hashes = content_hashes or {}
     hydrated = {}
     for nid, note in snapshot.items():
         if isinstance(note, dict) and nid in ts_map:
             merged = dict(note)
+            stored_hash = hashes.get(nid) or ""
+            version_matches = (not stored_hash) or (stored_hash == _semantic_note_hash(note))
             for key, val in ts_map[nid].items():
-                if _clean_timestamp_ms(merged.get(key)) is None:
-                    merged[key] = val
+                cleaned = _clean_timestamp_ms(val)
+                if cleaned is None:
+                    continue
+                if version_matches:
+                    # Prefer valid note_timestamps values over compatibility mdate retained in snapshots.body.
+                    merged[key] = cleaned
+                elif key in ("cdate", "tcdate") and _clean_timestamp_ms(merged.get(key)) is None:
+                    # If snapshots.body was edited externally (e.g. legacy v0.1.3 worker), keep creation
+                    # timestamps only and never stamp stale mdate/tmdate from a prior content version.
+                    merged[key] = cleaned
             hydrated[nid] = merged
         else:
             hydrated[nid] = note
@@ -265,8 +370,8 @@ def hydrate_snapshot_timestamps(db, pid, snapshot):
     """Merge persisted note_timestamps into a snapshot copy for display and score history."""
     if db is None or not isinstance(snapshot, dict) or not snapshot:
         return snapshot
-    ts_map = load_note_timestamps(db, pid)
-    return _merge_timestamps_into_snapshot(snapshot, ts_map)
+    ts_map, content_hashes = _load_note_timestamps_with_hashes(db, pid)
+    return _merge_timestamps_into_snapshot(snapshot, ts_map, content_hashes=content_hashes)
 
 
 def load_snapshot(db, pid, *, hydrate=True):
@@ -307,13 +412,22 @@ def load_all_snapshots(db, *, hydrate=True):
     if not hydrate or not snapshots:
         return snapshots
     ts_by_paper = {}
+    hashes_by_paper = {}
     try:
         ts_rows = db.execute(
-            "SELECT paper, note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps"
+            "SELECT paper, note_id, cdate, tcdate, mdate, tmdate, content_hash FROM note_timestamps"
         ).fetchall()
     except sqlite3.OperationalError:
-        return snapshots
-    for pid, nid, cdate, tcdate, mdate, tmdate in ts_rows:
+        try:
+            ts_rows = [
+                (*row, "")
+                for row in db.execute(
+                    "SELECT paper, note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps"
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            return snapshots
+    for pid, nid, cdate, tcdate, mdate, tmdate, content_hash in ts_rows:
         entry = {}
         for key, val in (("cdate", cdate), ("tcdate", tcdate), ("mdate", mdate), ("tmdate", tmdate)):
             cleaned = _clean_timestamp_ms(val)
@@ -321,8 +435,14 @@ def load_all_snapshots(db, *, hydrate=True):
                 entry[key] = cleaned
         if entry:
             ts_by_paper.setdefault(pid, {})[nid] = entry
+            if content_hash:
+                hashes_by_paper.setdefault(pid, {})[nid] = str(content_hash)
     return {
-        pid: _merge_timestamps_into_snapshot(snap, ts_by_paper.get(pid))
+        pid: _merge_timestamps_into_snapshot(
+            snap,
+            ts_by_paper.get(pid),
+            content_hashes=hashes_by_paper.get(pid),
+        )
         for pid, snap in snapshots.items()
     }
 
@@ -513,7 +633,7 @@ def _ensure_outbox_columns(db):
 
 def connect(path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=10.0)
     try:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
@@ -525,6 +645,7 @@ def connect(path):
                 tcdate INTEGER,
                 mdate INTEGER,
                 tmdate INTEGER,
+                content_hash TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (paper, note_id)
             );
             CREATE TABLE IF NOT EXISTS outbox (
@@ -540,6 +661,7 @@ def connect(path):
                 paper TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'silent', created_at REAL NOT NULL DEFAULT 0
             );
         """)
+        _ensure_note_timestamps_columns(db)
         _ensure_outbox_columns(db)
         migrate_snapshot_timestamps(db)
         from .paper_progress import initialize
@@ -695,16 +817,25 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
     if pid not in snapshot or not all(isinstance(n, dict) and n.get("id") == k
                                      for k, n in snapshot.items()):
         raise ValueError("Incomplete or invalid snapshot")
-    row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
     stored_snapshot = strip_extra_timestamps(snapshot)
     body = canonical(stored_snapshot)
-    silent_flag = has_silent_resync(db, pid)
-    previous_snapshot = json.loads(row[0]) if row else None
-    if silent or silent_flag:
-        changed = row is None or not snapshots_semantically_equal(previous_snapshot, snapshot)
-        schemas, venue_prefs = _score_context(db, pid, snapshot) if changed else (None, None)
-        with db:
-            from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
+    eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
+
+    from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
+
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    notified = False
+    try:
+        row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
+        silent_flag = has_silent_resync(db, pid)
+        previous_snapshot = json.loads(row[0]) if row else None
+
+        if silent or silent_flag:
+            changed = row is None or not snapshots_semantically_equal(previous_snapshot, snapshot)
+            schemas, venue_prefs = _score_context(db, pid, snapshot) if changed else (None, None)
             if changed:
                 record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
             save_note_timestamps(db, pid, snapshot, previous_snapshot=previous_snapshot)
@@ -715,24 +846,20 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
             ):
                 db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (pid, body))
             db.execute("DELETE FROM resync_flags WHERE paper=?", (pid,))
-        return {"changed": changed, "notified": False, "silent_resync": True}
-    if row and row[0] == body:
-        with db:
-            from .score_history import backfill_score_history_timestamps
+            result = {"changed": changed, "notified": False, "silent_resync": True}
+        elif row and row[0] == body:
             save_note_timestamps(db, pid, snapshot, previous_snapshot=previous_snapshot)
             backfill_score_history_timestamps(db, pid, snapshot)
-        return {"changed": False, "notified": False, "silent_resync": False}
-    if previous_snapshot is not None and snapshots_semantically_equal(previous_snapshot, snapshot):
-        # Timestamp-only drift (e.g. OpenReview tmdate/cdate/mdate update or legacy v0.1.4 snapshot):
-        # refresh note_timestamps and score_history without emitting alerts. Only rewrite snapshots.body
-        # if the stored row still carries legacy v0.1.4 extra keys—preserving existing v0.1.3-compatible
-        # mdate bytes so a lingering v0.1.3 worker cannot ping-pong on mdate drift.
-        prev_has_extra = any(
-            isinstance(n, dict) and any(k in n for k in EXTRA_TIMESTAMP_KEYS)
-            for n in previous_snapshot.values()
-        )
-        with db:
-            from .score_history import backfill_score_history_timestamps
+            result = {"changed": False, "notified": False, "silent_resync": False}
+        elif previous_snapshot is not None and snapshots_semantically_equal(previous_snapshot, snapshot):
+            # Timestamp-only drift (e.g. OpenReview tmdate/cdate/mdate update or legacy v0.1.4 snapshot):
+            # refresh note_timestamps and score_history without emitting alerts. Only rewrite snapshots.body
+            # if the stored row still carries legacy v0.1.4 extra keys—preserving existing v0.1.3-compatible
+            # mdate bytes so a lingering v0.1.3 worker cannot ping-pong on mdate drift.
+            prev_has_extra = any(
+                isinstance(n, dict) and any(k in n for k in EXTRA_TIMESTAMP_KEYS)
+                for n in previous_snapshot.values()
+            )
             save_note_timestamps(db, pid, snapshot, previous_snapshot=previous_snapshot)
             backfill_score_history_timestamps(db, pid, snapshot)
             if prev_has_extra:
@@ -740,31 +867,46 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
                     "UPDATE snapshots SET body=? WHERE paper=? AND body=?",
                     (canonical(strip_extra_timestamps(previous_snapshot)), pid, row[0]),
                 )
-        return {"changed": False, "notified": False, "silent_resync": False}
-    schemas, venue_prefs = _score_context(db, pid, snapshot)
-    eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
-    with db:
-        if previous_snapshot is not None:
-            cards = update_cards(pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)
+            result = {"changed": False, "notified": False, "silent_resync": False}
+        elif previous_snapshot is not None and _is_stale_observation(
+            hydrate_snapshot_timestamps(db, pid, previous_snapshot), snapshot
+        ):
+            # A delayed observation from an earlier poll arrived after a newer content version
+            # was already committed inside another writer; ignore it so it cannot regress content
+            # or overwrite newer timestamps/history.
+            result = {"changed": False, "notified": False, "silent_resync": False}
         else:
-            cards = [baseline_card(pid, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)]
-        from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
-        record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
-        save_note_timestamps(db, pid, snapshot, previous_snapshot=previous_snapshot)
-        backfill_score_history_timestamps(db, pid, snapshot)
-        # Commit snapshot and notification together. Failed sends remain in outbox.
-        encoded = [encode_card(c, lang=eff_lang) for c in cards]
-        desktop_kind = _classify_desktop_event_kind(previous_snapshot, snapshot, cards)
-        enqueue_messages(
-            db,
-            encoded,
-            desktop_paper_id=pid,
-            desktop_kind=desktop_kind,
-            desktop_route=f"/papers/{pid}",
-        )
-        db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (pid, body))
-    notification_ready.set()
-    return {"changed": True, "notified": True, "silent_resync": False}
+            schemas, venue_prefs = _score_context(db, pid, snapshot)
+            if previous_snapshot is not None:
+                cards = update_cards(pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)
+            else:
+                cards = [baseline_card(pid, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)]
+            record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
+            save_note_timestamps(db, pid, snapshot, previous_snapshot=previous_snapshot)
+            backfill_score_history_timestamps(db, pid, snapshot)
+            # Commit snapshot and notification together. Failed sends remain in outbox.
+            encoded = [encode_card(c, lang=eff_lang) for c in cards]
+            desktop_kind = _classify_desktop_event_kind(previous_snapshot, snapshot, cards)
+            enqueue_messages(
+                db,
+                encoded,
+                desktop_paper_id=pid,
+                desktop_kind=desktop_kind,
+                desktop_route=f"/papers/{pid}",
+            )
+            db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (pid, body))
+            notified = True
+            result = {"changed": True, "notified": True, "silent_resync": False}
+
+        if started_tx:
+            db.commit()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+    if notified:
+        notification_ready.set()
+    return result
 
 
 def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
@@ -914,21 +1056,83 @@ def _claim_next_due_outbox_row(db, channel_id, now, *, lease_seconds=_OUTBOX_CLA
         raise
 
 
-def _deliver_single_channel(db, channel_id, send_fn, now, realtime):
+def _db_file_path(db) -> str | None:
+    try:
+        for _seq, name, filename in db.execute("PRAGMA database_list").fetchall():
+            if name == "main" and filename:
+                return str(filename)
+    except sqlite3.Error:
+        pass
+    return None
+
+
+@contextmanager
+def _outbox_lease_heartbeat(db, oid, msg_id, lease_token, *, lease_seconds, clock):
+    """Renew an owned outbox row's lease periodically while a live send callback is in-flight."""
+    db_path = _db_file_path(db)
+    eff_lease = float(lease_seconds)
+    if not db_path or eff_lease <= 0:
+        yield
+        return
+    interval = max(0.05, eff_lease / 3.0)
+    stop_event = threading.Event()
+
+    def _renew_loop():
+        while not stop_event.wait(interval):
+            renewed_until = float(clock()) + eff_lease
+            try:
+                with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+                    with conn:
+                        cur = conn.execute(
+                            """UPDATE outbox
+                               SET next_try=?
+                               WHERE id=? AND msg_id=? AND lease_token=?""",
+                            (renewed_until, oid, msg_id, lease_token),
+                        )
+                        if cur.rowcount != 1:
+                            break
+            except sqlite3.Error:
+                continue
+
+    thread = threading.Thread(target=_renew_loop, name=f"outbox-lease-{oid}", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        thread.join(timeout=2.0)
+
+
+def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_seconds=_OUTBOX_CLAIM_LEASE_SECONDS):
     from .milestone_reminders import mark_sent
     for _ in range(20):
         if realtime:
             now = time.time()
         if stop.is_set():
             break
-        claimed = _claim_next_due_outbox_row(db, channel_id, now)
+        claimed = _claim_next_due_outbox_row(db, channel_id, now, lease_seconds=lease_seconds)
         if claimed is None:
             break
         oid, body, attempts, reminder_id, msg_id, lease_token = claimed
+        if realtime:
+            clock = time.time
+        else:
+            base_now = float(now)
+            base_mono = time.monotonic()
+            clock = lambda _b=base_now, _m=base_mono: _b + (time.monotonic() - _m)
         try:
-            send_fn(body)
+            with _outbox_lease_heartbeat(
+                db,
+                oid,
+                msg_id,
+                lease_token,
+                lease_seconds=lease_seconds,
+                clock=clock,
+            ):
+                send_fn(body)
         except Exception:
-            retry_at = float(now) + min(3600, 30 * 2 ** min(attempts, 7))
+            settled_at = time.time() if realtime else float(now)
+            retry_at = settled_at + min(3600, 30 * 2 ** min(attempts, 7))
             with db:
                 db.execute(
                     """UPDATE outbox
@@ -938,20 +1142,22 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime):
                 )
             log.warning("Notification delivery failed for channel %s; queued message %s will retry", channel_id or "default", oid)
             break
+        settled_at = time.time() if realtime else now
         with db:
             cur = db.execute(
                 "DELETE FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
                 (oid, msg_id, lease_token),
             )
             if cur.rowcount == 1:
-                mark_sent(db, oid, now, reminder_id=reminder_id)
+                mark_sent(db, oid, settled_at, reminder_id=reminder_id)
         log.info("Delivered notification %s (channel=%s)", oid, channel_id or "default")
         stop.wait(0.6)  # Avoid bursts against webhook rate limits.
 
 
-def deliver(db, sender=None, now=None, channels=None):
+def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
     realtime = now is None
     now = time.time() if now is None else now
+    eff_lease = _OUTBOX_CLAIM_LEASE_SECONDS if lease_seconds is None else float(lease_seconds)
     distinct_channels = [
         row[0] for row in db.execute("SELECT DISTINCT channel_id FROM outbox ORDER BY channel_id").fetchall()
     ]
@@ -963,7 +1169,7 @@ def deliver(db, sender=None, now=None, channels=None):
         for channel_id in distinct_channels:
             if stop.is_set():
                 break
-            _deliver_single_channel(db, channel_id, sender, now, realtime)
+            _deliver_single_channel(db, channel_id, sender, now, realtime, lease_seconds=eff_lease)
         return
 
     from .notifiers import load_runtime_channels, send_channel
@@ -977,11 +1183,11 @@ def deliver(db, sender=None, now=None, channels=None):
         if channel_id == "":
             # Legacy outbox rows without channel_id: fan out to default/env Feishu or first enabled channel.
             if env_feishu and (not active_by_id or not os.getenv("MONITOR_SETTINGS_DIR")):
-                _deliver_single_channel(db, channel_id, send_feishu, now, realtime)
+                _deliver_single_channel(db, channel_id, send_feishu, now, realtime, lease_seconds=eff_lease)
             elif active_list:
                 ch = active_list[0]
                 if ch["type"] == "feishu" and env_feishu and not os.getenv("MONITOR_SETTINGS_DIR"):
-                    _deliver_single_channel(db, channel_id, send_feishu, now, realtime)
+                    _deliver_single_channel(db, channel_id, send_feishu, now, realtime, lease_seconds=eff_lease)
                 else:
                     _deliver_single_channel(
                         db,
@@ -989,6 +1195,7 @@ def deliver(db, sender=None, now=None, channels=None):
                         lambda body, _ch=ch: send_channel(_ch, body, urlopen_fn=urlopen, verify_dns=_ch["type"] in {"webhook", "bark", "email"}),
                         now,
                         realtime,
+                        lease_seconds=eff_lease,
                     )
             continue
 
@@ -1002,6 +1209,7 @@ def deliver(db, sender=None, now=None, channels=None):
             lambda body, _ch=ch: send_channel(_ch, body, urlopen_fn=urlopen, verify_dns=_ch["type"] in {"webhook", "bark", "email"}),
             now,
             realtime,
+            lease_seconds=eff_lease,
         )
 
 
