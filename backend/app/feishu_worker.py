@@ -165,9 +165,11 @@ def _extract_legacy_outbox_paper_id(body, *, reminder_id=None, db=None) -> str:
                                 saw_button = True
                                 _collect_button_dict(act, target)
                 elif tag == "column_set":
-                    for col in el.get("columns") or []:
-                        if isinstance(col, dict):
-                            _walk_elements(col.get("elements"))
+                    cols = el.get("columns")
+                    if isinstance(cols, list):
+                        for col in cols:
+                            if isinstance(col, dict):
+                                _walk_elements(col.get("elements"))
                 elif tag in {"collapsible_panel", "form", "interactive_container"}:
                     _walk_elements(el.get("elements"))
 
@@ -221,18 +223,22 @@ def _extract_legacy_outbox_paper_id(body, *, reminder_id=None, db=None) -> str:
                 if isinstance(acc, dict) and acc.get("type") == "button" and isinstance(acc.get("url"), str):
                     has_authoritative_container = True
                     _add_from_url(acc["url"], target)
-                for sub in blk.get("elements") or []:
-                    if isinstance(sub, dict) and sub.get("type") == "button" and isinstance(sub.get("url"), str):
-                        has_authoritative_container = True
-                        _add_from_url(sub["url"], target)
+                blk_elements = blk.get("elements")
+                if isinstance(blk_elements, list):
+                    for sub in blk_elements:
+                        if isinstance(sub, dict) and sub.get("type") == "button" and isinstance(sub.get("url"), str):
+                            has_authoritative_container = True
+                            _add_from_url(sub["url"], target)
         attachments = d.get("attachments")
         if isinstance(attachments, list):
             for att in attachments:
                 if isinstance(att, dict):
-                    for act in att.get("actions") or []:
-                        if isinstance(act, dict) and isinstance(act.get("url"), str):
-                            has_authoritative_container = True
-                            _add_from_url(act["url"], target)
+                    att_actions = att.get("actions")
+                    if isinstance(att_actions, list):
+                        for act in att_actions:
+                            if isinstance(act, dict) and isinstance(act.get("url"), str):
+                                has_authoritative_container = True
+                                _add_from_url(act["url"], target)
 
         if depth < 2:
             for env_key in _STRUCTURED_ENVELOPE_KEYS:

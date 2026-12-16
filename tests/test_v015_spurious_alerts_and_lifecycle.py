@@ -5888,6 +5888,38 @@ with closing(w.connect({db_path!r})) as conn:
                 w.deliver(db, lambda body: delivered.append(body), now=2000.0)
                 self.assertEqual(delivered, [test_msg])
 
+    def test_r11_p2_malformed_scalar_containers_never_crash_connect_or_extractor(self):
+        """R11-P2: Malformed scalar container fields (elements: 42, actions: 42, columns: 42) never raise TypeError during connect()."""
+        malformed_bodies = [
+            json.dumps({"blocks": [{"elements": 42}], "attachments": [{"actions": 42}]}),
+            json.dumps({"kind": "feishu_card_v2", "card": {"schema": "2.0", "body": {"elements": [{"tag": "column_set", "columns": 42}]}}}),
+        ]
+        for body in malformed_bodies:
+            self.assertEqual(w._extract_legacy_outbox_paper_id(body), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "malformed_legacy.sqlite3")
+            with closing(sqlite3.connect(db_path)) as raw_db:
+                raw_db.executescript(
+                    """
+                    CREATE TABLE snapshots (paper TEXT PRIMARY KEY, body TEXT NOT NULL);
+                    CREATE TABLE outbox (
+                        id INTEGER PRIMARY KEY,
+                        body TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_try REAL NOT NULL DEFAULT 0,
+                        channel_id TEXT NOT NULL DEFAULT '',
+                        reminder_id TEXT
+                    );
+                    """
+                )
+                with raw_db:
+                    for body in malformed_bodies:
+                        raw_db.execute("INSERT INTO outbox(body, channel_id) VALUES (?, '')", (body,))
+            with closing(w.connect(db_path)) as db:
+                rows = db.execute("SELECT paper_id FROM outbox ORDER BY id").fetchall()
+                self.assertEqual(rows, [("",), ("",)])
+
 
 if __name__ == "__main__":
     unittest.main()
