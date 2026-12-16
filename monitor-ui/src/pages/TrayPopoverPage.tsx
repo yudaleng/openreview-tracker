@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  ArrowUpCircle,
   CalendarClock,
   ExternalLink,
   Loader2,
@@ -19,6 +20,8 @@ import { useApp } from '../context/AppContext';
 import { useI18n } from '../i18n';
 import { apiPost } from '../lib/api';
 import {
+  UPDATE_CACHE_EVENT,
+  hasActionableUpdate,
   hideTrayPopover,
   isTauriRuntime,
   openMainWindow,
@@ -77,10 +80,12 @@ export function TrayPopoverPage() {
     };
     window.addEventListener('orm-tray-open', onOpen);
     window.addEventListener('storage', onStorage);
+    window.addEventListener(UPDATE_CACHE_EVENT, onStorage);
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('orm-tray-open', onOpen);
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener(UPDATE_CACHE_EVENT, onStorage);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [refreshState, state?.app_version]);
@@ -146,11 +151,8 @@ export function TrayPopoverPage() {
   const activeCount = activeMonitors.length;
   const enabled = Boolean(state?.enabled);
   const running = Boolean(state?.running);
-  const appVersion = state?.app_version || '0.1.3';
-  const hasUpdate =
-    Boolean(cachedUpdate?.update_available) &&
-    Boolean(cachedUpdate?.latest_version) &&
-    cachedUpdate?.latest_version !== appVersion;
+  const appVersion = state?.app_version || '0.1.4';
+  const hasUpdate = hasActionableUpdate(cachedUpdate, appVersion);
 
   const statusTone: 'good' | 'warn' | 'muted' =
     activeCount === 0
@@ -347,7 +349,7 @@ export function TrayPopoverPage() {
           <div className="tray-footer-right">
             <button
               type="button"
-              className="tray-version-btn tabular-nums"
+              className={`tray-version-btn tabular-nums ${hasUpdate ? 'tray-version-btn--update' : ''}`}
               title={
                 hasUpdate && cachedUpdate?.latest_version
                   ? t('tray.updateDotTitle', { version: cachedUpdate.latest_version })
@@ -355,8 +357,14 @@ export function TrayPopoverPage() {
               }
               onClick={() => handleOpenMain('/settings?tab=runtime')}
             >
-              <span>v{appVersion}</span>
-              {hasUpdate && <span className="tray-update-dot" aria-hidden="true" />}
+              {hasUpdate && cachedUpdate?.latest_version ? (
+                <>
+                  <ArrowUpCircle size={12} aria-hidden="true" />
+                  <span>v{cachedUpdate.latest_version}</span>
+                </>
+              ) : (
+                <span>v{appVersion}</span>
+              )}
             </button>
 
             <button

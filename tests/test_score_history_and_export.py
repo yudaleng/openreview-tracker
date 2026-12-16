@@ -1,6 +1,7 @@
 """Tests for score history tracking, trajectories, recent_score_delta, and Rebuttal Markdown export."""
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -336,6 +337,76 @@ class ScoreHistoryTests(unittest.TestCase):
         desc = w.describe_change("P1", before, after)
         self.assertIn("R2", desc)
         self.assertNotIn("R1", desc)
+
+    def test_ensure_columns_tolerates_concurrent_duplicate_column_error(self):
+        class RacingDb:
+            def execute(self, sql, params=()):
+                if sql.startswith("PRAGMA table_info"):
+                    class _Cur:
+                        def fetchall(self):
+                            return [(0, "id", "INTEGER", 0, None, 1)]
+                    return _Cur()
+                if "ADD COLUMN time_source" in sql:
+                    raise sqlite3.OperationalError("duplicate column name: time_source")
+                raise AssertionError(f"Unexpected SQL: {sql}")
+
+        # Must not raise on concurrent duplicate column migration
+        sh._ensure_columns(RacingDb())
+
+    def test_paper_details_timestamp_fallback_ignores_non_finite_and_invalid_values(self):
+        from app.paper_details import build_paper_details
+
+        snap = _make_arr_snapshot("4.0: Good", "4: Strong")
+        snap["R1"]["tmdate"] = float("nan")
+        snap["R1"]["mdate"] = True
+        snap["R1"]["tcdate"] = -5
+        snap["R1"]["cdate"] = 1700002500000
+        details = build_paper_details("P1", snap)
+        r1 = next(n for n in details["notes"] if n["id"] == "R1")
+        self.assertEqual(r1["modified_at"], 1700002500.0)
+
+        snap2 = _make_arr_snapshot("4.0: Good", "4: Strong")
+        snap2["R1"]["tmdate"] = float("inf")
+        snap2["R1"]["mdate"] = 1700003300000
+        details2 = build_paper_details("P1", snap2)
+        r1_2 = next(n for n in details2["notes"] if n["id"] == "R1")
+        self.assertEqual(r1_2["modified_at"], 1700003300.0)
+
+    def test_load_score_history_backfills_full_rows_before_applying_limit(self):
+        db = sqlite3.connect(":memory:")
+        try:
+            sh.initialize(db)
+            # Seed 6 legacy sync rows across two reviews; R_OLD sits below limit=3 by legacy sync ts,
+            # but its real OpenReview timestamp (1700099999) is actually the NEWEST event!
+            rows = [
+                ("P1", 1700001000.0, "R_OLD", "Reviewer Old", "overall_assessment", "Overall", "primary", None, 4.0, None, "4.0", 5.0, "initial", "sync"),
+                ("P1", 1700002000.0, "R_A", "Reviewer A", "overall_assessment", "Overall", "primary", None, 3.0, None, "3.0", 5.0, "initial", "sync"),
+                ("P1", 1700003000.0, "R_B", "Reviewer B", "overall_assessment", "Overall", "primary", None, 3.5, None, "3.5", 5.0, "initial", "sync"),
+                ("P1", 1700004000.0, "R_C", "Reviewer C", "overall_assessment", "Overall", "primary", None, 4.0, None, "4.0", 5.0, "initial", "sync"),
+                ("P1", 1700005000.0, "R_D", "Reviewer D", "overall_assessment", "Overall", "primary", None, 4.5, None, "4.5", 5.0, "initial", "sync"),
+            ]
+            with db:
+                db.executemany(
+                    """INSERT INTO score_history (
+                        paper, recorded_at, review_id, reviewer, field, label, role,
+                        old_numeric, new_numeric, old_raw, new_raw, scale_max, change_type, time_source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+            snap = {
+                "R_OLD": {"id": "R_OLD", "tcdate": 1700099999000, "tmdate": 1700099999000},
+                "R_A": {"id": "R_A", "tcdate": 1700002000000, "tmdate": 1700002000000},
+                "R_B": {"id": "R_B", "tcdate": 1700003000000, "tmdate": 1700003000000},
+                "R_C": {"id": "R_C", "tcdate": 1700004000000, "tmdate": 1700004000000},
+                "R_D": {"id": "R_D", "tcdate": 1700005000000, "tmdate": 1700005000000},
+            }
+            top3 = sh.load_score_history(db, "P1", limit=3, snapshot=snap)
+            self.assertEqual(len(top3), 3)
+            self.assertEqual(top3[0]["review_id"], "R_OLD")
+            self.assertEqual(top3[0]["recorded_at"], 1700099999.0)
+            self.assertEqual(top3[0]["time_source"], "openreview")
+        finally:
+            db.close()
 
 
 class ScoreHistoryAndExportApiTests(unittest.TestCase):

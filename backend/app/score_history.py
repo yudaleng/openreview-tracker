@@ -17,7 +17,11 @@ _BATCH_GROUP_WINDOW_SECONDS = 5.0
 def _ensure_columns(db) -> None:
     cols = {row[1] for row in db.execute("PRAGMA table_info(score_history)").fetchall()}
     if "time_source" not in cols:
-        db.execute("ALTER TABLE score_history ADD COLUMN time_source TEXT NOT NULL DEFAULT 'sync'")
+        try:
+            db.execute("ALTER TABLE score_history ADD COLUMN time_source TEXT NOT NULL DEFAULT 'sync'")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def _has_time_source_column(db) -> bool:
@@ -452,29 +456,64 @@ def load_score_history(
 ) -> list[dict[str, Any]]:
     if db is None:
         return []
+    clamped_limit = max(1, min(int(limit), 1000))
     has_time_source = _has_time_source_column(db)
     try:
+        needs_full_backfill = False
+        if snapshot:
+            if has_time_source:
+                needs_full_backfill = (
+                    db.execute(
+                        "SELECT 1 FROM score_history WHERE paper = ? AND time_source != 'openreview' LIMIT 1",
+                        (pid,),
+                    ).fetchone()
+                    is not None
+                )
+            else:
+                needs_full_backfill = True
+
         if has_time_source:
-            rows = db.execute(
-                """SELECT id, paper, recorded_at, review_id, reviewer, field, label, role,
-                          old_numeric, new_numeric, old_raw, new_raw, scale_max, change_type,
-                          time_source
-                   FROM score_history
-                   WHERE paper = ?
-                   ORDER BY recorded_at DESC, id DESC
-                   LIMIT ?""",
-                (pid, max(1, min(int(limit), 1000))),
-            ).fetchall()
+            if needs_full_backfill:
+                rows = db.execute(
+                    """SELECT id, paper, recorded_at, review_id, reviewer, field, label, role,
+                              old_numeric, new_numeric, old_raw, new_raw, scale_max, change_type,
+                              time_source
+                       FROM score_history
+                       WHERE paper = ?
+                       ORDER BY recorded_at DESC, id DESC""",
+                    (pid,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT id, paper, recorded_at, review_id, reviewer, field, label, role,
+                              old_numeric, new_numeric, old_raw, new_raw, scale_max, change_type,
+                              time_source
+                       FROM score_history
+                       WHERE paper = ?
+                       ORDER BY recorded_at DESC, id DESC
+                       LIMIT ?""",
+                    (pid, clamped_limit),
+                ).fetchall()
         else:
-            rows = db.execute(
-                """SELECT id, paper, recorded_at, review_id, reviewer, field, label, role,
-                          old_numeric, new_numeric, old_raw, new_raw, scale_max, change_type
-                   FROM score_history
-                   WHERE paper = ?
-                   ORDER BY recorded_at DESC, id DESC
-                   LIMIT ?""",
-                (pid, max(1, min(int(limit), 1000))),
-            ).fetchall()
+            if needs_full_backfill:
+                rows = db.execute(
+                    """SELECT id, paper, recorded_at, review_id, reviewer, field, label, role,
+                              old_numeric, new_numeric, old_raw, new_raw, scale_max, change_type
+                       FROM score_history
+                       WHERE paper = ?
+                       ORDER BY recorded_at DESC, id DESC""",
+                    (pid,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT id, paper, recorded_at, review_id, reviewer, field, label, role,
+                              old_numeric, new_numeric, old_raw, new_raw, scale_max, change_type
+                       FROM score_history
+                       WHERE paper = ?
+                       ORDER BY recorded_at DESC, id DESC
+                       LIMIT ?""",
+                    (pid, clamped_limit),
+                ).fetchall()
     except sqlite3.OperationalError:
         return []
 
@@ -511,7 +550,7 @@ def load_score_history(
                     item["recorded_at"], item["time_source"] = patched
             result.sort(key=lambda item: (item["recorded_at"], item["id"]), reverse=True)
 
-    return result
+    return result[:clamped_limit]
 
 
 def build_score_trajectories(history_desc: list[dict[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:

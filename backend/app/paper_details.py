@@ -1,4 +1,5 @@
 """Presentation data built only from the already-visible monitoring snapshot."""
+import math
 from urllib.parse import quote
 
 from .paper_probe import metadata_from_note
@@ -165,12 +166,17 @@ def build_paper_details(pid, snapshot, metadata=None, check=None, account_label=
             dimensions = []
 
         rating = score["raw"] if score else None
-        raw_date = note.get("tmdate") or note.get("mdate") or note.get("tcdate") or note.get("cdate")
-        modified_at = (
-            float(raw_date) / 1000
-            if not isinstance(raw_date, bool) and isinstance(raw_date, (int, float)) and raw_date > 0
-            else None
-        )
+        modified_at = None
+        for ts_key in ("tmdate", "mdate", "tcdate", "cdate"):
+            raw_date = note.get(ts_key)
+            if (
+                not isinstance(raw_date, bool)
+                and isinstance(raw_date, (int, float))
+                and math.isfinite(raw_date)
+                and raw_date > 0
+            ):
+                modified_at = float(raw_date) / 1000.0
+                break
         signatures = note.get("signatures") or []
         fallback_title = TYPE_LABELS[kind]
         if kind == "other":

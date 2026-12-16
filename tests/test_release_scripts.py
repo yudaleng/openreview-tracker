@@ -56,7 +56,7 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         changelog_path = REPO_ROOT / "CHANGELOG.md"
         self.assertTrue(changelog_path.is_file(), "CHANGELOG.md must exist at repo root")
         text = changelog_path.read_text(encoding="utf-8")
-        for tag in ("v0.1.0", "v0.1.1", "v0.1.2", "v0.1.3"):
+        for tag in ("v0.1.0", "v0.1.1", "v0.1.2", "v0.1.3", "v0.1.4"):
             sec = extract_release_notes.extract_changelog_section(text, tag)
             self.assertIsNotNone(sec, f"CHANGELOG.md should document {tag}")
             self.assertGreater(len(sec), 20)
@@ -100,7 +100,43 @@ class ExtractReleaseNotesTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             upd_text = upd_out.read_text(encoding="utf-8")
             self.assertNotIn("docker pull", upd_text)
+            self.assertNotIn("Highlights / 核心更新", upd_text)
             self.assertIn("Select", upd_text)
+
+    def test_updater_notes_strips_redundant_sections_and_preserves_meaningful_subheadings(self):
+        noisy_body = """## Release Highlights (v0.1.4)
+
+### Highlights / 核心更新
+- **Rich Release Notes / 更新日志美化**：Cleanly renders highlights.
+
+### Fixed / 问题修复
+- **Download Progress Bar / 修复进度条**：Streams real-time download progress.
+
+---
+
+## Desktop Installers (Menu Bar / System Tray)
+Download `*.dmg` below.
+```bash
+sudo xattr -cr "/Applications/OpenReview Tracker.app"
+```
+
+## Docker Multi-Arch Image
+```bash
+docker pull ghcr.io/yudaleng/openreview-tracker:latest
+```
+
+**Full Changelog**: https://github.com/yudaleng/openreview-tracker/compare/v0.1.3...v0.1.4
+"""
+        rendered = extract_release_notes.render_updater_notes("v0.1.4", noisy_body)
+        self.assertNotIn("Release Highlights", rendered)
+        self.assertNotIn("Highlights / 核心更新", rendered)
+        self.assertNotIn("Desktop Installers", rendered)
+        self.assertNotIn("Docker", rendered)
+        self.assertNotIn("xattr", rendered)
+        self.assertNotIn("Full Changelog", rendered)
+        self.assertIn("### Fixed / 问题修复", rendered)
+        self.assertIn("Rich Release Notes / 更新日志美化", rendered)
+        self.assertIn("Download Progress Bar / 修复进度条", rendered)
 
     def test_release_notes_and_docs_use_apple_silicon_and_sudo_xattr(self):
         import re

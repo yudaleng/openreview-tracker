@@ -275,7 +275,7 @@ def update_cards(pid, before, after, *, schemas=None, venue_prefs=None, lang=Non
     new_summary = summarize_snapshot_scores(after, schemas=schemas, venue_prefs=venue_prefs, pid=pid)
     score_blocks = score_change_blocks(before, after, schemas=schemas, venue_prefs=venue_prefs, lang=norm_lang)
     has_decision_change = any(
-        before.get(nid) != note and note_kind(note) == "decision"
+        not _note_unchanged(before.get(nid), note) and note_kind(note) == "decision"
         for nid, note in after.items()
     )
     if score_blocks:

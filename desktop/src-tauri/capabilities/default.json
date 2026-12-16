@@ -9,6 +9,7 @@
   },
   "permissions": [
     "core:default",
+    "core:event:default",
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-unminimize",
@@ -25,6 +26,7 @@
     "allow-check-for-updates",
     "allow-install-update",
     "allow-open-external-url",
-    "allow-set-app-language"
+    "allow-set-app-language",
+    "allow-send-desktop-notification"
   ]
 }

@@ -19,7 +19,7 @@ import { formatTime, timeAgo } from '../lib/time';
 import { LanguageSwitcher } from './LanguageSwitcher';
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { state, now, refreshState, pushToast, logout } = useApp();
+  const { state, now, refreshState, pushToast, logout, hasAvailableUpdate, updateResult } = useApp();
   const { locale, t, resolvedTimezone } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
@@ -148,6 +148,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               >
                 <Settings size={15} aria-hidden="true" />
                 <span>{t('nav.settings')}</span>
+                {hasAvailableUpdate && updateResult?.latest_version && (
+                  <span
+                    className="nav-update-badge tabular-nums"
+                    title={t('desktop.updateAvailableTitle', { version: updateResult.latest_version })}
+                    onClick={(ev) => {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                      navigate('/settings?tab=runtime');
+                    }}
+                  >
+                    <span className="nav-update-dot" aria-hidden="true" />
+                    <span>v{updateResult.latest_version}</span>
+                  </span>
+                )}
               </NavLink>
             </nav>
           </div>

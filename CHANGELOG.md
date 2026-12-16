@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.1.4] - 2026-12-16
+
+### Highlights / 核心更新
+- **Real OpenReview Timestamps & Per-Reviewer Score Timeline Cards / 真实 OpenReview 时间戳与按审稿人分组评分时间线卡片** (thanks to **@Deep-Octopus** in PR #18): Preserves real OpenReview `tcdate`/`tmdate` timestamps for score history, silently backfills existing records on upgrade with zero false notifications, groups multi-axis scores into compact per-reviewer timeline cards with one-click jump to the review thread, and hardens concurrent migration, non-finite timestamp fallbacks, full-history backfill before limit slicing, decision card header diffing, and Japanese wording.
+- **Rich In-App Release Notes Rendering / 核心更新富文本清晰呈现**：Replaced raw `<pre>` Markdown dumps with an XSS-safe React release-notes renderer (`ReleaseNotesView`) that extracts concise user-facing highlights, adapts bilingual titles to the active locale, formats bold emphasis and inline code badges cleanly, filters out boilerplate installer/Docker sections, and fixes the double-ellipsis downloading label across all 6 locales.
+- **Cold-Start & 24-Hour Background Auto-Update Checks / 冷启动与每 24 小时自动检测更新**：Automatically checks for updates once per cold app launch (4.5s after boot) and every 24 hours during long-running Menu Bar / System Tray residence (including sleep/wake focus catch-up), displaying subtle `vX.Y.Z` badges in the topbar, Settings tab, and Tray Popover with a one-time native OS notification per release.
+- **Native Real-Time Download Progress Bar / 基于 Tauri v2 原生 Channel 的实时下载进度条**：Replaced unthrottled `win.eval()` progress dispatch with a throttled, cumulative Tauri v2 `Channel` + event stream (`connecting` → `downloading` → `installing`), rendering an immediate native `<progress>` bar with `MB / MB · %` readouts, indeterminate fallback when `Content-Length` is omitted, and signature-verification status.
+
+---
+
 ## [0.1.3] - 2026-12-16
 
 ### Highlights / 核心更新
