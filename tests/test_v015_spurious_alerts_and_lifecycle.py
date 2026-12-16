@@ -1586,34 +1586,36 @@ time.sleep(30)
         self.assertEqual(res2.terminated_pids, [])
         self.assertEqual(res2.still_alive_pids, [43210])
 
-        # 3) Windows CIM parser + fail-closed matcher + Win32 cleanup branch
+        # 3) Real 5-column Win32_Process CIM parser + fail-closed matcher (no fake Env/WorkingDirectory!)
         win_exe = r"C:\Program Files\OpenReview Tracker\sidecar\openreview-tracker-server.exe"
+        win_db = r"C:\Users\alice\AppData\Roaming\OpenReviewTracker\monitor.sqlite3"
         raw_cim = json.dumps([
             {
                 "ProcessId": 5001,
                 "ParentProcessId": 9001,
                 "ExecutablePath": win_exe,
                 "CommandLine": f'"{win_exe}" --subcommand worker',
-                "CreationDate": "20261216000000",
+                "CreationDate": "20261216123456.000000+000",
             },
             {
                 "ProcessId": 5002,
                 "ParentProcessId": 9001,
                 "ExecutablePath": win_exe,
-                "CommandLine": f'"{win_exe}" --subcommand worker',
-                "CreationDate": "20261216000001",
-                "WorkingDirectory": r"C:\Users\alice\AppData\Roaming\OpenReviewTracker",
+                "CommandLine": f'"{win_exe}" --subcommand worker --state-db "{win_db}"',
+                "CreationDate": "/Date(1797424496789)/",
             },
         ])
-        parsed = pc._parse_windows_cim_processes(raw_cim, start_time_fn=lambda pid: f"ticks-{pid}")
+        parsed = pc._parse_windows_cim_processes(raw_cim)
         self.assertEqual(len(parsed), 2)
         self.assertEqual(parsed[0]["argv"], [win_exe, "--subcommand", "worker"])
-        # Entry 5001 has no env/cwd ownership proof -> fail-closed skip; entry 5002 has verified data-dir cwd + dead ppid -> match!
+        self.assertEqual(parsed[1]["argv"], [win_exe, "--subcommand", "worker", "--state-db", win_db])
+        # Entry 5001 has no --state-db and no matching worker.owner.json -> fail-closed skip;
+        # entry 5002 proves exact --state-db in real 5-column CommandLine + dead ppid -> match!
         matched_win = pc.find_legacy_orphan_worker_pids(
             parsed,
             current_pid=6000,
             target_data_dir=r"C:\Users\alice\AppData\Roaming\OpenReviewTracker",
-            target_state_db=r"C:\Users\alice\AppData\Roaming\OpenReviewTracker\monitor.sqlite3",
+            target_state_db=win_db,
             expected_exe=win_exe,
             platform_name="win32",
             pid_alive_fn=lambda ppid: False,
@@ -1861,6 +1863,429 @@ time.sleep(30)
                 with patch.object(w.stop, "wait"):
                     w.deliver(db, reboot_sent.append, now=1001.0)
                 self.assertEqual(reboot_sent, ["reboot-card"])
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_r4_p1_1_supervisor_persists_survivors_across_empty_scans_and_real_5col_windows_cim(self):
+        """R4-P1-1: Supervisor retains survivor PID+start_time across empty scans; Windows uses real 5-column CIM + owner record."""
+        exe = "/Applications/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server"
+        with tempfile.TemporaryDirectory() as tmp:
+            state_db = str((Path(tmp) / "monitor.sqlite3").resolve())
+            store = Store(tmp)
+            with store.lock:
+                store.data["enabled"] = True
+                store.data["config"] = {"papers": ["P1"], "accounts": {}}
+                store.save()
+            sup = Supervisor(store)
+
+            entry = {
+                "pid": 43210,
+                "ppid": 1,
+                "start_time": "1700000000.123456",
+                "exe_path": exe,
+                "argv": [exe, "--subcommand", "worker"],
+                "env": {"MONITOR_SETTINGS_DIR": tmp, "STATE_DB": state_db},
+            }
+
+            # Round 1: verified orphan found, TERM sent, second re-verify fails transiently while still alive -> deferred!
+            # Round 2: _list_process_entries returns [] (timeout/empty scan) while PID 43210 is STILL alive -> STILL deferred!
+            # Round 3: PID 43210 finally exits (is_process_alive=False) -> Supervisor clears survivor and starts worker!
+            scan_results = iter([[entry], [], []])
+            reverify_results = iter([True, False, False])
+            alive_state = {"alive": True}
+            signals_sent = []
+
+            with (
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": "tok-123"}, clear=False),
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "executable", exe),
+                patch.object(pc.sys, "platform", "darwin"),
+                patch.object(pc, "_list_process_entries", side_effect=lambda: next(scan_results)),
+                patch.object(pc, "_reverify_posix_orphan", side_effect=lambda *a, **kw: next(reverify_results)),
+                patch.object(pc.os, "kill", side_effect=lambda p, s: signals_sent.append((p, s))),
+                patch.object(pc, "_wait_posix_exit", return_value=False),
+                patch.object(pc, "is_process_alive", side_effect=lambda p, **kw: alive_state["alive"]),
+                patch("app.monitor_web.is_process_alive", side_effect=lambda p, **kw: alive_state["alive"]),
+                patch("app.monitor_web.subprocess.Popen") as popen_mock,
+            ):
+                # Round 1: blocks and remembers (43210 -> start_time)
+                self.assertFalse(sup.start())
+                popen_mock.assert_not_called()
+                self.assertEqual(sup._pending_orphan_survivors, {43210: "1700000000.123456"})
+
+                # Round 2: scan returns [], re-verify still fails, PID 43210 STILL alive -> MUST STILL BLOCK!
+                self.assertFalse(sup.start())
+                popen_mock.assert_not_called()
+                self.assertEqual(sup._pending_orphan_survivors, {43210: "1700000000.123456"})
+
+                # Round 3: PID 43210 exits -> clears block and starts worker with --state-db!
+                alive_state["alive"] = False
+                fake_proc = popen_mock.return_value
+                fake_proc.stdout = iter([])
+                fake_proc.poll.return_value = None
+                self.assertTrue(sup.start())
+                self.assertEqual(sup._pending_orphan_survivors, {})
+                popen_mock.assert_called_once()
+                spawn_argv = popen_mock.call_args.args[0]
+                self.assertIn("--state-db", spawn_argv)
+                self.assertIn(state_db, spawn_argv)
+
+        # Windows 5-column Win32_Process CIM + worker.owner.json + CIM CreationDate <-> FILETIME correlation
+        win_exe = r"C:\Program Files\OpenReview Tracker\sidecar\openreview-tracker-server.exe"
+        win_db = r"C:\Users\alice\AppData\Roaming\OpenReviewTracker\monitor.sqlite3"
+        cim_ticks_5003 = pc._cim_creation_date_to_filetime_ticks("/Date(1797424496789)/")
+        self.assertIsNotNone(cim_ticks_5003)
+        self.assertTrue(pc._windows_creation_times_match(str(cim_ticks_5003), str(cim_ticks_5003 + 5_000_000)))
+        self.assertFalse(pc._windows_creation_times_match(str(cim_ticks_5003), str(cim_ticks_5003 + 600_000_000)))
+
+        raw_5col = json.dumps([
+            {
+                "ProcessId": 5001,
+                "ParentProcessId": 9001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "20261216123456.000000+000",
+            },
+            {
+                "ProcessId": 5002,
+                "ParentProcessId": 9001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker --state-db "{win_db}"',
+                "CreationDate": "20261216123456.789012+000",
+            },
+            {
+                "ProcessId": 5003,
+                "ParentProcessId": 9001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "/Date(1797424496789)/",
+            },
+            {
+                "ProcessId": 5004,
+                "ParentProcessId": 9001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "/Date(1797499999000)/",
+            },
+        ])
+        parsed_5col = pc._parse_windows_cim_processes(raw_5col)
+        owner_5003 = {
+            "pid": 5003,
+            "exe_path": win_exe,
+            "state_db": win_db,
+            "start_time": str(cim_ticks_5003 + 1000),
+        }
+        matched_5col = pc.find_legacy_orphan_worker_pids(
+            parsed_5col,
+            current_pid=6000,
+            target_data_dir=r"C:\Users\alice\AppData\Roaming\OpenReviewTracker",
+            target_state_db=win_db,
+            expected_exe=win_exe,
+            platform_name="win32",
+            pid_alive_fn=lambda ppid: False,
+            owner_record=owner_5003,
+        )
+        # 5001 fails closed (no --state-db, no owner match); 5002 matches --state-db; 5003 matches owner_record;
+        # 5004 has wrong pid/CreationDate -> rejected!
+        self.assertEqual(matched_5col, [5002, 5003])
+
+    def test_r4_p1_2_purge_tombstone_blocks_inflight_check_with_and_without_readd(self):
+        """R4-P1-2: Permanent remove advances monotonic tombstone so in-flight /check cannot pollute DB or overwrite re-added paper."""
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+
+            def _make_snap(pid: str, score: int, tmdate_ms: int, *, include_c: bool):
+                snap = {
+                    pid: {
+                        "id": pid,
+                        "content": {
+                            "title": {"value": f"Tombstone Paper {pid}"},
+                            "venue": {"value": "ICLR 2026"},
+                            "venueid": {"value": "ICLR.cc/2026/Conference"},
+                        },
+                    },
+                    f"{pid}_R1": {
+                        "id": f"{pid}_R1",
+                        "replyto": pid,
+                        "tcdate": 1700000001000,
+                        "tmdate": tmdate_ms,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                        "signatures": ["ICLR.cc/2026/Conference/Reviewer_T1"],
+                        "content": {"rating": {"value": f"{score}: score {score}"}, "summary": {"value": f"v{score}"}},
+                    },
+                }
+                if include_c:
+                    snap[f"{pid}_C1"] = {
+                        "id": f"{pid}_C1",
+                        "replyto": f"{pid}_R1",
+                        "tcdate": 1700000002000,
+                        "tmdate": 1700000002000,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Official_Comment"],
+                        "signatures": ["ICLR.cc/2026/Conference/Authors"],
+                        "content": {"comment": {"value": "Old comment"}},
+                    }
+                return snap
+
+            with closing(w.connect(db_path)) as db:
+                g1 = w.allocate_fetch_generation(db, "P42A")
+                w.observe(db, "P42A", _make_snap("P42A", 8, 1700000008000, include_c=True), silent=True, fetch_gen=g1)
+                g2 = w.allocate_fetch_generation(db, "P42B")
+                w.observe(db, "P42B", _make_snap("P42B", 8, 1700000008000, include_c=True), silent=True, fetch_gen=g2)
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = False
+                store.data["config"] = {
+                    "papers": ["P42A", "P42B"],
+                    "paper_accounts": {"P42A": None, "P42B": None},
+                    "paper_metadata": {
+                        "P42A": {"title": "Tombstone Paper P42A", "venue": "ICLR 2026", "venue_id": "ICLR.cc/2026/Conference"},
+                        "P42B": {"title": "Tombstone Paper P42B", "venue": "ICLR 2026", "venue_id": "ICLR.cc/2026/Conference"},
+                    },
+                    "accounts": {},
+                }
+                store.save()
+
+            token = "test-desktop-token-0123456789abcdef"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+
+            # --- Scenario 1: In-flight /check on P42A blocked -> permanent delete (no re-add) -> old /check unblocks ---
+            a_started = threading.Event()
+            a_release = threading.Event()
+            a_resp = {}
+
+            def _sync_p42a(pid, env, *, silent=False):
+                with closing(w.connect(db_path)) as conn:
+                    def _blocking_fetch(p, with_context=False, **kw):
+                        a_started.set()
+                        self.assertTrue(a_release.wait(timeout=5.0))
+                        snap = _make_snap(p, 8, 1700000008000, include_c=True)
+                        return (snap, None, None) if with_context else snap
+
+                    with patch.object(w, "fetch_snapshot", side_effect=_blocking_fetch):
+                        return w.check_paper_once(conn, pid, silent=silent, refresh_calendar=False)
+
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch("app.monitor_web.sync_single_paper", side_effect=_sync_p42a),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    def _call_check_a():
+                        a_resp["resp"] = client.post("/api/monitors/P42A/check", json={}, headers=hdr)
+
+                    t_a = threading.Thread(target=_call_check_a)
+                    t_a.start()
+                    self.assertTrue(a_started.wait(timeout=5.0))
+
+                    # Permanently remove P42A while /check (gen=2) is blocked in-flight.
+                    rm_a = client.post("/api/monitors/P42A/remove", json={"purge_snapshot": True}, headers=hdr)
+                    self.assertEqual(rm_a.status_code, 200, rm_a.text)
+
+                    a_release.set()
+                    t_a.join(timeout=5.0)
+                    # Route sees removed paper (404 from paper_details) and DB MUST remain completely clean!
+                    self.assertEqual(a_resp["resp"].status_code, 404)
+
+            with closing(w.connect(db_path)) as db:
+                self.assertIsNone(db.execute("SELECT body FROM snapshots WHERE paper='P42A'").fetchone())
+                self.assertEqual(db.execute("SELECT count(*) FROM note_timestamps WHERE paper='P42A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM score_history WHERE paper='P42A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM checks WHERE paper='P42A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM check_errors WHERE paper='P42A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                meta_a = db.execute(
+                    "SELECT next_fetch_gen, committed_fetch_gen FROM paper_sync_meta WHERE paper='P42A'"
+                ).fetchone()
+                self.assertEqual(meta_a, (3, 3))
+
+            # --- Scenario 2: In-flight /check on P42B (gen=2) blocked -> purge -> re-add & commit score 9 -> old /check unblocks ---
+            b_started = threading.Event()
+            b_release = threading.Event()
+            b_resp = {}
+
+            def _sync_p42b(pid, env, *, silent=False):
+                with closing(w.connect(db_path)) as conn:
+                    def _blocking_fetch(p, with_context=False, **kw):
+                        b_started.set()
+                        self.assertTrue(b_release.wait(timeout=5.0))
+                        snap = _make_snap(p, 8, 1700000008000, include_c=True)
+                        return (snap, None, None) if with_context else snap
+
+                    with patch.object(w, "fetch_snapshot", side_effect=_blocking_fetch):
+                        return w.check_paper_once(conn, pid, silent=silent, refresh_calendar=False)
+
+            readd_info = {
+                "id": "P42B",
+                "title": "Tombstone Paper P42B",
+                "venue": "ICLR 2026",
+                "venue_id": "ICLR.cc/2026/Conference",
+                "visible_notes": 2,
+                "access": "public",
+            }
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch("app.monitor_web.sync_single_paper", side_effect=_sync_p42b),
+                patch("app.monitor_web.detect_paper", return_value=readd_info),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    def _call_check_b():
+                        b_resp["resp"] = client.post("/api/monitors/P42B/check", json={}, headers=hdr)
+
+                    t_b = threading.Thread(target=_call_check_b)
+                    t_b.start()
+                    self.assertTrue(b_started.wait(timeout=5.0))
+
+                    # Permanently purge P42B, then re-add P42B via real API routes.
+                    rm_b = client.post("/api/monitors/P42B/remove", json={"purge_snapshot": True}, headers=hdr)
+                    self.assertEqual(rm_b.status_code, 200, rm_b.text)
+                    prev_b = client.post("/api/monitors/preview", json={"url": "P42B"}, headers=hdr)
+                    self.assertEqual(prev_b.status_code, 200, prev_b.text)
+                    add_b = client.post(
+                        "/api/monitors",
+                        json={"preview_token": prev_b.json()["preview_token"]},
+                        headers=hdr,
+                    )
+                    self.assertEqual(add_b.status_code, 200, add_b.text)
+
+                    # New monitor sync commits rating 9 (comment C1 removed) on generation 4 (> tombstone 3 > stale 2).
+                    with closing(w.connect(db_path)) as conn2:
+                        new_gen = w.allocate_fetch_generation(conn2, "P42B")
+                        self.assertGreater(new_gen, 3)
+                        res_new = w.observe(
+                            conn2,
+                            "P42B",
+                            _make_snap("P42B", 9, 1700000009000, include_c=False),
+                            lang="zh-CN",
+                            fetch_gen=new_gen,
+                        )
+                        self.assertTrue(res_new["changed"] and res_new["notified"])
+                        outbox_after_readd = conn2.execute("SELECT count(*) FROM outbox").fetchone()[0]
+
+                    # Now unblock the old pre-removal /check (gen=2): MUST NOT regress score 9 or add alerts!
+                    b_release.set()
+                    t_b.join(timeout=5.0)
+                    self.assertEqual(b_resp["resp"].status_code, 200, b_resp["resp"].text)
+                    self.assertEqual(b_resp["resp"].json()["sync"]["changed"], False)
+                    self.assertEqual(b_resp["resp"].json()["sync"]["notified"], False)
+
+            with closing(w.connect(db_path)) as db:
+                snap_b = w.load_snapshot(db, "P42B")
+                self.assertEqual(snap_b["P42B_R1"]["content"]["rating"]["value"], "9: score 9")
+                self.assertEqual(snap_b["P42B_R1"]["tmdate"], 1700000009000)
+                self.assertNotIn("P42B_C1", snap_b)
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], outbox_after_readd)
+
+    def test_r4_p1_3_immutable_boot_session_uuid_and_none_boot_id_protect_active_lease(self):
+        """R4-P1-3: macOS uses immutable kern.bootsessionuuid; unavailable boot_id returns None (never per-PID) and preserves active lease."""
+        # 1) On macOS, verify get_system_boot_id() returns kern.bootsessionuuid across two independent subprocesses.
+        if sys.platform == "darwin":
+            expected_uuid = subprocess.run(
+                ["sysctl", "-n", "kern.bootsessionuuid"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=True,
+            ).stdout.strip()
+            pc._BOOT_ID_CACHE = None
+            got = pc.get_system_boot_id()
+            self.assertEqual(got, expected_uuid)
+            self.assertFalse(got.startswith("darwin-"))
+            self.assertFalse(got.startswith("fallback-"))
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "backend")
+            p1 = subprocess.run(
+                [sys.executable, "-c", "from app import platform_compat as pc; print(pc.get_system_boot_id())"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout.strip()
+            p2 = subprocess.run(
+                [sys.executable, "-c", "from app import platform_compat as pc; print(pc.get_system_boot_id())"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(p1, expected_uuid)
+            self.assertEqual(p2, expected_uuid)
+
+        # 2) When system boot ID is unavailable, get_system_boot_id() returns None (never per-PID fallback!).
+        orig_cache = pc._BOOT_ID_CACHE
+        try:
+            pc._BOOT_ID_CACHE = None
+            with patch.object(pc, "_read_macos_boot_session_uuid", return_value=None), patch.object(
+                pc.sys, "platform", "darwin"
+            ):
+                self.assertIsNone(pc.get_system_boot_id())
+        finally:
+            pc._BOOT_ID_CACHE = orig_cache
+
+        # 3) With boot_id=None, wall-clock jump 1000 -> 1121 MUST NOT let Worker B steal active Worker A's monotonic lease.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "outbox_none_boot.sqlite3")
+            with closing(w.connect(db_path)) as db, db:
+                db.execute("INSERT INTO outbox(body, channel_id, next_try) VALUES (?, '', 0)", ("none-boot-card",))
+
+            wall_clock = {"now": 1000.0}
+            a_in_flight = threading.Event()
+            b_done = threading.Event()
+            deliveries = []
+            lock = threading.Lock()
+            errors = []
+
+            def worker_a():
+                conn_a = w.connect(db_path)
+                try:
+                    def slow_sender(body):
+                        a_in_flight.set()
+                        self.assertTrue(b_done.wait(timeout=5.0))
+                        with lock:
+                            deliveries.append(("A", body))
+
+                    w.deliver(conn_a, slow_sender)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    conn_a.close()
+
+            def worker_b():
+                conn_b = w.connect(db_path)
+                try:
+                    self.assertTrue(a_in_flight.wait(timeout=5.0))
+                    wall_clock["now"] = 1121.0
+
+                    def second_sender(body):
+                        with lock:
+                            deliveries.append(("B", body))
+
+                    w.deliver(conn_b, second_sender)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    b_done.set()
+                    conn_b.close()
+
+            with (
+                patch.object(w, "get_system_boot_id", return_value=None),
+                patch.object(w.time, "time", side_effect=lambda: wall_clock["now"]),
+                patch.object(w.stop, "wait"),
+            ):
+                ta = threading.Thread(target=worker_a)
+                tb = threading.Thread(target=worker_b)
+                ta.start()
+                tb.start()
+                ta.join(timeout=10.0)
+                tb.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(deliveries, [("A", "none-boot-card")])
+            with closing(w.connect(db_path)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
 
 

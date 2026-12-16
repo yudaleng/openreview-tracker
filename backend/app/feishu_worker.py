@@ -32,12 +32,15 @@ from .i18n import all_localized_values, load_runtime_locale, normalize_locale, n
 from .platform_compat import (
     adjust_schedules_after_wake,
     alarm_guard,
-    current_boot_id,
+    clear_worker_owner_record,
     detect_sleep_wake,
+    get_system_boot_id,
     install_signal_handlers,
     is_parent_alive,
     is_process_alive,
+    process_start_time,
     try_acquire_singleton_lock,
+    write_worker_owner_record,
 )
 
 log = logging.getLogger("monitor")
@@ -262,6 +265,59 @@ def _advance_committed_fetch_gen(db, pid: str, fetch_gen: int | None) -> None:
         )
     except sqlite3.OperationalError:
         pass
+
+
+def tombstone_paper_generation(db, pid: str) -> int:
+    """Monotonically advance both next_fetch_gen and committed_fetch_gen when removing/purging a paper.
+
+    Caller owns transaction boundaries when already inside BEGIN IMMEDIATE; otherwise acquires
+    BEGIN IMMEDIATE. Never deletes the paper_sync_meta row, so any pre-removal in-flight fetch
+    (with an older fetch_gen) is rejected whether the paper stays removed or is re-added later.
+    """
+    if db is None:
+        return 0
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        try:
+            db.execute(
+                """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
+                   VALUES (?, 1, 1)
+                   ON CONFLICT(paper) DO UPDATE SET
+                       next_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1,
+                       committed_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1""",
+                (pid,),
+            )
+        except sqlite3.OperationalError:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS paper_sync_meta (
+                       paper TEXT PRIMARY KEY,
+                       next_fetch_gen INTEGER NOT NULL DEFAULT 0,
+                       committed_fetch_gen INTEGER NOT NULL DEFAULT 0
+                   )"""
+            )
+            db.execute(
+                """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
+                   VALUES (?, 1, 1)
+                   ON CONFLICT(paper) DO UPDATE SET
+                       next_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1,
+                       committed_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1""",
+                (pid,),
+            )
+        row = db.execute(
+            "SELECT committed_fetch_gen FROM paper_sync_meta WHERE paper=?",
+            (pid,),
+        ).fetchone()
+        gen = int(row[0]) if row else 1
+        if started_tx:
+            db.commit()
+        return gen
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def _ensure_note_timestamps_columns(db):
@@ -720,6 +776,7 @@ def _ensure_outbox_columns(db):
         ("lease_boot_id", "ALTER TABLE outbox ADD COLUMN lease_boot_id TEXT NOT NULL DEFAULT ''"),
         ("lease_pid", "ALTER TABLE outbox ADD COLUMN lease_pid INTEGER NOT NULL DEFAULT 0"),
         ("lease_mono_until", "ALTER TABLE outbox ADD COLUMN lease_mono_until REAL NOT NULL DEFAULT 0"),
+        ("lease_owner_start", "ALTER TABLE outbox ADD COLUMN lease_owner_start TEXT NOT NULL DEFAULT ''"),
     ]
     for col, ddl in additions:
         if col not in cols:
@@ -765,7 +822,7 @@ def connect(path):
                 next_try REAL NOT NULL DEFAULT 0, channel_id TEXT NOT NULL DEFAULT '',
                 reminder_id TEXT, msg_id TEXT NOT NULL DEFAULT '', lease_token TEXT NOT NULL DEFAULT '',
                 lease_boot_id TEXT NOT NULL DEFAULT '', lease_pid INTEGER NOT NULL DEFAULT 0,
-                lease_mono_until REAL NOT NULL DEFAULT 0
+                lease_mono_until REAL NOT NULL DEFAULT 0, lease_owner_start TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS checks (
@@ -1043,6 +1100,57 @@ def observe(db, pid, snapshot, *, silent=False, lang=None, fetch_gen=None, allow
     return result
 
 
+def _record_check_success_if_current(db, pid: str, checked_at: float, *, fetch_gen: int | None, resolved_fn, clear_cooldown_fn) -> bool:
+    """Atomically persist check success only if fetch_gen has not been tombstoned/superseded."""
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        if fetch_gen is not None and int(fetch_gen) < _read_committed_fetch_gen(db, pid):
+            if started_tx:
+                db.commit()
+            return False
+        db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, checked_at))
+        resolved_fn(db, pid, checked_at)
+        clear_cooldown_fn(db, pid)
+        if started_tx:
+            db.commit()
+        return True
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def _record_check_failure_if_current(db, pid: str, error: dict, now: float, *, fetch_gen: int | None, record_fn) -> int | None:
+    """Atomically persist check failure diagnostics only if fetch_gen has not been tombstoned/superseded."""
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        if fetch_gen is not None and int(fetch_gen) < _read_committed_fetch_gen(db, pid):
+            if started_tx:
+                db.commit()
+            return None
+        row = db.execute("SELECT failures FROM checks WHERE paper=?", (pid,)).fetchone()
+        failures = (row[0] if row else 0) + 1
+        db.execute(
+            "INSERT INTO checks(paper, failures) VALUES (?, ?) "
+            "ON CONFLICT(paper) DO UPDATE SET failures=excluded.failures",
+            (pid, failures),
+        )
+        record_fn(db, pid, error, now)
+        if started_tx:
+            db.commit()
+        return failures
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
 def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
     """Fetch a single paper, update snapshot/checks/progress in SQLite, and return sync metadata."""
     from .account_failover import (
@@ -1053,6 +1161,7 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
     from .check_diagnostics import details, record, resolved
     now = time.time()
     failover_meta = None
+    fetch_gen = None
     try:
         fetch_gen = allocate_fetch_generation(db, pid)
         try:
@@ -1077,11 +1186,15 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
             failover_meta = failover_result["failover"]
         outcome = observe(db, pid, snapshot, silent=silent, fetch_gen=fetch_gen)
         checked_at = time.time()
-        with db:
-            db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, checked_at))
-            resolved(db, pid, checked_at)
-            clear_failover_cooldown(db, pid)
-        if refresh_calendar:
+        still_current = _record_check_success_if_current(
+            db,
+            pid,
+            checked_at,
+            fetch_gen=fetch_gen,
+            resolved_fn=resolved,
+            clear_cooldown_fn=clear_failover_cooldown,
+        )
+        if refresh_calendar and still_current:
             try:
                 from .paper_progress import refresh_progress
                 refresh_progress(db, pid, client, root, now=checked_at)
@@ -1098,15 +1211,7 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
         return summary
     except Exception as exc:
         error = details(exc)
-        row = db.execute("SELECT failures FROM checks WHERE paper=?", (pid,)).fetchone()
-        failures = (row[0] if row else 0) + 1
-        with db:
-            db.execute(
-                "INSERT INTO checks(paper, failures) VALUES (?, ?) "
-                "ON CONFLICT(paper) DO UPDATE SET failures=excluded.failures",
-                (pid, failures),
-            )
-            record(db, pid, error, now)
+        _record_check_failure_if_current(db, pid, error, now, fetch_gen=fetch_gen, record_fn=record)
         raise
 
 
@@ -1118,22 +1223,29 @@ def _is_outbox_row_claimable(
     lease_pid: int,
     lease_mono_until: float,
     *,
-    cur_boot_id: str,
+    cur_boot_id: str | None,
     now_mono: float,
+    lease_owner_start: str = "",
 ) -> bool:
     """Decide whether an outbox row may be claimed, insulating active leases from wall-clock jumps."""
     if not lease_token:
         return float(next_try) <= float(now)
-    if lease_boot_id and lease_boot_id == cur_boot_id and lease_mono_until and float(lease_mono_until) > 0:
+    # Only declare a cross-reboot transition when BOTH boot session UUIDs are known and distinct.
+    if lease_boot_id and cur_boot_id and lease_boot_id != cur_boot_id:
+        return float(next_try) <= float(now)
+    # Same boot session OR boot ID unavailable: honor monotonic lease + live owner identity.
+    if lease_mono_until and float(lease_mono_until) > 0:
+        expected_start = lease_owner_start or None
         owner_alive = (int(lease_pid) == os.getpid()) or (
-            int(lease_pid) > 0 and is_process_alive(int(lease_pid))
+            int(lease_pid) > 0 and is_process_alive(int(lease_pid), expected_start_time=expected_start)
         )
         if owner_alive and float(lease_mono_until) > float(now_mono):
-            # Active live owner within its monotonic lease window: immune to wall-clock jumps.
+            # Active live owner within its monotonic lease window: immune to wall-clock jumps
+            # and never mistaken for a cross-reboot lease when boot_id is unavailable.
             return False
         # Either the monotonic lease genuinely expired or the owning process exited/crashed.
         return True
-    # Cross-reboot lease (boot_id changed) or synthetic calendar-clock lease: use calendar next_try.
+    # Synthetic calendar-clock lease (lease_mono_until <= 0): use calendar next_try.
     return float(next_try) <= float(now)
 
 
@@ -1149,25 +1261,26 @@ def _claim_outbox_row(
     lease_until = float(now) + float(lease_seconds)
     lease_token = secrets.token_hex(16)
     fallback_msg_id = secrets.token_hex(16)
-    cur_boot_id = current_boot_id()
+    cur_boot_id = get_system_boot_id()
     now_mono = time.monotonic()
-    new_boot_id = cur_boot_id if enforce_monotonic_lease else ""
+    new_boot_id = (cur_boot_id or "") if enforce_monotonic_lease else ""
     new_pid = os.getpid() if enforce_monotonic_lease else 0
     new_mono_until = (now_mono + float(lease_seconds)) if enforce_monotonic_lease else 0.0
+    new_owner_start = (process_start_time(os.getpid()) or "") if enforce_monotonic_lease else ""
 
     if db.in_transaction:
         db.commit()
     db.execute("BEGIN IMMEDIATE")
     try:
         meta = db.execute(
-            """SELECT next_try, lease_token, lease_boot_id, lease_pid, lease_mono_until
+            """SELECT next_try, lease_token, lease_boot_id, lease_pid, lease_mono_until, lease_owner_start
                FROM outbox WHERE id=?""",
             (oid,),
         ).fetchone()
         if meta is None:
             db.commit()
             return None
-        row_next_try, row_lease_token, row_boot_id, row_pid, row_mono_until = meta
+        row_next_try, row_lease_token, row_boot_id, row_pid, row_mono_until, row_owner_start = meta
         if not _is_outbox_row_claimable(
             row_next_try,
             float(now),
@@ -1177,6 +1290,7 @@ def _claim_outbox_row(
             float(row_mono_until or 0.0),
             cur_boot_id=cur_boot_id,
             now_mono=now_mono,
+            lease_owner_start=row_owner_start or "",
         ):
             db.commit()
             return None
@@ -1187,6 +1301,7 @@ def _claim_outbox_row(
                    lease_boot_id=?,
                    lease_pid=?,
                    lease_mono_until=?,
+                   lease_owner_start=?,
                    msg_id=CASE WHEN msg_id='' THEN ? ELSE msg_id END
                WHERE id=? AND lease_token=?""",
             (
@@ -1195,6 +1310,7 @@ def _claim_outbox_row(
                 new_boot_id,
                 new_pid,
                 new_mono_until,
+                new_owner_start,
                 fallback_msg_id,
                 oid,
                 row_lease_token or "",
@@ -1227,11 +1343,12 @@ def _claim_next_due_outbox_row(
     from .milestone_reminders import expire_before_send
 
     lease_until = float(now) + float(lease_seconds)
-    cur_boot_id = current_boot_id()
+    cur_boot_id = get_system_boot_id()
     now_mono = time.monotonic()
-    new_boot_id = cur_boot_id if enforce_monotonic_lease else ""
+    new_boot_id = (cur_boot_id or "") if enforce_monotonic_lease else ""
     new_pid = os.getpid() if enforce_monotonic_lease else 0
     new_mono_until = (now_mono + float(lease_seconds)) if enforce_monotonic_lease else 0.0
+    new_owner_start = (process_start_time(os.getpid()) or "") if enforce_monotonic_lease else ""
 
     if db.in_transaction:
         db.commit()
@@ -1239,7 +1356,7 @@ def _claim_next_due_outbox_row(
     try:
         for _ in range(25):
             row = db.execute(
-                """SELECT id, next_try, reminder_id, lease_token, lease_boot_id, lease_pid, lease_mono_until
+                """SELECT id, next_try, reminder_id, lease_token, lease_boot_id, lease_pid, lease_mono_until, lease_owner_start
                    FROM outbox
                    WHERE channel_id=? ORDER BY id LIMIT 1""",
                 (channel_id,),
@@ -1247,7 +1364,7 @@ def _claim_next_due_outbox_row(
             if row is None:
                 db.commit()
                 return None
-            oid, next_try, reminder_id, row_lease_token, row_boot_id, row_pid, row_mono_until = row
+            oid, next_try, reminder_id, row_lease_token, row_boot_id, row_pid, row_mono_until, row_owner_start = row
             if expire_before_send(db, oid, now, reminder_id=reminder_id, commit=False):
                 continue
             if not _is_outbox_row_claimable(
@@ -1259,6 +1376,7 @@ def _claim_next_due_outbox_row(
                 float(row_mono_until or 0.0),
                 cur_boot_id=cur_boot_id,
                 now_mono=now_mono,
+                lease_owner_start=row_owner_start or "",
             ):
                 db.commit()
                 return None
@@ -1271,6 +1389,7 @@ def _claim_next_due_outbox_row(
                        lease_boot_id=?,
                        lease_pid=?,
                        lease_mono_until=?,
+                       lease_owner_start=?,
                        msg_id=CASE WHEN msg_id='' THEN ? ELSE msg_id END
                    WHERE id=? AND lease_token=?""",
                 (
@@ -1279,6 +1398,7 @@ def _claim_next_due_outbox_row(
                     new_boot_id,
                     new_pid,
                     new_mono_until,
+                    new_owner_start,
                     fallback_msg_id,
                     oid,
                     row_lease_token or "",
@@ -1406,7 +1526,7 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_sec
                 db.execute(
                     """UPDATE outbox
                        SET attempts=attempts+1, next_try=?, lease_token='',
-                           lease_boot_id='', lease_pid=0, lease_mono_until=0
+                           lease_boot_id='', lease_pid=0, lease_mono_until=0, lease_owner_start=''
                        WHERE id=? AND msg_id=? AND lease_token=?""",
                     (retry_at, oid, msg_id, lease_token),
                 )
@@ -1587,7 +1707,10 @@ def main():
     parser.add_argument("--test-notification", action="store_true")
     parser.add_argument("--check-paper", default="")
     parser.add_argument("--silent", action="store_true")
+    parser.add_argument("--state-db", default="")
     args = parser.parse_args()
+    if args.state_db:
+        os.environ["STATE_DB"] = args.state_db
     if args.healthcheck:
         raise SystemExit(healthcheck())
     if args.check_paper:
@@ -1608,7 +1731,7 @@ def main():
     if bool(os.getenv("OPENREVIEW_USERNAME")) != bool(os.getenv("OPENREVIEW_PASSWORD")):
         raise ValueError("Set both OPENREVIEW_USERNAME and OPENREVIEW_PASSWORD")
     interval = max(60, int(os.getenv("POLL_INTERVAL_SECONDS", "300")))
-    state_db = os.getenv("STATE_DB", "/data/monitor.sqlite3")
+    state_db = args.state_db or os.getenv("STATE_DB", "/data/monitor.sqlite3")
     expected_ppid = _expected_parent_pid()
     expected_start_time = _expected_parent_start_time()
     lock_file = worker_lock_path(state_db)
@@ -1617,6 +1740,10 @@ def main():
         log.warning("Another monitor worker is already active for %s; exiting cleanly", lock_file)
         return
     try:
+        try:
+            write_worker_owner_record(state_db)
+        except OSError:
+            pass
         db = connect(state_db)
         # A hung SDK call exits the process on POSIX, allowing the supervisor to recover it.
         def deadline(signum, frame):
@@ -1678,10 +1805,14 @@ def main():
                                             root = failover_result["root"]
                                             observe(db, pid, snapshot, fetch_gen=fetch_gen)
                                             now_ok = time.time()
-                                            with db:
-                                                db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, now_ok))
-                                                resolved(db, pid, now_ok)
-                                                clear_failover_cooldown(db, pid)
+                                            still_current = _record_check_success_if_current(
+                                                db,
+                                                pid,
+                                                now_ok,
+                                                fetch_gen=fetch_gen,
+                                                resolved_fn=resolved,
+                                                clear_cooldown_fn=clear_failover_cooldown,
+                                            )
                                             failures.pop(pid, None)
                                             next_checks[pid] = time.monotonic() + interval
                                             fo = failover_result["failover"]
@@ -1689,7 +1820,8 @@ def main():
                                                 "Auto-switched paper %s account from %s to %s (%s)",
                                                 pid, fo["from_label"], fo["to_label"], fo["reason"],
                                             )
-                                            context = (client, root)
+                                            if still_current:
+                                                context = (client, root)
                                             switched = True
                                     except Exception as exc:
                                         log.warning(
@@ -1711,6 +1843,7 @@ def main():
                             continue
                         context = None
                         with alarm_guard(120):
+                            fetch_gen = None
                             try:
                                 failover_result = None
                                 fetch_gen = allocate_fetch_generation(db, pid)
@@ -1744,10 +1877,14 @@ def main():
                                     root = failover_result["root"]
                                 observe(db, pid, snapshot, fetch_gen=fetch_gen)
                                 now_ok = time.time()
-                                with db:
-                                    db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, now_ok))
-                                    resolved(db, pid, now_ok)
-                                    clear_failover_cooldown(db, pid)
+                                still_current = _record_check_success_if_current(
+                                    db,
+                                    pid,
+                                    now_ok,
+                                    fetch_gen=fetch_gen,
+                                    resolved_fn=resolved,
+                                    clear_cooldown_fn=clear_failover_cooldown,
+                                )
                                 failures.pop(pid, None)
                                 next_checks[pid] = time.monotonic() + interval
                                 if failover_result is not None:
@@ -1758,14 +1895,21 @@ def main():
                                     )
                                 else:
                                     log.info("Checked paper %s", pid)
-                                context = (client, root)
+                                if still_current:
+                                    context = (client, root)
                             except Exception as exc:
                                 error = details(exc)
-                                failures[pid] = failures.get(pid, 0) + 1
-                                with db:
-                                    db.execute("INSERT INTO checks(paper, failures) VALUES (?, ?) ON CONFLICT(paper) "
-                                               "DO UPDATE SET failures=excluded.failures", (pid, failures[pid]))
-                                    record(db,pid,error,time.time())
+                                recorded_failures = _record_check_failure_if_current(
+                                    db,
+                                    pid,
+                                    error,
+                                    time.time(),
+                                    fetch_gen=fetch_gen,
+                                    record_fn=record,
+                                )
+                                if recorded_failures is None:
+                                    continue
+                                failures[pid] = recorded_failures
                                 delay=retry_delay(error,failures[pid],interval)
                                 next_checks[pid]=time.monotonic()+delay
                                 if acct_key and (
@@ -1821,6 +1965,7 @@ def main():
             dispatcher.join(timeout=25)
             db.close()
     finally:
+        clear_worker_owner_record(state_db, expected_pid=os.getpid())
         worker_lock.release()
 
 

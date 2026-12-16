@@ -31,6 +31,7 @@ from .feishu_worker import (
     pending_silent_resyncs,
     read_transaction,
     set_silent_resync,
+    tombstone_paper_generation,
 )
 from .paper_probe import metadata_from_note
 from .monitor_accounts import (
@@ -90,7 +91,7 @@ from .i18n import (
     normalize_locale,
     validate_locale,
 )
-from .platform_compat import OrphanCleanupResult, cleanup_legacy_orphan_workers, process_start_time
+from .platform_compat import OrphanCleanupResult, cleanup_legacy_orphan_workers, is_process_alive, process_start_time
 from .runtime_exec import build_subcommand, resolve_static_monitor_dir
 from .totp import normalize_totp_secret
 from .version import APP_VERSION, check_latest_release, get_github_repo
@@ -340,6 +341,7 @@ class Supervisor:
         self.halt = threading.Event()
         self._defer_start_seconds = max(0.0, float(defer_start_seconds))
         self._deferred_for_legacy_orphan = False
+        self._pending_orphan_survivors: dict[int, str | None] = {}
         self.thread = threading.Thread(target=self.watch, daemon=True)
 
     def record(self, message):
@@ -351,26 +353,49 @@ class Supervisor:
             self.record(line.rstrip()[:1000])
 
     def start(self):
+        state_db_path = (self.store.directory / "monitor.sqlite3").resolve()
         if is_desktop_mode() and getattr(sys, "frozen", False):
             cleanup = cleanup_legacy_orphan_workers(
                 target_data_dir=self.store.directory,
-                target_state_db=self.store.directory / "monitor.sqlite3",
+                target_state_db=state_db_path,
                 exclude_pids=(self.process.pid,) if self.process and self.process.pid else (),
                 expected_exe=sys.executable,
+                known_survivors=dict(self._pending_orphan_survivors),
             )
             if isinstance(cleanup, OrphanCleanupResult):
-                reaped = cleanup.terminated_pids
-                survivors = cleanup.still_alive_pids
+                reaped = list(cleanup.terminated_pids)
+                survivors = list(cleanup.still_alive_pids)
+                survivor_tokens = dict(cleanup.still_alive_tokens)
             else:
                 reaped = list(cleanup or ())
                 survivors = []
+                survivor_tokens = {}
+
+            for pid in reaped:
+                self._pending_orphan_survivors.pop(pid, None)
+            for pid in survivors:
+                token = survivor_tokens.get(pid)
+                if token is None:
+                    token = self._pending_orphan_survivors.get(pid)
+                self._pending_orphan_survivors[pid] = token
+
+            # Cross-round safety net: even if a scan returned empty/timed out, keep blocking for
+            # any previously confirmed same-DB survivor that is still alive with the same identity.
+            for prev_pid, prev_token in list(self._pending_orphan_survivors.items()):
+                if prev_pid in survivors:
+                    continue
+                if is_process_alive(prev_pid, expected_start_time=prev_token):
+                    survivors.append(prev_pid)
+                else:
+                    self._pending_orphan_survivors.pop(prev_pid, None)
+
             if reaped:
                 self.record(f"已清理 {len(reaped)} 个历史遗留后台监控进程。")
             if survivors:
                 self._deferred_for_legacy_orphan = True
-                pids_text = ", ".join(str(p) for p in survivors)
+                pids_text = ", ".join(str(p) for p in sorted(set(survivors)))
                 self.record(
-                    f"检测到 {len(survivors)} 个同库历史监控进程尚未退出（PID: {pids_text}），"
+                    f"检测到 {len(set(survivors))} 个同库历史监控进程尚未退出（PID: {pids_text}），"
                     "已推迟启动新监控进程，将在下一轮检查中继续确认退出。"
                 )
                 return False
@@ -381,7 +406,7 @@ class Supervisor:
         if parent_start:
             env["MONITOR_PARENT_START_TIME"] = parent_start
         self.process = subprocess.Popen(
-            build_subcommand("worker", "app.feishu_worker"), env=env,
+            build_subcommand("worker", "app.feishu_worker", "--state-db", str(state_db_path)), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         threading.Thread(target=self.capture, args=(self.process,), daemon=True).start()
@@ -1809,11 +1834,14 @@ def create_app(directory=None, static_dir=None):
                 try:
                     cancel_paper_reminders(db, pid)
                     clear_silent_resync(db, pid)
-                    if payload.purge_snapshot:
-                        with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        # Advance monotonic fetch generation tombstone instead of deleting paper_sync_meta,
+                        # so pre-removal in-flight fetches are rejected whether or not the paper is re-added.
+                        tombstone_paper_generation(db, pid)
+                        if payload.purge_snapshot:
                             db.execute("DELETE FROM snapshots WHERE paper=?", (pid,))
                             db.execute("DELETE FROM note_timestamps WHERE paper=?", (pid,))
-                            db.execute("DELETE FROM paper_sync_meta WHERE paper=?", (pid,))
                             db.execute("DELETE FROM checks WHERE paper=?", (pid,))
                             db.execute("DELETE FROM check_errors WHERE paper=?", (pid,))
                             db.execute("DELETE FROM milestone_reminders WHERE paper=?", (pid,))
@@ -1821,6 +1849,11 @@ def create_app(directory=None, static_dir=None):
                             clear_failover_cooldown(db, pid)
                             db.execute("DELETE FROM progress_cache WHERE kind='paper' AND key=?", (pid,))
                             db.execute("DELETE FROM progress_cache WHERE kind='paper_schema' AND key LIKE ?", (f"{pid}:%",))
+                        db.commit()
+                    except Exception:
+                        if db.in_transaction:
+                            db.rollback()
+                        raise
                 finally:
                     db.close()
             app.state.supervisor.restart()

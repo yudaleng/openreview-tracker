@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -416,6 +417,25 @@ def _normalize_compare_path(raw: str | Path | None, *, platform_name: str | None
         return os.path.normpath(text)
 
 
+def _extract_state_db_arg(argv: list[str] | tuple[str, ...] | None) -> str | None:
+    """Extract optional --state-db <path> / --state-db=<path> value from exact worker argv."""
+    if not isinstance(argv, (list, tuple)) or len(argv) < 2:
+        return None
+    idx = 2 if argv[1] == "--subcommand=worker" else (3 if len(argv) >= 3 and argv[1] == "--subcommand" and argv[2] == "worker" else -1)
+    if idx < 0:
+        return None
+    rest = list(argv[idx:])
+    if not rest:
+        return None
+    if len(rest) == 1 and rest[0].startswith("--state-db="):
+        val = rest[0].split("=", 1)[1].strip()
+        return val or None
+    if len(rest) == 2 and rest[0] == "--state-db":
+        val = rest[1].strip()
+        return val or None
+    return None
+
+
 def is_exact_sidecar_worker_argv(
     argv: list[str] | tuple[str, ...] | None,
     *,
@@ -423,16 +443,26 @@ def is_exact_sidecar_worker_argv(
     expected_exe: str | Path | None = None,
     platform_name: str | None = None,
 ) -> bool:
-    """Strictly verify structured OS executable path + exact worker argv without extra flags."""
-    if not isinstance(argv, (list, tuple)) or len(argv) not in {2, 3}:
+    """Strictly verify structured OS executable path + exact worker argv (optional --state-db only)."""
+    if not isinstance(argv, (list, tuple)) or len(argv) < 2 or len(argv) > 5:
         return False
     if not all(isinstance(part, str) and part for part in argv):
         return False
-    if len(argv) == 2:
-        if argv[1] != "--subcommand=worker":
-            return False
+    if argv[1] == "--subcommand=worker":
+        rest = list(argv[2:])
+    elif len(argv) >= 3 and argv[1] == "--subcommand" and argv[2] == "worker":
+        rest = list(argv[3:])
     else:
-        if argv[1] != "--subcommand" or argv[2] != "worker":
+        return False
+
+    if rest:
+        if len(rest) == 1:
+            if not rest[0].startswith("--state-db=") or not rest[0].split("=", 1)[1].strip():
+                return False
+        elif len(rest) == 2:
+            if rest[0] != "--state-db" or not rest[1].strip():
+                return False
+        else:
             return False
 
     real_exe = str(exe_path or "").strip()
@@ -474,6 +504,114 @@ def is_legacy_orphan_worker_command(command: str) -> bool:
     return True
 
 
+_WINDOWS_FILETIME_EPOCH_OFFSET_100NS = 116444736000000000
+_WINDOWS_CREATION_TOLERANCE_100NS = 20_000_000  # 2 seconds for CIM ms/DMTF rounding
+
+
+def _cim_creation_date_to_filetime_ticks(raw) -> int | None:
+    """Convert Win32_Process.CreationDate (DMTF, /Date(ms)/, ISO-8601, or tick string) to Windows FILETIME 100ns ticks."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdigit() and len(text) >= 17:
+        val = int(text)
+        return val if val > 0 else None
+    # PowerShell ConvertTo-Json DateTime: "/Date(1797424496789)/" or "/Date(1797424496789+0800)/"
+    m_ms = re.fullmatch(r"/Date\((-?\d+)(?:[+-]\d{4})?\)/", text)
+    if m_ms:
+        ms = int(m_ms.group(1))
+        return ms * 10_000 + _WINDOWS_FILETIME_EPOCH_OFFSET_100NS
+    # WMI DMTF: "YYYYMMDDHHMMSS.mmmmmm+OOO" or "-OOO"
+    m_dmtf = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{6})([+-])(\d{3})", text)
+    if m_dmtf:
+        yr, mo, dy, hr, mn, sc, us, sign, off_min = m_dmtf.groups()
+        offset = timedelta(minutes=int(off_min)) * (1 if sign == "+" else -1)
+        dt = datetime(int(yr), int(mo), int(dy), int(hr), int(mn), int(sc), int(us), tzinfo=timezone(offset))
+        delta = dt.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        us_total = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+        return us_total * 10 + _WINDOWS_FILETIME_EPOCH_OFFSET_100NS
+    # ISO-8601 string
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = dt.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        us_total = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+        return us_total * 10 + _WINDOWS_FILETIME_EPOCH_OFFSET_100NS
+    except ValueError:
+        return None
+
+
+def _windows_creation_times_match(expected_token: str | None, actual_token: str | None) -> bool:
+    """Compare a CIM snapshot creation token against a Win32 handle FILETIME tick token."""
+    if not expected_token or not actual_token:
+        return False
+    if str(expected_token) == str(actual_token):
+        return True
+    exp_ticks = _cim_creation_date_to_filetime_ticks(expected_token)
+    act_ticks = _cim_creation_date_to_filetime_ticks(actual_token)
+    if exp_ticks is None or act_ticks is None:
+        return False
+    return abs(exp_ticks - act_ticks) <= _WINDOWS_CREATION_TOLERANCE_100NS
+
+
+def worker_owner_path(state_db_path) -> Path:
+    return Path(state_db_path).expanduser().resolve().parent / "worker.owner.json"
+
+
+def write_worker_owner_record(
+    state_db_path,
+    *,
+    pid: int | None = None,
+    exe_path: str | Path | None = None,
+    start_time: str | None = None,
+) -> Path:
+    """Write lightweight active worker ownership metadata beside STATE_DB for upgrade handover verification."""
+    owner_file = worker_owner_path(state_db_path)
+    owner_file.parent.mkdir(parents=True, exist_ok=True)
+    cur_pid = os.getpid() if pid is None else int(pid)
+    record = {
+        "pid": cur_pid,
+        "exe_path": str(exe_path or sys.executable),
+        "state_db": str(Path(state_db_path).expanduser().resolve()),
+        "start_time": start_time if start_time is not None else process_start_time(cur_pid),
+    }
+    tmp = owner_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, owner_file)
+    return owner_file
+
+
+def read_worker_owner_record(state_db_path) -> dict | None:
+    if not state_db_path:
+        return None
+    try:
+        owner_file = worker_owner_path(state_db_path)
+        if not owner_file.is_file():
+            return None
+        data = json.loads(owner_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def clear_worker_owner_record(state_db_path, *, expected_pid: int | None = None) -> None:
+    if not state_db_path:
+        return
+    try:
+        owner_file = worker_owner_path(state_db_path)
+        if expected_pid is not None:
+            rec = read_worker_owner_record(state_db_path)
+            if isinstance(rec, dict) and rec.get("pid") != int(expected_pid):
+                return
+        owner_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def find_legacy_orphan_worker_entries(
     entries: list[dict],
     *,
@@ -484,6 +622,7 @@ def find_legacy_orphan_worker_entries(
     expected_exe: str | Path | None = None,
     platform_name: str | None = None,
     pid_alive_fn=None,
+    owner_record: dict | None = None,
 ) -> list[dict]:
     """Identify orphaned legacy desktop worker entries with mandatory OS exe, exact argv, and DB ownership proof."""
     plat = (platform_name or sys.platform).lower()
@@ -520,24 +659,39 @@ def find_legacy_orphan_worker_entries(
             if ppid != 1:
                 continue
 
-        # Fail-closed ownership proof: target STATE_DB or MONITOR_SETTINGS_DIR MUST be proven in process env
-        # (or on Windows via an explicit working directory matching target_data_dir and distinct from exe dir).
+        # Fail-closed ownership proof:
+        # 1) Process environment (POSIX /proc or KERN_PROCARGS2) proving STATE_DB or MONITOR_SETTINGS_DIR;
+        # 2) Explicit --state-db <path> in real CommandLine argv (Win32_Process 5-column projection);
+        # 3) On Windows, verified worker.owner.json matching PID + ExecutablePath + STATE_DB + creation time.
         env = entry.get("env")
+        argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name=plat)
         proc_dir = ""
         proc_db = ""
         if isinstance(env, dict):
             proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name=plat)
             proc_db = _normalize_compare_path(env.get("STATE_DB"), platform_name=plat)
-        elif plat.startswith("win") and entry.get("cwd"):
-            proc_cwd = _normalize_compare_path(entry.get("cwd"), platform_name=plat)
-            exe_dir = _normalize_compare_path(
-                str(entry.get("exe_path") or "").rsplit("\\", 1)[0].rsplit("/", 1)[0],
-                platform_name=plat,
-            )
-            if proc_cwd and proc_cwd != exe_dir:
-                proc_dir = proc_cwd
-        else:
-            continue
+        if not proc_db and argv_db:
+            proc_db = argv_db
+        if (
+            not proc_db
+            and not proc_dir
+            and plat.startswith("win")
+            and isinstance(owner_record, dict)
+            and owner_record.get("pid") == pid
+        ):
+            owner_exe = _normalize_compare_path(owner_record.get("exe_path"), platform_name=plat)
+            entry_exe = _normalize_compare_path(entry.get("exe_path"), platform_name=plat)
+            owner_db = _normalize_compare_path(owner_record.get("state_db"), platform_name=plat)
+            if (
+                owner_exe
+                and owner_exe == entry_exe
+                and owner_db
+                and norm_db
+                and owner_db == norm_db
+                and _windows_creation_times_match(entry.get("start_time"), owner_record.get("start_time"))
+            ):
+                proc_db = owner_db
+
         if not proc_dir and not proc_db:
             continue
         if proc_db and norm_db and proc_db != norm_db:
@@ -562,6 +716,7 @@ def find_legacy_orphan_worker_pids(
     expected_exe: str | Path | None = None,
     platform_name: str | None = None,
     pid_alive_fn=None,
+    owner_record: dict | None = None,
 ) -> list[int]:
     return [
         item["pid"]
@@ -574,6 +729,7 @@ def find_legacy_orphan_worker_pids(
             expected_exe=expected_exe,
             platform_name=platform_name,
             pid_alive_fn=pid_alive_fn,
+            owner_record=owner_record,
         )
     ]
 
@@ -707,39 +863,61 @@ def _read_macos_proc_entry(pid: int) -> dict | None:
 _BOOT_ID_CACHE: str | None = None
 
 
-def current_boot_id() -> str:
-    """Return an OS boot-cycle identifier shared by all processes in the same boot."""
+def _read_macos_boot_session_uuid() -> str | None:
+    """Read immutable XNU kern.bootsessionuuid (never shifts on wall-clock/NTP/DST adjustments)."""
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.sysctlbyname.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        libc.sysctlbyname.restype = ctypes.c_int
+        size = ctypes.c_size_t(0)
+        if libc.sysctlbyname(b"kern.bootsessionuuid", None, ctypes.byref(size), None, 0) == 0 and size.value > 1:
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctlbyname(b"kern.bootsessionuuid", buf, ctypes.byref(size), None, 0) == 0:
+                uuid_str = buf.value.decode("ascii", errors="ignore").strip()
+                if uuid_str:
+                    return uuid_str
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["sysctl", "-n", "kern.bootsessionuuid"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0:
+            uuid_str = proc.stdout.strip()
+            if uuid_str:
+                return uuid_str
+    except Exception:
+        pass
+    return None
+
+
+def get_system_boot_id() -> str | None:
+    """Return an immutable OS boot-session identifier shared across all processes, or None if unavailable.
+
+    Never fabricates a per-PID fallback string, so unrelated processes can never mistake an active
+    in-boot lease for a cross-reboot lease.
+    """
     global _BOOT_ID_CACHE
     if _BOOT_ID_CACHE:
         return _BOOT_ID_CACHE
-    boot_id = ""
+    boot_id: str | None = None
     if sys.platform.startswith("linux"):
         try:
-            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+            val = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+            boot_id = val or None
         except OSError:
-            boot_id = ""
+            boot_id = None
     elif sys.platform == "darwin":
-        try:
-            class _Timeval(ctypes.Structure):
-                _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_int32)]
-
-            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-            libc.sysctl.argtypes = [
-                ctypes.POINTER(ctypes.c_int),
-                ctypes.c_uint,
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_size_t),
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-            ]
-            libc.sysctl.restype = ctypes.c_int
-            mib = (ctypes.c_int * 2)(1, 21)  # CTL_KERN=1, KERN_BOOTTIME=21
-            tv = _Timeval()
-            size = ctypes.c_size_t(ctypes.sizeof(tv))
-            if libc.sysctl(mib, 2, ctypes.byref(tv), ctypes.byref(size), None, 0) == 0 and tv.tv_sec > 0:
-                boot_id = f"darwin-{int(tv.tv_sec)}.{int(tv.tv_usec)}"
-        except Exception:
-            boot_id = ""
+        boot_id = _read_macos_boot_session_uuid()
     elif sys.platform.startswith("win"):
         try:
             ntdll = ctypes.WinDLL("ntdll")
@@ -758,11 +936,15 @@ def current_boot_id() -> str:
                 if boot_ticks > 0:
                     boot_id = f"win-{boot_ticks}"
         except Exception:
-            boot_id = ""
-    if not boot_id:
-        boot_id = f"fallback-{sys.platform}-{os.getpid()}"
-    _BOOT_ID_CACHE = boot_id
+            boot_id = None
+    if boot_id:
+        _BOOT_ID_CACHE = boot_id
     return boot_id
+
+
+def current_boot_id() -> str | None:
+    """Backward-compatible alias for get_system_boot_id()."""
+    return get_system_boot_id()
 
 
 def _split_windows_command_line(cmdline: str) -> list[str]:
@@ -798,8 +980,13 @@ def _split_windows_command_line(cmdline: str) -> list[str]:
     return args
 
 
-def _parse_windows_cim_processes(raw_json: str, *, start_time_fn=None) -> list[dict]:
-    """Parse JSON output from PowerShell Get-CimInstance Win32_Process into structured process entries."""
+def _parse_windows_cim_processes(raw_json: str) -> list[dict]:
+    """Parse real 5-column Win32_Process JSON (ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate).
+
+    Uses CIM's snapshot CreationDate directly (converted to Windows FILETIME ticks when possible)
+    rather than re-querying PID creation time post-scan, so later handle validation correlates to
+    the exact CIM snapshot identity.
+    """
     text = str(raw_json or "").strip()
     if not text:
         return []
@@ -808,7 +995,6 @@ def _parse_windows_cim_processes(raw_json: str, *, start_time_fn=None) -> list[d
     except (TypeError, ValueError):
         return []
     items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-    st_fn = start_time_fn or process_start_time
     entries: list[dict] = []
     for item in items:
         if not isinstance(item, dict):
@@ -826,18 +1012,17 @@ def _parse_windows_cim_processes(raw_json: str, *, start_time_fn=None) -> list[d
         argv = _split_windows_command_line(cmdline if isinstance(cmdline, str) else "")
         if not argv:
             continue
-        start_time = st_fn(pid) or (str(item.get("CreationDate") or "").strip() or None)
-        entry: dict = {
+        raw_creation = item.get("CreationDate")
+        cim_ticks = _cim_creation_date_to_filetime_ticks(raw_creation)
+        start_time = str(cim_ticks) if cim_ticks is not None else (str(raw_creation or "").strip() or None)
+        entries.append({
             "pid": pid,
             "ppid": ppid,
             "start_time": start_time,
             "exe_path": exe_path.strip(),
             "argv": argv,
-            "env": item.get("Env") if isinstance(item.get("Env"), dict) else None,
-        }
-        if isinstance(item.get("WorkingDirectory"), str) and item["WorkingDirectory"].strip():
-            entry["cwd"] = item["WorkingDirectory"].strip()
-        entries.append(entry)
+            "env": None,
+        })
     return entries
 
 
@@ -924,6 +1109,7 @@ class OrphanCleanupResult:
 
     terminated_pids: list[int] = field(default_factory=list)
     still_alive_pids: list[int] = field(default_factory=list)
+    still_alive_tokens: dict[int, str | None] = field(default_factory=dict)
 
     @property
     def has_survivors(self) -> bool:
@@ -974,6 +1160,57 @@ def _wait_posix_exit(pid: int, *, expected_start_time: str | None = None, timeou
     return not is_process_alive(pid, expected_start_time=expected_start_time)
 
 
+def _attempt_posix_orphan_termination(
+    entry: dict,
+    *,
+    target_data_dir,
+    target_state_db,
+    exclude_pids,
+    expected_exe,
+    wait_timeout: float,
+    kill_wait_timeout: float,
+) -> str:
+    """Return 'terminated', 'still_alive', or 'gone_or_reused' for one verified POSIX orphan."""
+    pid = entry["pid"]
+    start_time = entry.get("start_time")
+    if not _reverify_posix_orphan(
+        entry,
+        target_data_dir=target_data_dir,
+        target_state_db=target_state_db,
+        exclude_pids=exclude_pids,
+        expected_exe=expected_exe,
+    ):
+        return "still_alive" if is_process_alive(pid, expected_start_time=start_time) else "gone_or_reused"
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "terminated"
+    except (PermissionError, OSError):
+        return "still_alive" if is_process_alive(pid, expected_start_time=start_time) else "gone_or_reused"
+
+    if _wait_posix_exit(pid, expected_start_time=start_time, timeout=wait_timeout):
+        return "terminated"
+
+    # Timed out waiting for SIGTERM: re-verify full identity before escalating to SIGKILL.
+    if _reverify_posix_orphan(
+        entry,
+        target_data_dir=target_data_dir,
+        target_state_db=target_state_db,
+        exclude_pids=exclude_pids,
+        expected_exe=expected_exe,
+    ):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return "terminated"
+        except (PermissionError, OSError):
+            return "still_alive" if is_process_alive(pid, expected_start_time=start_time) else "gone_or_reused"
+        if _wait_posix_exit(pid, expected_start_time=start_time, timeout=kill_wait_timeout):
+            return "terminated"
+        return "still_alive"
+    return "terminated" if not is_process_alive(pid, expected_start_time=start_time) else "still_alive"
+
+
 def cleanup_legacy_orphan_workers(
     *,
     target_data_dir,
@@ -982,10 +1219,27 @@ def cleanup_legacy_orphan_workers(
     expected_exe: str | Path | None = None,
     wait_timeout: float = 2.0,
     kill_wait_timeout: float = 2.0,
+    known_survivors: dict[int, str | None] | None = None,
 ) -> OrphanCleanupResult:
-    """Conservatively terminate proven-owned orphaned legacy sidecar worker processes and report survivors."""
+    """Conservatively terminate proven-owned orphaned legacy sidecar worker processes and track survivors."""
+    terminated: list[int] = []
+    still_alive: list[int] = []
+    still_alive_tokens: dict[int, str | None] = {}
+    handled_pids: set[int] = set()
+
+    def _record_alive(pid: int, start_time: str | None) -> None:
+        if pid not in still_alive:
+            still_alive.append(pid)
+        still_alive_tokens[pid] = start_time
+
+    def _record_terminated(pid: int) -> None:
+        if pid not in terminated:
+            terminated.append(pid)
+
+    orphans: list[dict] = []
     try:
         entries = _list_process_entries()
+        owner_record = read_worker_owner_record(target_state_db) if sys.platform.startswith("win") else None
         orphans = find_legacy_orphan_worker_entries(
             entries,
             current_pid=os.getpid(),
@@ -993,15 +1247,15 @@ def cleanup_legacy_orphan_workers(
             target_data_dir=target_data_dir,
             target_state_db=target_state_db,
             expected_exe=expected_exe,
+            owner_record=owner_record,
         )
     except Exception:
-        return OrphanCleanupResult()
+        orphans = []
 
-    terminated: list[int] = []
-    still_alive: list[int] = []
     for entry in orphans:
         pid = entry["pid"]
         start_time = entry.get("start_time")
+        handled_pids.add(pid)
         try:
             if sys.platform.startswith("win"):
                 PROCESS_TERMINATE = 0x0001
@@ -1016,88 +1270,82 @@ def cleanup_legacy_orphan_workers(
                 )
                 if not handle:
                     if is_process_alive(pid, expected_start_time=start_time):
-                        still_alive.append(pid)
+                        _record_alive(pid, start_time)
                     continue
                 try:
                     if start_time:
                         actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
                         if actual is None:
-                            # Transiently unable to re-verify creation time; skip termination safely
-                            # but retain as survivor if the verified candidate still appears alive.
                             if is_process_alive(pid, expected_start_time=start_time):
-                                still_alive.append(pid)
+                                _record_alive(pid, start_time)
                             continue
-                        if actual != start_time:
+                        if not _windows_creation_times_match(start_time, actual):
                             continue
                     if kernel32.TerminateProcess(handle, 1):
                         wait_rc = kernel32.WaitForSingleObject(handle, int(max(100, wait_timeout * 1000)))
                         if wait_rc == WAIT_OBJECT_0 or not is_process_alive(pid, expected_start_time=start_time):
-                            terminated.append(pid)
+                            _record_terminated(pid)
                         else:
-                            still_alive.append(pid)
+                            _record_alive(pid, start_time)
                     elif is_process_alive(pid, expected_start_time=start_time):
-                        still_alive.append(pid)
+                        _record_alive(pid, start_time)
                 finally:
                     kernel32.CloseHandle(handle)
             else:
-                if not _reverify_posix_orphan(
+                outcome = _attempt_posix_orphan_termination(
                     entry,
                     target_data_dir=target_data_dir,
                     target_state_db=target_state_db,
                     exclude_pids=exclude_pids,
                     expected_exe=expected_exe,
-                ):
-                    # Fail-closed on signaling, but NEVER drop a previously verified same-DB orphan
-                    # that is still alive with the same identity token (keeps Supervisor deferred).
-                    if is_process_alive(pid, expected_start_time=start_time):
-                        still_alive.append(pid)
-                    continue
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    terminated.append(pid)
-                    continue
-                except (PermissionError, OSError):
-                    if is_process_alive(pid, expected_start_time=start_time):
-                        still_alive.append(pid)
-                    continue
-
-                if _wait_posix_exit(pid, expected_start_time=start_time, timeout=wait_timeout):
-                    terminated.append(pid)
-                    continue
-
-                # Timed out waiting for SIGTERM: re-verify full identity before escalating to SIGKILL.
-                if _reverify_posix_orphan(
-                    entry,
-                    target_data_dir=target_data_dir,
-                    target_state_db=target_state_db,
-                    exclude_pids=exclude_pids,
-                    expected_exe=expected_exe,
-                ):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        terminated.append(pid)
-                        continue
-                    except (PermissionError, OSError):
-                        if is_process_alive(pid, expected_start_time=start_time):
-                            still_alive.append(pid)
-                        continue
-                    if _wait_posix_exit(pid, expected_start_time=start_time, timeout=kill_wait_timeout):
-                        terminated.append(pid)
-                    else:
-                        still_alive.append(pid)
-                elif not is_process_alive(pid, expected_start_time=start_time):
-                    terminated.append(pid)
-                else:
-                    # Re-verification failed transiently while the verified same-DB orphan is still
-                    # running: safely skip SIGKILL AND keep it in still_alive_pids so Supervisor defers!
-                    still_alive.append(pid)
+                    wait_timeout=wait_timeout,
+                    kill_wait_timeout=kill_wait_timeout,
+                )
+                if outcome == "terminated":
+                    _record_terminated(pid)
+                elif outcome == "still_alive":
+                    _record_alive(pid, start_time)
         except (ProcessLookupError, PermissionError, OSError):
             if is_process_alive(pid, expected_start_time=start_time):
-                still_alive.append(pid)
+                _record_alive(pid, start_time)
             continue
-    return OrphanCleanupResult(terminated_pids=terminated, still_alive_pids=still_alive)
+
+    # Cross-round continuity: never drop previously confirmed same-DB survivors if this round's
+    # scan timed out, returned empty, or transiently failed to read process metadata.
+    for prev_pid, expected_start in (known_survivors or {}).items():
+        if prev_pid in handled_pids or prev_pid in exclude_pids or prev_pid == os.getpid():
+            continue
+        if not is_process_alive(prev_pid, expected_start_time=expected_start):
+            _record_terminated(prev_pid)
+            continue
+        if sys.platform.startswith("win"):
+            _record_alive(prev_pid, expected_start)
+            continue
+        try:
+            outcome = _attempt_posix_orphan_termination(
+                {"pid": prev_pid, "start_time": expected_start},
+                target_data_dir=target_data_dir,
+                target_state_db=target_state_db,
+                exclude_pids=exclude_pids,
+                expected_exe=expected_exe,
+                wait_timeout=wait_timeout,
+                kill_wait_timeout=kill_wait_timeout,
+            )
+            if outcome == "terminated":
+                _record_terminated(prev_pid)
+            elif outcome == "still_alive":
+                _record_alive(prev_pid, expected_start)
+        except (ProcessLookupError, PermissionError, OSError):
+            if is_process_alive(prev_pid, expected_start_time=expected_start):
+                _record_alive(prev_pid, expected_start)
+            else:
+                _record_terminated(prev_pid)
+
+    return OrphanCleanupResult(
+        terminated_pids=terminated,
+        still_alive_pids=still_alive,
+        still_alive_tokens=still_alive_tokens,
+    )
 
 
 def supports_sigalrm() -> bool:
