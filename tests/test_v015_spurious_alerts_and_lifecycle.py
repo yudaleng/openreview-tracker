@@ -5571,6 +5571,323 @@ with closing(w.connect({db_path!r})) as conn:
                 self.assertEqual(db_after.execute("SELECT status FROM milestone_reminders WHERE paper='P93A'").fetchone()[0], "sent")
                 self.assertEqual(db_after.execute("SELECT count(*) FROM outbox WHERE paper_id='P93A'").fetchone()[0], 0)
 
+    def test_r10_p1_1_legacy_outbox_quoted_paper_url_in_title_and_body_does_not_bypass_delete(self):
+        """R10-P1-1: Legacy cards whose title/body quotes another paper's OpenReview URL still extract authoritative target paper_id."""
+        from fastapi.testclient import TestClient
+        from app.feishu_cards import baseline_card, encode_card, update_cards
+        from app.monitor_web import create_app
+        from app.notifiers import make_test_message
+
+        # Unit-verify tiered extraction across Feishu, Discord, Telegram, DingTalk, Slack, and localized plain text
+        discord_body = json.dumps(
+            {
+                "embeds": [
+                    {
+                        "title": "Follow-up to https://openreview.net/forum?id=PaperC",
+                        "description": "See https://openreview.net/forum?id=PaperD",
+                        "url": "https://openreview.net/forum?id=P10A",
+                    }
+                ]
+            }
+        )
+        telegram_body = json.dumps(
+            {
+                "text": "Compare with https://openreview.net/forum?id=PaperC",
+                "reply_markup": {"inline_keyboard": [[{"text": "View", "url": "https://openreview.net/forum?id=P10A"}]]},
+            }
+        )
+        dingtalk_body = json.dumps(
+            {
+                "msgtype": "actionCard",
+                "actionCard": {
+                    "text": "Related: https://openreview.net/forum?id=PaperC",
+                    "singleURL": "https://openreview.net/forum?id=P10A",
+                },
+            }
+        )
+        slack_body = json.dumps(
+            {
+                "blocks": [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "See https://openreview.net/forum?id=PaperC"}},
+                    {"type": "actions", "elements": [{"type": "button", "url": "https://openreview.net/forum?id=P10A"}]},
+                ]
+            }
+        )
+        plain_de = "Prüffehler\nBeitrag: P10A\nRef: https://openreview.net/forum?id=PaperC"
+        for sample in (discord_body, telegram_body, dingtalk_body, slack_body, plain_de):
+            self.assertEqual(w._extract_legacy_outbox_paper_id(sample), "P10A")
+
+        test_msg = make_test_message("Feishu")
+        self.assertEqual(w._extract_legacy_outbox_paper_id(test_msg), "")
+
+        # Full end-to-end upgrade + multi-channel (Feishu + Discord) permanent delete probe!
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            token = "desktop-token-r10-p1-1"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P10A", "P10B"],
+                    "paper_accounts": {"P10A": None, "P10B": None},
+                    "notification_channels": [
+                        {
+                            "id": "ch-feishu-r10",
+                            "type": "feishu",
+                            "name": "Feishu",
+                            "enabled": True,
+                            "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-r10-feishu"},
+                        },
+                        {
+                            "id": "ch-discord-r10",
+                            "type": "discord",
+                            "name": "Discord",
+                            "enabled": True,
+                            "config": {"webhook": "https://discord.com/api/webhooks/123456/test-r10-discord"},
+                        },
+                    ],
+                }
+                store.save()
+
+            # Paper A's title AND review body quote other papers' OpenReview URLs (exact Codex probe!)
+            snap_a_before = {
+                "P10A": {
+                    "id": "P10A",
+                    "content": {
+                        "title": {"value": "Follow-up to https://openreview.net/forum?id=PaperC"},
+                        "venue": {"value": "ICLR 2026"},
+                    },
+                }
+            }
+            snap_a_after = {
+                **snap_a_before,
+                "R1": {
+                    "id": "R1",
+                    "replyto": "P10A",
+                    "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                    "signatures": ["ICLR.cc/2026/Conference/Reviewer_1"],
+                    "content": {
+                        "rating": {"value": "8: good"},
+                        "summary": {"value": "Compare with https://openreview.net/forum?id=PaperD and https://openreview.net/pdf?id=PaperE"},
+                    },
+                },
+            }
+            card_a_base = encode_card(baseline_card("P10A", snap_a_before))
+            card_a_upd = encode_card(update_cards("P10A", snap_a_before, snap_a_after)[0])
+            card_b_base = encode_card(
+                baseline_card("P10B", {"P10B": {"id": "P10B", "content": {"title": {"value": "Control Paper B"}}}})
+            )
+
+            # Seed authentic v0.1.3/v0.1.4 SQLite DB (INTEGER PRIMARY KEY, NO paper_id/lifecycle_id/msg_id)
+            with closing(sqlite3.connect(db_path)) as raw_db:
+                raw_db.executescript(
+                    """
+                    CREATE TABLE snapshots (paper TEXT PRIMARY KEY, body TEXT NOT NULL);
+                    CREATE TABLE outbox (
+                        id INTEGER PRIMARY KEY,
+                        body TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_try REAL NOT NULL DEFAULT 0,
+                        channel_id TEXT NOT NULL DEFAULT '',
+                        reminder_id TEXT
+                    );
+                    """
+                )
+                with raw_db:
+                    for cid in ("ch-feishu-r10", "ch-discord-r10"):
+                        raw_db.execute("INSERT INTO outbox(body, channel_id) VALUES (?, ?)", (card_a_base, cid))
+                        raw_db.execute("INSERT INTO outbox(body, channel_id) VALUES (?, ?)", (card_a_upd, cid))
+                        raw_db.execute("INSERT INTO outbox(body, channel_id) VALUES (?, ?)", (card_b_base, cid))
+                    raw_db.execute("INSERT INTO outbox(body, channel_id) VALUES (?, ?)", (test_msg, "ch-feishu-r10"))
+
+            # Upgrade via connect() -> all 4 P10A rows backfilled to P10A, 2 P10B rows to P10B, test_msg stays ''
+            with closing(w.connect(db_path)) as db:
+                rows = db.execute("SELECT channel_id, paper_id, lifecycle_id FROM outbox ORDER BY id").fetchall()
+                self.assertEqual(
+                    rows,
+                    [
+                        ("ch-feishu-r10", "P10A", 1),
+                        ("ch-feishu-r10", "P10A", 1),
+                        ("ch-feishu-r10", "P10B", 1),
+                        ("ch-discord-r10", "P10A", 1),
+                        ("ch-discord-r10", "P10A", 1),
+                        ("ch-discord-r10", "P10B", 1),
+                        ("ch-feishu-r10", "", 0),
+                    ],
+                )
+
+            # Permanently delete P10A via real FastAPI
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    rm = client.post("/api/monitors/P10A/remove", json={"purge_snapshot": True}, headers=hdr)
+                    self.assertEqual(rm.status_code, 200, rm.text)
+
+            # Run real multi-channel deliver() with stubbed transport
+            dispatched: list[tuple[str, str]] = []
+            with (
+                patch("app.notifiers.send_channel", side_effect=lambda ch, body, **_kw: dispatched.append((ch["id"], body))),
+                patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": app_dir}, clear=False),
+            ):
+                with closing(w.connect(db_path)) as db:
+                    w.deliver(db, now=2000.0)
+
+            self.assertEqual(len(dispatched), 3)
+            self.assertTrue(all("P10A" not in body for _cid, body in dispatched), f"Deleted P10A leaked: {dispatched}")
+            self.assertEqual([cid for cid, body in dispatched if "P10B" in body], ["ch-discord-r10", "ch-feishu-r10"])
+            self.assertEqual(sum(1 for cid, body in dispatched if cid == "ch-feishu-r10" and body == test_msg), 1)
+
+    def test_r10_p1_2_legacy_outbox_backfill_msg_id_cas_prevents_rowid_reuse_aba_clobber(self):
+        """R10-P1-2: Migration backfill uses (id, msg_id, empty paper_id) CAS so INTEGER PRIMARY KEY rowid reuse never clobbers new non-paper alerts."""
+        from fastapi.testclient import TestClient
+        from app.feishu_cards import baseline_card, encode_card
+        from app.monitor_web import create_app
+        from app.notifiers import make_test_message
+
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            token = "desktop-token-r10-p1-2"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P10ABA"],
+                    "paper_accounts": {"P10ABA": None},
+                    "notification_channels": [
+                        {
+                            "id": "ch-r10-aba",
+                            "type": "feishu",
+                            "name": "Feishu",
+                            "enabled": True,
+                            "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-r10-aba"},
+                        }
+                    ],
+                }
+                store.save()
+
+            legacy_paper_card = encode_card(
+                baseline_card("P10ABA", {"P10ABA": {"id": "P10ABA", "content": {"title": {"value": "Old ABA Paper"}}}})
+            )
+            test_msg = make_test_message("Feishu")
+
+            # Seed exact v0.1.3/v0.1.4 DDL: id INTEGER PRIMARY KEY (WITHOUT AUTOINCREMENT!)
+            with closing(sqlite3.connect(db_path)) as raw_db:
+                raw_db.executescript(
+                    """
+                    CREATE TABLE snapshots (paper TEXT PRIMARY KEY, body TEXT NOT NULL);
+                    CREATE TABLE outbox (
+                        id INTEGER PRIMARY KEY,
+                        body TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_try REAL NOT NULL DEFAULT 0,
+                        channel_id TEXT NOT NULL DEFAULT '',
+                        reminder_id TEXT
+                    );
+                    CREATE TABLE milestone_reminders (
+                        id TEXT PRIMARY KEY,
+                        paper TEXT NOT NULL,
+                        due REAL NOT NULL,
+                        expires REAL NOT NULL,
+                        status TEXT NOT NULL,
+                        outbox_id INTEGER,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                with raw_db:
+                    raw_db.execute(
+                        "INSERT INTO outbox(body, channel_id) VALUES (?, 'ch-r10-aba')",
+                        (legacy_paper_card,),
+                    )
+                    self.assertEqual(raw_db.execute("SELECT id FROM outbox").fetchone()[0], 1)
+
+            # Connection A opens and pauses RIGHT BEFORE _apply_outbox_paper_backfill executes its UPDATE!
+            read_done = threading.Event()
+            resume_backfill = threading.Event()
+            backfill_result: dict[str, int] = {}
+            orig_apply = w._apply_outbox_paper_backfill
+
+            def _pausing_apply(db, updates):
+                if updates and not read_done.is_set():
+                    read_done.set()
+                    self.assertTrue(resume_backfill.wait(timeout=5.0))
+                res = orig_apply(db, updates)
+                backfill_result["updated"] = res
+                return res
+
+            conn_a_errors: list[Exception] = []
+
+            def _run_conn_a():
+                try:
+                    with closing(w.connect(db_path)):
+                        pass
+                except Exception as exc:
+                    conn_a_errors.append(exc)
+
+            with patch.object(w, "_apply_outbox_paper_backfill", side_effect=_pausing_apply):
+                t_a = threading.Thread(target=_run_conn_a)
+                t_a.start()
+                self.assertTrue(read_done.wait(timeout=5.0))
+                try:
+                    # While Connection A is paused before backfill UPDATE:
+                    # Connection B consumes legacy id=1 via deliver(), then inserts a brand-new test notification
+                    # that REUSES row id=1 with a DIFFERENT msg_id!
+                    with closing(sqlite3.connect(db_path, timeout=15.0)) as conn_b:
+                        legacy_msg_id = conn_b.execute("SELECT msg_id FROM outbox WHERE id=1").fetchone()[0]
+                        self.assertTrue(legacy_msg_id)
+                        consumed: list[str] = []
+                        w.deliver(conn_b, lambda body: consumed.append(body), now=1000.0)
+                        self.assertEqual(len(consumed), 1)
+                        self.assertEqual(conn_b.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+                        with conn_b:
+                            w.enqueue_messages(
+                                conn_b,
+                                [test_msg],
+                                channels=[{"id": "ch-r10-aba", "enabled": True}],
+                                paper_id="",
+                                record_desktop=False,
+                            )
+                        new_row = conn_b.execute("SELECT id, msg_id, paper_id FROM outbox").fetchone()
+                        self.assertEqual(new_row[0], 1, "Expected INTEGER PRIMARY KEY rowid reuse (id=1)")
+                        self.assertNotEqual(new_row[1], legacy_msg_id)
+                        self.assertEqual(new_row[2], "")
+                finally:
+                    resume_backfill.set()
+                    t_a.join(timeout=5.0)
+
+            self.assertEqual(conn_a_errors, [])
+            # Connection A's stale backfill CAS MUST match 0 rows and leave test_msg untagged!
+            self.assertEqual(backfill_result.get("updated"), 0)
+            with closing(w.connect(db_path)) as db:
+                row_after = db.execute("SELECT id, paper_id, body FROM outbox").fetchone()
+                self.assertEqual(row_after[0], 1)
+                self.assertEqual(row_after[1], "")
+                self.assertEqual(row_after[2], test_msg)
+
+            # Permanently delete P10ABA via real FastAPI -> MUST NOT delete the unrelated test_msg at id=1!
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    rm = client.post("/api/monitors/P10ABA/remove", json={"purge_snapshot": True}, headers=hdr)
+                    self.assertEqual(rm.status_code, 200, rm.text)
+
+            # Unrelated test_msg MUST still deliver cleanly (1 time)!
+            with closing(w.connect(db_path)) as db:
+                delivered: list[str] = []
+                w.deliver(db, lambda body: delivered.append(body), now=2000.0)
+                self.assertEqual(delivered, [test_msg])
+
 
 if __name__ == "__main__":
     unittest.main()

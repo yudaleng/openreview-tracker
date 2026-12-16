@@ -69,16 +69,30 @@ _OPENREVIEW_PAPER_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _LEGACY_PAPER_LINE_RE = re.compile(
-    r"^(?:论文|論文|Paper|논문)[：:]\s*([A-Za-z0-9_-]{2,80})\s*$",
+    r"^(?:论文|論文|Paper|논문|Beitrag)[：:]\s*([A-Za-z0-9_-]{2,80})\s*$",
     re.MULTILINE,
 )
+_STRUCTURED_ENVELOPE_KEYS = ("event", "payload", "meta", "data", "notification", "actionCard", "link")
+_STRUCTURED_ID_KEYS = ("paper_id", "forum_id", "forum")
+_STRUCTURED_URL_KEYS = ("url", "forum_url", "link", "action_url", "paper_url", "singleURL", "messageUrl", "actionURL")
+_BUTTON_URL_KEYS = ("default_url", "url", "pc_url", "ios_url", "android_url")
 
 
 def _extract_legacy_outbox_paper_id(body, *, reminder_id=None, db=None) -> str:
     """Extract paper_id from legacy v0.1.0-v0.1.4 outbox payloads lacking an explicit paper_id column.
 
-    Returns '' for genuine non-paper notifications (such as test_card() or system messages) or
-    ambiguous multi-paper payloads so non-paper alerts are never misattributed.
+    Uses strict tiered extraction:
+      Tier 0: milestone_reminders.paper via reminder_id (when present).
+      Tier 1: Authoritative structured IDs (paper_id/forum_id/forum) and program-generated target
+              action/button URLs (Feishu card button behaviors/url/multi_url/card_link, envelope
+              url/forum_url, Discord embeds[*].url, Telegram inline_keyboard URLs, Slack action
+              buttons, DingTalk actionCard URLs). Free-text titles, markdown bodies, and review
+              comments are NEVER inspected in Tier 1, so quoted OpenReview URLs to other papers
+              cannot poison ownership extraction.
+      Tier 2: Plain-text / unstructured fallback ONLY when Tier 1 found no authoritative target
+              (checks explicit Paper/论文 lines first, then single distinct forum/pdf URL).
+
+    Returns '' for genuine non-paper notifications (such as test_card() or system messages).
     """
     if reminder_id and db is not None:
         try:
@@ -96,47 +110,195 @@ def _extract_legacy_outbox_paper_id(body, *, reminder_id=None, db=None) -> str:
     if not isinstance(body, str) or not body.strip():
         return ""
 
-    found: set[str] = set()
-
-    def _add_candidate(val: str) -> None:
+    def _add_id(val, target: set[str]) -> None:
         if not isinstance(val, str):
             return
         cand = unquote(val).strip()
         if cand and re.fullmatch(r"[A-Za-z0-9_-]+", cand):
-            found.add(cand)
+            target.add(cand)
 
-    def _scan_text(text: str) -> None:
-        for match in _OPENREVIEW_PAPER_URL_RE.finditer(text):
-            _add_candidate(match.group(1))
+    def _add_from_url(url_val, target: set[str]) -> None:
+        if not isinstance(url_val, str) or not url_val.strip():
+            return
+        for match in _OPENREVIEW_PAPER_URL_RE.finditer(url_val):
+            _add_id(match.group(1), target)
+
+    def _collect_button_dict(btn: dict, target: set[str]) -> None:
+        for key in _BUTTON_URL_KEYS:
+            _add_from_url(btn.get(key), target)
+        multi = btn.get("multi_url")
+        if isinstance(multi, dict):
+            for key in _BUTTON_URL_KEYS:
+                _add_from_url(multi.get(key), target)
+        behaviors = btn.get("behaviors")
+        if isinstance(behaviors, list):
+            for beh in behaviors:
+                if isinstance(beh, dict):
+                    for key in _BUTTON_URL_KEYS:
+                        _add_from_url(beh.get(key), target)
+
+    def _collect_card_buttons(card_obj: dict, target: set[str]) -> bool:
+        """Walk ONLY structural card containers for program-generated buttons/card_link (never markdown text)."""
+        saw_button = False
+        card_link = card_obj.get("card_link")
+        if isinstance(card_link, dict):
+            saw_button = True
+            for key in _BUTTON_URL_KEYS:
+                _add_from_url(card_link.get(key), target)
+
+        def _walk_elements(elements) -> None:
+            nonlocal saw_button
+            if not isinstance(elements, list):
+                return
+            for el in elements:
+                if not isinstance(el, dict):
+                    continue
+                tag = el.get("tag")
+                if tag == "button":
+                    saw_button = True
+                    _collect_button_dict(el, target)
+                elif tag == "action":
+                    actions = el.get("actions")
+                    if isinstance(actions, list):
+                        for act in actions:
+                            if isinstance(act, dict) and act.get("tag") == "button":
+                                saw_button = True
+                                _collect_button_dict(act, target)
+                elif tag == "column_set":
+                    for col in el.get("columns") or []:
+                        if isinstance(col, dict):
+                            _walk_elements(col.get("elements"))
+                elif tag in {"collapsible_panel", "form", "interactive_container"}:
+                    _walk_elements(el.get("elements"))
+
+        body_obj = card_obj.get("body")
+        if isinstance(body_obj, dict):
+            _walk_elements(body_obj.get("elements"))
+        _walk_elements(card_obj.get("elements"))
+        return saw_button
+
+    def _collect_structured_dict(d: dict, target: set[str], *, depth: int = 0) -> bool:
+        """Extract authoritative IDs and program-generated action URLs from structured envelope dicts."""
+        has_authoritative_container = False
+        for key in _STRUCTURED_ID_KEYS:
+            val = d.get(key)
+            if isinstance(val, str):
+                has_authoritative_container = True
+                _add_id(val, target)
+        for key in _STRUCTURED_URL_KEYS:
+            val = d.get(key)
+            if isinstance(val, str) and val.strip():
+                has_authoritative_container = True
+                _add_from_url(val, target)
+
+        # Discord embeds[*].url (authoritative embed link, never embed title/description)
+        embeds = d.get("embeds")
+        if isinstance(embeds, list):
+            for emb in embeds:
+                if isinstance(emb, dict) and isinstance(emb.get("url"), str) and emb["url"].strip():
+                    has_authoritative_container = True
+                    _add_from_url(emb["url"], target)
+
+        # Telegram reply_markup.inline_keyboard[*][*].url
+        reply_markup = d.get("reply_markup")
+        if isinstance(reply_markup, dict):
+            kb = reply_markup.get("inline_keyboard")
+            if isinstance(kb, list):
+                for row in kb:
+                    if isinstance(row, list):
+                        for btn in row:
+                            if isinstance(btn, dict) and isinstance(btn.get("url"), str) and btn["url"].strip():
+                                has_authoritative_container = True
+                                _add_from_url(btn["url"], target)
+
+        # Slack blocks[*].elements[*] / blocks[*].accessory / attachments[*].actions[*] buttons
+        blocks = d.get("blocks")
+        if isinstance(blocks, list):
+            for blk in blocks:
+                if not isinstance(blk, dict):
+                    continue
+                acc = blk.get("accessory")
+                if isinstance(acc, dict) and acc.get("type") == "button" and isinstance(acc.get("url"), str):
+                    has_authoritative_container = True
+                    _add_from_url(acc["url"], target)
+                for sub in blk.get("elements") or []:
+                    if isinstance(sub, dict) and sub.get("type") == "button" and isinstance(sub.get("url"), str):
+                        has_authoritative_container = True
+                        _add_from_url(sub["url"], target)
+        attachments = d.get("attachments")
+        if isinstance(attachments, list):
+            for att in attachments:
+                if isinstance(att, dict):
+                    for act in att.get("actions") or []:
+                        if isinstance(act, dict) and isinstance(act.get("url"), str):
+                            has_authoritative_container = True
+                            _add_from_url(act["url"], target)
+
+        if depth < 2:
+            for env_key in _STRUCTURED_ENVELOPE_KEYS:
+                sub = d.get(env_key)
+                if isinstance(sub, dict):
+                    if _collect_structured_dict(sub, target, depth=depth + 1):
+                        has_authoritative_container = True
+        return has_authoritative_container
+
+    def _scan_plain_text(text: str) -> str:
+        # Prefer explicit Paper/论文 header lines over arbitrary URLs embedded in free text.
+        line_ids: set[str] = set()
         for match in _LEGACY_PAPER_LINE_RE.finditer(text):
-            _add_candidate(match.group(1))
-
-    def _walk(obj) -> None:
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                if k in {"paper_id", "forum_id", "forum"} and isinstance(v, str):
-                    _add_candidate(v)
-                else:
-                    _walk(v)
-        elif isinstance(obj, list):
-            for item in obj:
-                _walk(item)
-        elif isinstance(obj, str):
-            _scan_text(obj)
+            _add_id(match.group(1), line_ids)
+        if len(line_ids) == 1:
+            return next(iter(line_ids))
+        url_ids: set[str] = set()
+        for match in _OPENREVIEW_PAPER_URL_RE.finditer(text):
+            _add_id(match.group(1), url_ids)
+        if len(url_ids) == 1:
+            return next(iter(url_ids))
+        return ""
 
     stripped = body.strip()
-    if stripped.startswith("{") or stripped.startswith("["):
+    if stripped.startswith("{"):
         try:
             parsed = json.loads(stripped)
-            _walk(parsed)
         except Exception:
-            _scan_text(body)
-    else:
-        _scan_text(body)
+            parsed = None
+        if isinstance(parsed, dict):
+            tier1_ids: set[str] = set()
+            has_structured_target = _collect_structured_dict(parsed, tier1_ids)
+            card_obj = None
+            if isinstance(parsed.get("card"), dict):
+                card_obj = parsed["card"]
+            elif parsed.get("schema") == "2.0" or isinstance(parsed.get("elements"), list):
+                card_obj = parsed
+            if isinstance(card_obj, dict):
+                if _collect_card_buttons(card_obj, tier1_ids):
+                    has_structured_target = True
 
-    if len(found) == 1:
-        return next(iter(found))
-    return ""
+            if len(tier1_ids) == 1:
+                return next(iter(tier1_ids))
+            # If the payload already declared explicit authoritative targets (e.g., test_card()'s
+            # https://openreview.net button or event.paper_id='' / url='https://openreview.net')
+            # and none pointed to a paper forum, do NOT scrape free-text markdown/body content.
+            if has_structured_target:
+                return ""
+            # Unstructured JSON without any target URL/button (e.g. notice_card with no URL):
+            # unescape string leaves before falling back to explicit Paper/论文 lines or single forum URL.
+            text_leaves: list[str] = []
+
+            def _gather_strings(obj) -> None:
+                if isinstance(obj, dict):
+                    for v in obj.values():
+                        _gather_strings(v)
+                elif isinstance(obj, list):
+                    for item in obj:
+                        _gather_strings(item)
+                elif isinstance(obj, str):
+                    text_leaves.append(obj)
+
+            _gather_strings(parsed)
+            return _scan_plain_text("\n".join(text_leaves))
+
+    return _scan_plain_text(body)
 
 
 def normalize(note):
@@ -463,15 +625,18 @@ def finalize_paper_delete(db, pid: str, *, purge_snapshot: bool = True) -> int:
             pass
         try:
             legacy_rows = db.execute(
-                "SELECT id, body, reminder_id FROM outbox WHERE COALESCE(paper_id, '') = ''"
+                "SELECT id, msg_id, body, reminder_id FROM outbox WHERE COALESCE(paper_id, '') = ''"
             ).fetchall()
-            legacy_ids = [
-                oid
-                for oid, body, rid in legacy_rows
+            legacy_targets = [
+                (oid, str(mid or ""))
+                for oid, mid, body, rid in legacy_rows
                 if _extract_legacy_outbox_paper_id(body, reminder_id=rid, db=db) == pid
             ]
-            for oid in legacy_ids:
-                db.execute("DELETE FROM outbox WHERE id=?", (oid,))
+            for oid, mid in legacy_targets:
+                if mid:
+                    db.execute("DELETE FROM outbox WHERE id=? AND msg_id=?", (oid, mid))
+                else:
+                    db.execute("DELETE FROM outbox WHERE id=? AND COALESCE(msg_id, '') = ''", (oid,))
         except sqlite3.OperationalError:
             pass
         if purge_snapshot:
@@ -1177,6 +1342,64 @@ def send_feishu(message):
         raise RuntimeError(f"Feishu rejected message (code={code})")
 
 
+def _apply_outbox_paper_backfill(db, updates: list[tuple[str, int, int, str]]) -> int:
+    """Apply legacy outbox paper_id/lifecycle_id backfill with strict (id, msg_id, empty paper_id) CAS.
+
+    Because shipped v0.1.3/v0.1.4 databases created outbox with INTEGER PRIMARY KEY (without
+    AUTOINCREMENT), row IDs can be reused after queue drain. Requiring msg_id match ensures a
+    stale backfill can NEVER clobber a newly inserted notification that reused an old row id.
+    """
+    if not updates:
+        return 0
+    updated_count = 0
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        for extracted_pid, lc, oid, msg_id in updates:
+            cur = db.execute(
+                """UPDATE outbox
+                   SET paper_id=?,
+                       lifecycle_id=CASE WHEN lifecycle_id <= 0 THEN ? ELSE lifecycle_id END
+                   WHERE id=?
+                     AND msg_id=?
+                     AND COALESCE(paper_id, '') = ''""",
+                (extracted_pid, lc, oid, msg_id),
+            )
+            updated_count += cur.rowcount
+        if started_tx:
+            db.commit()
+        return updated_count
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def _migrate_outbox_paper_ownership(db) -> int:
+    """Backfill paper_id & lifecycle_id for legacy v0.1.0-v0.1.4 outbox rows using immutable msg_id CAS."""
+    untagged = db.execute(
+        """SELECT id, msg_id, body, reminder_id, lifecycle_id
+           FROM outbox
+           WHERE COALESCE(msg_id, '') != ''
+             AND COALESCE(paper_id, '') = ''"""
+    ).fetchall()
+    if not untagged:
+        return 0
+    updates: list[tuple[str, int, int, str]] = []
+    for oid, msg_id, body, rid, cur_lc in untagged:
+        extracted_pid = _extract_legacy_outbox_paper_id(body, reminder_id=rid, db=db)
+        if not extracted_pid:
+            continue
+        lc = int(cur_lc or 0)
+        if lc <= 0:
+            meta = _read_paper_sync_meta(db, extracted_pid)
+            lc = int(meta[3]) if meta is not None else 1
+        updates.append((extracted_pid, lc, int(oid), str(msg_id)))
+    return _apply_outbox_paper_backfill(db, updates)
+
+
 def _ensure_outbox_columns(db):
     cols = {row[1] for row in db.execute("PRAGMA table_info(outbox)").fetchall()}
     additions = [
@@ -1198,41 +1421,25 @@ def _ensure_outbox_columns(db):
             except sqlite3.OperationalError as exc:
                 if "duplicate column" not in str(exc).lower():
                     raise
-    missing = db.execute("SELECT id FROM outbox WHERE msg_id = ''").fetchall()
+    missing = db.execute("SELECT id FROM outbox WHERE COALESCE(msg_id, '') = ''").fetchall()
     if missing:
-        with db:
+        started_tx = False
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
             for (oid,) in missing:
                 db.execute(
-                    "UPDATE outbox SET msg_id=? WHERE id=? AND msg_id=''",
+                    "UPDATE outbox SET msg_id=? WHERE id=? AND COALESCE(msg_id, '') = ''",
                     (secrets.token_hex(16), oid),
                 )
-    # Backfill paper_id & lifecycle_id for legacy v0.1.0-v0.1.4 outbox rows so permanent delete,
-    # pending-delete pause, and post-delete delivery filters cover upgraded queues without
-    # affecting genuine non-paper notifications (such as test_card()).
-    untagged = db.execute(
-        "SELECT id, body, reminder_id, lifecycle_id FROM outbox WHERE COALESCE(paper_id, '') = ''"
-    ).fetchall()
-    if untagged:
-        updates = []
-        for oid, body, rid, cur_lc in untagged:
-            extracted_pid = _extract_legacy_outbox_paper_id(body, reminder_id=rid, db=db)
-            if not extracted_pid:
-                continue
-            lc = int(cur_lc or 0)
-            if lc <= 0:
-                meta = _read_paper_sync_meta(db, extracted_pid)
-                lc = int(meta[3]) if meta is not None else 1
-            updates.append((extracted_pid, lc, oid))
-        if updates:
-            with db:
-                for extracted_pid, lc, oid in updates:
-                    db.execute(
-                        """UPDATE outbox
-                           SET paper_id=?,
-                               lifecycle_id=CASE WHEN lifecycle_id <= 0 THEN ? ELSE lifecycle_id END
-                           WHERE id=? AND COALESCE(paper_id, '') = ''""",
-                        (extracted_pid, lc, oid),
-                    )
+            if started_tx:
+                db.commit()
+        except Exception:
+            if started_tx and db.in_transaction:
+                db.rollback()
+            raise
+    _migrate_outbox_paper_ownership(db)
 
 
 def connect(path):
