@@ -374,8 +374,8 @@ class SnapshotCompatibilityAndSpuriousAlertTests(unittest.TestCase):
                         self.assertEqual(raw_snap["D2"]["content"]["decision"]["value"], "Accept (Poster)")
                         self.assertEqual(ts_in_tx["D2"]["tmdate"], 1700000200000)
 
-                # Restore to Accept (Poster) for API consistency checks
-                w.observe(db, "P8", snap, silent=True)
+                # Restore to Accept (Poster) for API consistency checks (explicit baseline reset)
+                w.observe(db, "P8", snap, silent=True, allow_baseline_reset=True)
             finally:
                 db.close()
 
@@ -1511,6 +1511,356 @@ time.sleep(30)
                 "Lease renewal heartbeat must prevent Worker B from re-delivering an active slow send",
             )
             with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_r3_p1_1_reverify_failure_preserves_alive_survivor_and_windows_cim_scan(self):
+        """R3-P1-1: Transient re-verification failure retains live survivor to block Supervisor; Windows CIM path verified."""
+        exe = "/Applications/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server"
+        entry = {
+            "pid": 43210,
+            "ppid": 1,
+            "start_time": "1700000000.123456",
+            "exe_path": exe,
+            "argv": [exe, "--subcommand", "worker"],
+            "env": {"MONITOR_SETTINGS_DIR": "/data/ort", "STATE_DB": "/data/ort/monitor.sqlite3"},
+        }
+
+        # 1) Second re-verify before SIGKILL fails transiently while orphan is still alive:
+        #    SIGKILL must NOT be sent, AND pid MUST be returned in still_alive_pids!
+        signals_sent = []
+        reverify_seq = iter([True, False])
+        with (
+            patch.object(pc, "_list_process_entries", return_value=[entry]),
+            patch.object(pc, "_reverify_posix_orphan", side_effect=lambda *a, **kw: next(reverify_seq)),
+            patch.object(pc.os, "kill", side_effect=lambda p, s: signals_sent.append((p, s))),
+            patch.object(pc, "_wait_posix_exit", return_value=False),
+            patch.object(pc, "is_process_alive", return_value=True),
+            patch.object(pc.sys, "platform", "darwin"),
+        ):
+            res = pc.cleanup_legacy_orphan_workers(
+                target_data_dir="/data/ort",
+                target_state_db="/data/ort/monitor.sqlite3",
+                expected_exe=exe,
+                wait_timeout=0.05,
+                kill_wait_timeout=0.05,
+            )
+        self.assertEqual(signals_sent, [(43210, pc.signal.SIGTERM)])
+        self.assertEqual(res.terminated_pids, [])
+        self.assertEqual(res.still_alive_pids, [43210])
+        self.assertTrue(res.has_survivors)
+
+        # Feed that exact result into Supervisor.start() -> must defer launch!
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            with store.lock:
+                store.data["enabled"] = True
+                store.data["config"] = {"papers": ["P1"], "accounts": {}}
+                store.save()
+            sup = Supervisor(store)
+            with (
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": "tok-123"}, clear=False),
+                patch.object(sys, "frozen", True, create=True),
+                patch("app.monitor_web.cleanup_legacy_orphan_workers", return_value=res),
+                patch("app.monitor_web.subprocess.Popen") as popen_mock,
+            ):
+                self.assertFalse(sup.start())
+                popen_mock.assert_not_called()
+
+        # 2) First re-verify before SIGTERM fails transiently while orphan is still alive:
+        #    SIGTERM must NOT be sent, AND pid MUST remain in still_alive_pids!
+        signals_sent_2 = []
+        with (
+            patch.object(pc, "_list_process_entries", return_value=[entry]),
+            patch.object(pc, "_reverify_posix_orphan", return_value=False),
+            patch.object(pc.os, "kill", side_effect=lambda p, s: signals_sent_2.append((p, s))),
+            patch.object(pc, "is_process_alive", return_value=True),
+            patch.object(pc.sys, "platform", "darwin"),
+        ):
+            res2 = pc.cleanup_legacy_orphan_workers(
+                target_data_dir="/data/ort",
+                target_state_db="/data/ort/monitor.sqlite3",
+                expected_exe=exe,
+                wait_timeout=0.05,
+            )
+        self.assertEqual(signals_sent_2, [])
+        self.assertEqual(res2.terminated_pids, [])
+        self.assertEqual(res2.still_alive_pids, [43210])
+
+        # 3) Windows CIM parser + fail-closed matcher + Win32 cleanup branch
+        win_exe = r"C:\Program Files\OpenReview Tracker\sidecar\openreview-tracker-server.exe"
+        raw_cim = json.dumps([
+            {
+                "ProcessId": 5001,
+                "ParentProcessId": 9001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "20261216000000",
+            },
+            {
+                "ProcessId": 5002,
+                "ParentProcessId": 9001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "20261216000001",
+                "WorkingDirectory": r"C:\Users\alice\AppData\Roaming\OpenReviewTracker",
+            },
+        ])
+        parsed = pc._parse_windows_cim_processes(raw_cim, start_time_fn=lambda pid: f"ticks-{pid}")
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["argv"], [win_exe, "--subcommand", "worker"])
+        # Entry 5001 has no env/cwd ownership proof -> fail-closed skip; entry 5002 has verified data-dir cwd + dead ppid -> match!
+        matched_win = pc.find_legacy_orphan_worker_pids(
+            parsed,
+            current_pid=6000,
+            target_data_dir=r"C:\Users\alice\AppData\Roaming\OpenReviewTracker",
+            target_state_db=r"C:\Users\alice\AppData\Roaming\OpenReviewTracker\monitor.sqlite3",
+            expected_exe=win_exe,
+            platform_name="win32",
+            pid_alive_fn=lambda ppid: False,
+        )
+        self.assertEqual(matched_win, [5002])
+
+    def test_r3_p1_2_fetch_gen_and_stale_guard_reject_deleted_comment_and_silent_regressions(self):
+        """R3-P1-2: Stale observations carrying deleted comments or silent=True cannot overwrite newer committed versions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "fetch_gen.sqlite3")
+            conn_a = w.connect(db_path)
+            conn_b = w.connect(db_path)
+            try:
+                def _snap_with(pid: str, score: int, tmdate_ms: int, *, include_comment: bool):
+                    snap = {
+                        pid: {"id": pid, "content": {"title": {"value": f"Paper {pid}"}, "venue": {"value": "ICLR 2026"}}},
+                        f"{pid}_R1": {
+                            "id": f"{pid}_R1",
+                            "replyto": pid,
+                            "tcdate": 1700000001000,
+                            "tmdate": tmdate_ms,
+                            "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                            "signatures": ["ICLR.cc/2026/Conference/Reviewer_A1"],
+                            "content": {"rating": {"value": f"{score}: score {score}"}, "summary": {"value": f"v{score}"}},
+                        },
+                    }
+                    if include_comment:
+                        snap[f"{pid}_C1"] = {
+                            "id": f"{pid}_C1",
+                            "replyto": f"{pid}_R1",
+                            "tcdate": 1700000002000,
+                            "tmdate": 1700000002000,
+                            "invitations": ["ICLR.cc/2026/Conference/-/Official_Comment"],
+                            "signatures": ["ICLR.cc/2026/Conference/Authors"],
+                            "content": {"comment": {"value": "Old comment later deleted."}},
+                        }
+                    return snap
+
+                # --- Part A: Per-paper monotonic fetch_gen rejects stale deleted-comment AND silent=True fetches ---
+                g0 = w.allocate_fetch_generation(conn_a, "P12A")
+                w.observe(conn_a, "P12A", _snap_with("P12A", 8, 1700000008000, include_comment=True), silent=True, fetch_gen=g0)
+
+                gen_a = w.allocate_fetch_generation(conn_a, "P12A")
+                gen_b = w.allocate_fetch_generation(conn_b, "P12A")
+                self.assertLess(gen_a, gen_b)
+
+                # B commits rating 9 and removes comment C1 first.
+                res_b = w.observe(conn_b, "P12A", _snap_with("P12A", 9, 1700000009000, include_comment=False), lang="zh-CN", fetch_gen=gen_b)
+                self.assertEqual(res_b, {"changed": True, "notified": True, "silent_resync": False})
+                outbox_after_b = conn_b.execute("SELECT count(*) FROM outbox").fetchone()[0]
+                self.assertEqual(outbox_after_b, 1)
+
+                # A arrives late with rating 8 + deleted comment C1 (gen_a < gen_b) -> MUST be rejected!
+                res_a = w.observe(conn_a, "P12A", _snap_with("P12A", 8, 1700000008000, include_comment=True), lang="zh-CN", fetch_gen=gen_a)
+                self.assertEqual(res_a, {"changed": False, "notified": False, "silent_resync": False})
+
+                # A arrives late with silent=True and rating 8 (gen_a < gen_b) -> MUST also be rejected!
+                res_a_silent = w.observe(conn_a, "P12A", _snap_with("P12A", 8, 1700000008000, include_comment=False), silent=True, fetch_gen=gen_a)
+                self.assertEqual(res_a_silent, {"changed": False, "notified": False, "silent_resync": False})
+
+                loaded_a = w.load_snapshot(conn_b, "P12A")
+                self.assertEqual(loaded_a["P12A_R1"]["content"]["rating"]["value"], "9: score 9")
+                self.assertNotIn("P12A_C1", loaded_a)
+                self.assertEqual(conn_b.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+
+                # Explicit newer baseline generation (gen_c > gen_b) succeeds normally.
+                gen_c = w.allocate_fetch_generation(conn_a, "P12A")
+                self.assertGreater(gen_c, gen_b)
+                res_c = w.observe(conn_a, "P12A", _snap_with("P12A", 10, 1700000010000, include_comment=False), lang="zh-CN", fetch_gen=gen_c)
+                self.assertEqual(res_c, {"changed": True, "notified": True, "silent_resync": False})
+
+                # --- Part B: Direct observe() without fetch_gen also blocks deleted-comment & silent=True regressions ---
+                w.observe(conn_a, "P12B", _snap_with("P12B", 8, 1700000008000, include_comment=True), silent=True)
+                res_b2 = w.observe(conn_b, "P12B", _snap_with("P12B", 9, 1700000009000, include_comment=False), lang="zh-CN")
+                self.assertEqual(res_b2, {"changed": True, "notified": True, "silent_resync": False})
+                outbox_before_stale = conn_b.execute("SELECT count(*) FROM outbox").fetchone()[0]
+
+                res_stale_deleted = w.observe(conn_a, "P12B", _snap_with("P12B", 8, 1700000008000, include_comment=True), lang="zh-CN")
+                self.assertEqual(res_stale_deleted, {"changed": False, "notified": False, "silent_resync": False})
+
+                res_stale_silent = w.observe(conn_a, "P12B", _snap_with("P12B", 8, 1700000008000, include_comment=False), silent=True)
+                self.assertEqual(res_stale_silent, {"changed": False, "notified": False, "silent_resync": False})
+
+                loaded_b = w.load_snapshot(conn_b, "P12B")
+                self.assertEqual(loaded_b["P12B_R1"]["content"]["rating"]["value"], "9: score 9")
+                self.assertEqual(loaded_b["P12B_R1"]["tmdate"], 1700000009000)
+                self.assertNotIn("P12B_C1", loaded_b)
+                self.assertEqual(conn_b.execute("SELECT count(*) FROM outbox").fetchone()[0], outbox_before_stale)
+            finally:
+                conn_a.close()
+                conn_b.close()
+
+    def test_r3_p1_3_save_note_timestamps_never_resurrects_stale_tmdate_after_v013_edit(self):
+        """R3-P1-3: After legacy v0.1.3 updates body to score 9 + mdate=T9, next v0.1.5 sync must NOT resurrect score-8 tmdate=T8."""
+        from app.paper_details import build_paper_details
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "v013_hash.sqlite3")
+            conn_new = w.connect(db_path)
+            conn_old = sqlite3.connect(db_path, timeout=5.0)
+            try:
+                snap_v8 = {
+                    "P13": {"id": "P13", "content": {"title": {"value": "Cross Version Paper"}, "venue": {"value": "ICLR 2026"}}},
+                    "R1": {
+                        "id": "R1",
+                        "replyto": "P13",
+                        "tcdate": 1700000001000,
+                        "tmdate": 1700000008000,
+                        "mdate": 1700000008000,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                        "signatures": ["ICLR.cc/2026/Conference/Reviewer_X1"],
+                        "content": {"rating": {"value": "8: accept"}, "summary": {"value": "Initial v8"}},
+                    },
+                }
+                w.observe(conn_new, "P13", snap_v8, silent=True)
+
+                # Legacy v0.1.3 writer observes score 9 with mdate=1700000009000 (no tmdate, never touches note_timestamps).
+                snap_v9_v013 = {
+                    "P13": {"id": "P13", "content": {"title": {"value": "Cross Version Paper"}, "venue": {"value": "ICLR 2026"}}},
+                    "R1": {
+                        "id": "R1",
+                        "replyto": "P13",
+                        "mdate": 1700000009000,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                        "signatures": ["ICLR.cc/2026/Conference/Reviewer_X1"],
+                        "content": {"rating": {"value": "9: strong accept"}, "summary": {"value": "Updated v9"}},
+                    },
+                }
+                self.assertTrue(_v013_observe(conn_old, "P13", snap_v9_v013))
+
+                # First read by v0.1.5 ignores mismatched content_hash tmdate=T8 and sees mdate=T9.
+                first_read = w.load_snapshot(conn_new, "P13")
+                self.assertEqual(first_read["R1"].get("mdate"), 1700000009000)
+                self.assertNotIn("tmdate", first_read["R1"])
+
+                # Next v0.1.5 sync observes the exact same score 9 + mdate=T9 (no tmdate):
+                # save_note_timestamps MUST check prev_hash == cur_hash and NEVER re-bind T8 onto score 9!
+                res = w.observe(conn_new, "P13", snap_v9_v013, lang="zh-CN")
+                self.assertEqual(res, {"changed": False, "notified": False, "silent_resync": False})
+
+                ts_after = w.load_note_timestamps(conn_new, "P13")["R1"]
+                self.assertEqual(ts_after.get("tcdate"), 1700000001000)
+                self.assertEqual(ts_after.get("mdate"), 1700000009000)
+                self.assertNotIn("tmdate", ts_after, "stale T8 tmdate must never be bound to score-9 content_hash")
+
+                second_read = w.load_snapshot(conn_new, "P13")
+                self.assertEqual(second_read["R1"].get("mdate"), 1700000009000)
+                self.assertNotIn("tmdate", second_read["R1"])
+                details = build_paper_details("P13", second_read)
+                rev = next(n for n in details["notes"] if n["id"] == "R1")
+                self.assertEqual(rev["modified_at"], 1700000009.0)
+            finally:
+                conn_old.close()
+                conn_new.close()
+
+    def test_r3_p1_4_outbox_monotonic_lease_blocks_wall_clock_forward_jump_and_recovers_dead_owner(self):
+        """R3-P1-4: Wall-clock forward jump past 120s cannot cause second sender to steal active realtime lease."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "outbox_clock_jump.sqlite3")
+            with closing(w.connect(db_path)) as db, db:
+                db.execute("INSERT INTO outbox(body, channel_id, next_try) VALUES (?, '', 0)", ("clock-jump-card",))
+
+            wall_clock = {"now": 1000.0}
+            a_in_flight = threading.Event()
+            b_finished = threading.Event()
+            deliveries = []
+            deliveries_lock = threading.Lock()
+            errors = []
+
+            def fake_time():
+                return wall_clock["now"]
+
+            def worker_a():
+                conn_a = w.connect(db_path)
+                try:
+                    def slow_sender(body):
+                        a_in_flight.set()
+                        # Wait for Worker B to attempt re-claim after wall-clock jumps 1000 -> 1121.
+                        self.assertTrue(b_finished.wait(timeout=5.0))
+                        with deliveries_lock:
+                            deliveries.append(("A", body))
+
+                    w.deliver(conn_a, slow_sender)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    conn_a.close()
+
+            def worker_b():
+                conn_b = w.connect(db_path)
+                try:
+                    self.assertTrue(a_in_flight.wait(timeout=5.0))
+                    # Jump wall clock forward beyond default 120s lease before heartbeat even runs!
+                    wall_clock["now"] = 1121.0
+
+                    def second_sender(body):
+                        with deliveries_lock:
+                            deliveries.append(("B", body))
+
+                    w.deliver(conn_b, second_sender)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    b_finished.set()
+                    conn_b.close()
+
+            with patch.object(w.time, "time", side_effect=fake_time), patch.object(w.stop, "wait"):
+                ta = threading.Thread(target=worker_a)
+                tb = threading.Thread(target=worker_b)
+                ta.start()
+                tb.start()
+                ta.join(timeout=10.0)
+                tb.join(timeout=10.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                deliveries,
+                [("A", "clock-jump-card")],
+                "Wall-clock forward jump must NOT allow a second sender to steal an active monotonic lease",
+            )
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+                # Verify crashed owner recovery (same boot, future lease_mono_until, dead lease_pid -> recoverable).
+                with db:
+                    db.execute(
+                        """INSERT INTO outbox(body, channel_id, next_try, msg_id, lease_token, lease_boot_id, lease_pid, lease_mono_until)
+                           VALUES (?, '', ?, 'msg-dead', 'tok-dead', ?, 999999, ?)""",
+                        ("dead-owner-card", 9999999999.0, pc.current_boot_id(), time.monotonic() + 120.0),
+                    )
+                recovered = []
+                with patch.object(w, "is_process_alive", return_value=False), patch.object(w.stop, "wait"):
+                    w.deliver(db, recovered.append)
+                self.assertEqual(recovered, ["dead-owner-card"])
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+                # Verify cross-reboot recovery (different boot_id, next_try <= now -> recoverable).
+                with db:
+                    db.execute(
+                        """INSERT INTO outbox(body, channel_id, next_try, msg_id, lease_token, lease_boot_id, lease_pid, lease_mono_until)
+                           VALUES (?, '', 1000.0, 'msg-reboot', 'tok-reboot', 'previous-boot-id', ?, ?)""",
+                        ("reboot-card", os.getpid(), time.monotonic() + 120.0),
+                    )
+                reboot_sent = []
+                with patch.object(w.stop, "wait"):
+                    w.deliver(db, reboot_sent.append, now=1001.0)
+                self.assertEqual(reboot_sent, ["reboot-card"])
                 self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
 
 

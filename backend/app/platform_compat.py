@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import re
@@ -519,12 +520,24 @@ def find_legacy_orphan_worker_entries(
             if ppid != 1:
                 continue
 
-        # Fail-closed ownership proof: target STATE_DB or MONITOR_SETTINGS_DIR MUST be proven in process env.
+        # Fail-closed ownership proof: target STATE_DB or MONITOR_SETTINGS_DIR MUST be proven in process env
+        # (or on Windows via an explicit working directory matching target_data_dir and distinct from exe dir).
         env = entry.get("env")
-        if not isinstance(env, dict):
+        proc_dir = ""
+        proc_db = ""
+        if isinstance(env, dict):
+            proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name=plat)
+            proc_db = _normalize_compare_path(env.get("STATE_DB"), platform_name=plat)
+        elif plat.startswith("win") and entry.get("cwd"):
+            proc_cwd = _normalize_compare_path(entry.get("cwd"), platform_name=plat)
+            exe_dir = _normalize_compare_path(
+                str(entry.get("exe_path") or "").rsplit("\\", 1)[0].rsplit("/", 1)[0],
+                platform_name=plat,
+            )
+            if proc_cwd and proc_cwd != exe_dir:
+                proc_dir = proc_cwd
+        else:
             continue
-        proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name=plat)
-        proc_db = _normalize_compare_path(env.get("STATE_DB"), platform_name=plat)
         if not proc_dir and not proc_db:
             continue
         if proc_db and norm_db and proc_db != norm_db:
@@ -691,13 +704,173 @@ def _read_macos_proc_entry(pid: int) -> dict | None:
     }
 
 
+_BOOT_ID_CACHE: str | None = None
+
+
+def current_boot_id() -> str:
+    """Return an OS boot-cycle identifier shared by all processes in the same boot."""
+    global _BOOT_ID_CACHE
+    if _BOOT_ID_CACHE:
+        return _BOOT_ID_CACHE
+    boot_id = ""
+    if sys.platform.startswith("linux"):
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            boot_id = ""
+    elif sys.platform == "darwin":
+        try:
+            class _Timeval(ctypes.Structure):
+                _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_int32)]
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            libc.sysctl.argtypes = [
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            libc.sysctl.restype = ctypes.c_int
+            mib = (ctypes.c_int * 2)(1, 21)  # CTL_KERN=1, KERN_BOOTTIME=21
+            tv = _Timeval()
+            size = ctypes.c_size_t(ctypes.sizeof(tv))
+            if libc.sysctl(mib, 2, ctypes.byref(tv), ctypes.byref(size), None, 0) == 0 and tv.tv_sec > 0:
+                boot_id = f"darwin-{int(tv.tv_sec)}.{int(tv.tv_usec)}"
+        except Exception:
+            boot_id = ""
+    elif sys.platform.startswith("win"):
+        try:
+            ntdll = ctypes.WinDLL("ntdll")
+            ntdll.NtQuerySystemInformation.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+            buf = ctypes.create_string_buffer(48)
+            ret_len = ctypes.c_uint32(0)
+            # SystemTimeOfDayInformation = 3; first 8 bytes are LARGE_INTEGER BootTime.
+            if ntdll.NtQuerySystemInformation(3, buf, len(buf), ctypes.byref(ret_len)) == 0:
+                boot_ticks = int.from_bytes(buf.raw[:8], "little", signed=False)
+                if boot_ticks > 0:
+                    boot_id = f"win-{boot_ticks}"
+        except Exception:
+            boot_id = ""
+    if not boot_id:
+        boot_id = f"fallback-{sys.platform}-{os.getpid()}"
+    _BOOT_ID_CACHE = boot_id
+    return boot_id
+
+
+def _split_windows_command_line(cmdline: str) -> list[str]:
+    """Parse a Windows process CommandLine string into argv tokens preserving quoted paths."""
+    text = str(cmdline or "").strip()
+    if not text:
+        return []
+    args: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            if in_quote and i + 1 < n and text[i + 1] == '"':
+                buf.append('"')
+                i += 2
+                continue
+            in_quote = not in_quote
+            i += 1
+            continue
+        if ch.isspace() and not in_quote:
+            if buf:
+                args.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        args.append("".join(buf))
+    return args
+
+
+def _parse_windows_cim_processes(raw_json: str, *, start_time_fn=None) -> list[dict]:
+    """Parse JSON output from PowerShell Get-CimInstance Win32_Process into structured process entries."""
+    text = str(raw_json or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    st_fn = start_time_fn or process_start_time
+    entries: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("ProcessId")
+        ppid = item.get("ParentProcessId")
+        exe_path = item.get("ExecutablePath")
+        cmdline = item.get("CommandLine")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+            continue
+        if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid < 0:
+            continue
+        if not isinstance(exe_path, str) or not exe_path.strip():
+            continue
+        argv = _split_windows_command_line(cmdline if isinstance(cmdline, str) else "")
+        if not argv:
+            continue
+        start_time = st_fn(pid) or (str(item.get("CreationDate") or "").strip() or None)
+        entry: dict = {
+            "pid": pid,
+            "ppid": ppid,
+            "start_time": start_time,
+            "exe_path": exe_path.strip(),
+            "argv": argv,
+            "env": item.get("Env") if isinstance(item.get("Env"), dict) else None,
+        }
+        if isinstance(item.get("WorkingDirectory"), str) and item["WorkingDirectory"].strip():
+            entry["cwd"] = item["WorkingDirectory"].strip()
+        entries.append(entry)
+    return entries
+
+
+def _list_windows_process_entries() -> list[dict]:
+    """Query exact sidecar Windows process metadata via bounded PowerShell CIM without console flash."""
+    ps_cmd = (
+        "Get-CimInstance Win32_Process -Filter \"Name='openreview-tracker-server.exe'\" "
+        "| Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate "
+        "| ConvertTo-Json -Compress"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=creationflags,
+        )
+        if proc.returncode != 0:
+            return []
+        return _parse_windows_cim_processes(proc.stdout)
+    except Exception:
+        return []
+
+
 def _list_process_entries() -> list[dict]:
     entries: list[dict] = []
     if sys.platform.startswith("win"):
-        # Windows does not expose arbitrary process environment blocks without invasive PEB reads;
-        # fail-closed rather than guessing ownership. Layer 1 Job Object + Layer 3 byte-compatible
-        # snapshots + Layer 4 outbox CAS guarantee safety on Windows.
-        return []
+        # Query exact ExecutablePath + CommandLine + PPID + CreationDate via bounded Win32 CIM.
+        # Entries without explicit target data-dir / STATE_DB ownership proof still fail-closed in
+        # find_legacy_orphan_worker_entries().
+        return _list_windows_process_entries()
 
     if sys.platform.startswith("linux"):
         try:
@@ -848,7 +1021,13 @@ def cleanup_legacy_orphan_workers(
                 try:
                     if start_time:
                         actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
-                        if actual is None or actual != start_time:
+                        if actual is None:
+                            # Transiently unable to re-verify creation time; skip termination safely
+                            # but retain as survivor if the verified candidate still appears alive.
+                            if is_process_alive(pid, expected_start_time=start_time):
+                                still_alive.append(pid)
+                            continue
+                        if actual != start_time:
                             continue
                     if kernel32.TerminateProcess(handle, 1):
                         wait_rc = kernel32.WaitForSingleObject(handle, int(max(100, wait_timeout * 1000)))
@@ -868,6 +1047,10 @@ def cleanup_legacy_orphan_workers(
                     exclude_pids=exclude_pids,
                     expected_exe=expected_exe,
                 ):
+                    # Fail-closed on signaling, but NEVER drop a previously verified same-DB orphan
+                    # that is still alive with the same identity token (keeps Supervisor deferred).
+                    if is_process_alive(pid, expected_start_time=start_time):
+                        still_alive.append(pid)
                     continue
                 try:
                     os.kill(pid, signal.SIGTERM)
@@ -906,6 +1089,10 @@ def cleanup_legacy_orphan_workers(
                         still_alive.append(pid)
                 elif not is_process_alive(pid, expected_start_time=start_time):
                     terminated.append(pid)
+                else:
+                    # Re-verification failed transiently while the verified same-DB orphan is still
+                    # running: safely skip SIGKILL AND keep it in still_alive_pids so Supervisor defers!
+                    still_alive.append(pid)
         except (ProcessLookupError, PermissionError, OSError):
             if is_process_alive(pid, expected_start_time=start_time):
                 still_alive.append(pid)

@@ -1813,6 +1813,7 @@ def create_app(directory=None, static_dir=None):
                         with db:
                             db.execute("DELETE FROM snapshots WHERE paper=?", (pid,))
                             db.execute("DELETE FROM note_timestamps WHERE paper=?", (pid,))
+                            db.execute("DELETE FROM paper_sync_meta WHERE paper=?", (pid,))
                             db.execute("DELETE FROM checks WHERE paper=?", (pid,))
                             db.execute("DELETE FROM check_errors WHERE paper=?", (pid,))
                             db.execute("DELETE FROM milestone_reminders WHERE paper=?", (pid,))

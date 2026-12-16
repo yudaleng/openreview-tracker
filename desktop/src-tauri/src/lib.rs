@@ -16,7 +16,7 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child as AsyncChild;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const READY_PREFIX: &str = "OPENREVIEW_MONITOR_READY ";
 const TRAY_ID: &str = "openreview-tracker-tray";
@@ -96,9 +96,8 @@ struct ApiStateResponse {
     monitors: Vec<MonitorStateItem>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DesktopEventItem {
-    #[allow(dead_code)]
     id: i64,
     #[serde(default)]
     title: String,
@@ -106,7 +105,7 @@ struct DesktopEventItem {
     body: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DesktopEventsResponse {
     #[serde(default)]
     events: Vec<DesktopEventItem>,
@@ -416,6 +415,7 @@ fn plural_de(count: usize, singular: &str, plural: &str) -> String {
 
 struct DesktopState {
     base_url: Option<String>,
+    sidecar_generation: u64,
     token: String,
     data_dir: Option<PathBuf>,
     unread_count: usize,
@@ -450,6 +450,7 @@ struct SidecarManager {
     inner: Arc<Mutex<Option<ManagedSidecar>>>,
     launch_config: Arc<Mutex<Option<SidecarLaunchConfig>>>,
     polling_started: Arc<AtomicBool>,
+    poll_notify: Arc<Notify>,
 }
 
 impl SidecarManager {
@@ -458,6 +459,7 @@ impl SidecarManager {
             inner: Arc::new(Mutex::new(None)),
             launch_config: Arc::new(Mutex::new(None)),
             polling_started: Arc::new(AtomicBool::new(false)),
+            poll_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -473,6 +475,14 @@ impl SidecarManager {
 
     fn claim_polling_loop_start(&self) -> bool {
         !self.polling_started.swap(true, Ordering::SeqCst)
+    }
+
+    fn poll_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.poll_notify)
+    }
+
+    fn notify_poll_now(&self) {
+        self.poll_notify.notify_one();
     }
 
     fn publish(&self, sidecar: ManagedSidecar) {
@@ -516,6 +526,7 @@ impl DesktopState {
     fn new(token: String, locale: AppLocale) -> Self {
         Self {
             base_url: None,
+            sidecar_generation: 0,
             token,
             data_dir: None,
             unread_count: 0,
@@ -1348,6 +1359,7 @@ async fn run_sidecar_lifecycle(
             if let Ok(signal) = serde_json::from_str::<ReadySignal>(json_str) {
                 let tray_snap = ready_shared.lock().ok().map(|mut guard| {
                     guard.base_url = Some(signal.url.clone());
+                    guard.sidecar_generation = guard.sidecar_generation.saturating_add(1);
                     guard.tray_snapshot()
                 });
                 if let Some(snap) = tray_snap {
@@ -1377,16 +1389,12 @@ async fn run_sidecar_lifecycle(
                         ready_client.clone(),
                         Arc::clone(&ready_shared),
                         ready_handles.clone(),
+                        ready_sidecar.poll_notifier(),
                     );
                 } else {
-                    let poll_app = ready_app.clone();
-                    let poll_client = ready_client.clone();
-                    let poll_shared = Arc::clone(&ready_shared);
-                    let poll_handles = ready_handles.clone();
-                    tauri::async_runtime::spawn(async move {
-                        poll_sidecar_once(&poll_app, &poll_client, &poll_shared, &poll_handles)
-                            .await;
-                    });
+                    // Wake the single background polling loop immediately instead of spawning
+                    // a concurrent poll task that could race on /api/events cursors.
+                    ready_sidecar.notify_poll_now();
                 }
 
                 if let Some(tx) = ready_notify.take() {
@@ -1440,6 +1448,7 @@ async fn restart_sidecar_and_wait(
     let tray_snap = shared.lock().ok().map(|mut guard| {
         guard.base_url = None;
         guard.running = false;
+        guard.sidecar_generation = guard.sidecar_generation.saturating_add(1);
         guard.tray_snapshot()
     });
     if let Some(snap) = tray_snap {
@@ -1556,15 +1565,65 @@ async fn post_sidecar_action(
         .await;
 }
 
+/// Atomically claim strictly-new desktop events under `shared` lock, verifying `sidecar_generation`
+/// and advancing `last_event_id` monotonically BEFORE any OS notifications are shown outside the lock.
+fn claim_desktop_events_from_payload(
+    shared: &Arc<Mutex<DesktopState>>,
+    request_generation: u64,
+    was_initial_sync: bool,
+    payload: DesktopEventsResponse,
+    main_focused: bool,
+) -> (Vec<DesktopEventItem>, Option<TraySnapshot>) {
+    let Ok(mut guard) = shared.lock() else {
+        return (Vec::new(), None);
+    };
+    if guard.sidecar_generation != request_generation {
+        return (Vec::new(), None);
+    }
+    if was_initial_sync || guard.last_event_id.is_none() {
+        let current = guard.last_event_id.unwrap_or(0);
+        guard.last_event_id = Some(current.max(payload.latest_event_id));
+        return (Vec::new(), None);
+    }
+
+    let current_cursor = guard.last_event_id.unwrap_or(0);
+    let mut claimed: Vec<DesktopEventItem> = payload
+        .events
+        .into_iter()
+        .filter(|ev| ev.id > current_cursor)
+        .collect();
+    claimed.sort_by_key(|ev| ev.id);
+    claimed.dedup_by_key(|ev| ev.id);
+
+    let max_claimed_id = claimed.last().map(|ev| ev.id).unwrap_or(current_cursor);
+    let next_cursor = current_cursor
+        .max(payload.latest_event_id)
+        .max(max_claimed_id);
+    guard.last_event_id = Some(next_cursor);
+
+    let tray_snap = if !claimed.is_empty() && !main_focused {
+        guard.unread_count = guard.unread_count.saturating_add(claimed.len());
+        Some(guard.tray_snapshot())
+    } else {
+        None
+    };
+    (claimed, tray_snap)
+}
+
 async fn poll_sidecar_once(
     app: &AppHandle,
     client: &reqwest::Client,
     shared: &Arc<Mutex<DesktopState>>,
     handles: &TrayHandles,
 ) {
-    let (base_url, token, last_event_id) = {
+    let (base_url, token, last_event_id, request_generation) = {
         let Ok(guard) = shared.lock() else { return };
-        (guard.base_url.clone(), guard.token.clone(), guard.last_event_id)
+        (
+            guard.base_url.clone(),
+            guard.token.clone(),
+            guard.last_event_id,
+            guard.sidecar_generation,
+        )
     };
     let Some(base_url) = base_url else { return };
     let base = base_url.trim_end_matches('/');
@@ -1585,22 +1644,26 @@ async fn poll_sidecar_once(
                     .count();
                 let (locale_to_save, tray_snap) = {
                     if let Ok(mut guard) = shared.lock() {
-                        guard.active_count = payload.active_count;
-                        guard.enabled = payload.enabled;
-                        guard.running = payload.running;
-                        guard.error_count = error_count;
-                        let mut persist = None;
-                        if let Some(raw_lang) = payload.language.as_deref() {
-                            if let Some(loc) = match_supported_locale(raw_lang) {
-                                if guard.locale != loc {
-                                    guard.set_locale(loc);
-                                    if let Some(dir) = guard.data_dir.clone() {
-                                        persist = Some((dir, loc));
+                        if guard.sidecar_generation != request_generation {
+                            (None, None)
+                        } else {
+                            guard.active_count = payload.active_count;
+                            guard.enabled = payload.enabled;
+                            guard.running = payload.running;
+                            guard.error_count = error_count;
+                            let mut persist = None;
+                            if let Some(raw_lang) = payload.language.as_deref() {
+                                if let Some(loc) = match_supported_locale(raw_lang) {
+                                    if guard.locale != loc {
+                                        guard.set_locale(loc);
+                                        if let Some(dir) = guard.data_dir.clone() {
+                                            persist = Some((dir, loc));
+                                        }
                                     }
                                 }
                             }
+                            (persist, Some(guard.tray_snapshot()))
                         }
-                        (persist, Some(guard.tray_snapshot()))
                     } else {
                         (None, None)
                     }
@@ -1628,49 +1691,34 @@ async fn poll_sidecar_once(
     {
         if resp.status().is_success() {
             if let Ok(payload) = resp.json::<DesktopEventsResponse>().await {
-                if last_event_id.is_none() {
-                    if let Ok(mut guard) = shared.lock() {
-                        guard.last_event_id = Some(payload.latest_event_id);
-                    }
-                    return;
-                }
-
-                let prev_id = last_event_id.unwrap_or(0);
                 let main_focused = app
                     .get_webview_window(MAIN_LABEL)
                     .and_then(|w| w.is_focused().ok())
                     .unwrap_or(false);
 
-                if !payload.events.is_empty() {
-                    for ev in &payload.events {
-                        let title = if ev.title.trim().is_empty() {
-                            "OpenReview Tracker".to_string()
-                        } else {
-                            ev.title.clone()
-                        };
-                        let body = truncate_chars(ev.body.trim(), 220);
-                        let _ = app
-                            .notification()
-                            .builder()
-                            .title(title)
-                            .body(body)
-                            .show();
-                    }
-                }
-
-                let tray_snap = shared.lock().ok().and_then(|mut guard| {
-                    if payload.latest_event_id > prev_id {
-                        guard.last_event_id = Some(payload.latest_event_id);
-                    }
-                    if !payload.events.is_empty() && !main_focused {
-                        guard.unread_count = guard.unread_count.saturating_add(payload.events.len());
-                        Some(guard.tray_snapshot())
-                    } else {
-                        None
-                    }
-                });
+                let (claimed_events, tray_snap) = claim_desktop_events_from_payload(
+                    shared,
+                    request_generation,
+                    last_event_id.is_none(),
+                    payload,
+                    main_focused,
+                );
                 if let Some(snap) = tray_snap {
                     handles.apply_snapshot(&snap);
+                }
+                for ev in &claimed_events {
+                    let title = if ev.title.trim().is_empty() {
+                        "OpenReview Tracker".to_string()
+                    } else {
+                        ev.title.clone()
+                    };
+                    let body = truncate_chars(ev.body.trim(), 220);
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title(title)
+                        .body(body)
+                        .show();
                 }
             }
         }
@@ -1682,12 +1730,12 @@ fn spawn_polling_loop(
     client: reqwest::Client,
     shared: Arc<Mutex<DesktopState>>,
     handles: TrayHandles,
+    poll_notify: Arc<Notify>,
 ) {
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(10));
         loop {
-            ticker.tick().await;
             poll_sidecar_once(&app, &client, &shared, &handles).await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), poll_notify.notified()).await;
         }
     });
 }
@@ -2420,21 +2468,19 @@ pub fn run() {
                 MENU_SYNC_ID => {
                     let c = menu_client.clone();
                     let s = Arc::clone(&menu_shared);
-                    let h = menu_handles.clone();
-                    let a = app.clone();
+                    let sc = menu_sidecar.clone();
                     tauri::async_runtime::spawn(async move {
                         post_sidecar_action(&c, &s, "/api/check-now").await;
-                        poll_sidecar_once(&a, &c, &s, &h).await;
+                        sc.notify_poll_now();
                     });
                 }
                 MENU_TOGGLE_ID => {
                     let c = menu_client.clone();
                     let s = Arc::clone(&menu_shared);
-                    let h = menu_handles.clone();
-                    let a = app.clone();
+                    let sc = menu_sidecar.clone();
                     tauri::async_runtime::spawn(async move {
                         post_sidecar_action(&c, &s, "/api/toggle").await;
-                        poll_sidecar_once(&a, &c, &s, &h).await;
+                        sc.notify_poll_now();
                     });
                 }
                 MENU_AUTOSTART_ID => {
@@ -3336,6 +3382,120 @@ mod tests {
             assert_eq!(ok_res, Ok(()));
             assert!(!recovery_called.load(Ordering::SeqCst));
             assert!(!unix_process_group_alive(ok_pid));
+        });
+    }
+
+    #[test]
+    fn concurrent_event_poll_responses_claim_each_event_once_without_cursor_regression() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let shared = Arc::new(Mutex::new(DesktopState::new("tok".into(), AppLocale::En)));
+            {
+                let mut guard = shared.lock().unwrap();
+                guard.sidecar_generation = 2;
+                guard.last_event_id = Some(41);
+            }
+
+            let payload = DesktopEventsResponse {
+                events: vec![DesktopEventItem {
+                    id: 42,
+                    title: "Score Updated".into(),
+                    body: "Reviewer A updated 8 -> 9".into(),
+                }],
+                latest_event_id: 42,
+            };
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let s1 = Arc::clone(&shared);
+            let b1 = Arc::clone(&barrier);
+            let p1 = payload.clone();
+            let t1 = tokio::spawn(async move {
+                b1.wait().await;
+                claim_desktop_events_from_payload(&s1, 2, false, p1, false)
+            });
+
+            let s2 = Arc::clone(&shared);
+            let b2 = Arc::clone(&barrier);
+            let p2 = payload;
+            let t2 = tokio::spawn(async move {
+                b2.wait().await;
+                claim_desktop_events_from_payload(&s2, 2, false, p2, false)
+            });
+
+            let (ev1, snap1) = t1.await.expect("task 1");
+            let (ev2, snap2) = t2.await.expect("task 2");
+
+            let all_claimed_ids: Vec<i64> = ev1
+                .iter()
+                .chain(ev2.iter())
+                .map(|e| e.id)
+                .collect();
+            assert_eq!(
+                all_claimed_ids,
+                vec![42],
+                "event 42 must be claimed strictly once across overlapping responses"
+            );
+            assert_eq!(
+                usize::from(snap1.is_some()) + usize::from(snap2.is_some()),
+                1,
+                "tray unread snapshot must be emitted strictly once"
+            );
+            {
+                let guard = shared.lock().unwrap();
+                assert_eq!(guard.last_event_id, Some(42));
+                assert_eq!(guard.unread_count, 1);
+            }
+
+            // Late out-of-order response with older latest_event_id=40 must NOT regress cursor or re-emit.
+            let stale_cursor_payload = DesktopEventsResponse {
+                events: vec![DesktopEventItem {
+                    id: 40,
+                    title: "Old Event".into(),
+                    body: "Already seen".into(),
+                }],
+                latest_event_id: 40,
+            };
+            let (ev_old, snap_old) =
+                claim_desktop_events_from_payload(&shared, 2, false, stale_cursor_payload, false);
+            assert!(ev_old.is_empty());
+            assert!(snap_old.is_none());
+            {
+                let guard = shared.lock().unwrap();
+                assert_eq!(guard.last_event_id, Some(42));
+                assert_eq!(guard.unread_count, 1);
+            }
+
+            // Response from a previous sidecar_generation (gen=1 != current gen=2) must be ignored completely.
+            let stale_gen_payload = DesktopEventsResponse {
+                events: vec![DesktopEventItem {
+                    id: 43,
+                    title: "Wrong Gen".into(),
+                    body: "Should be ignored".into(),
+                }],
+                latest_event_id: 43,
+            };
+            let (ev_gen, snap_gen) =
+                claim_desktop_events_from_payload(&shared, 1, false, stale_gen_payload, false);
+            assert!(ev_gen.is_empty());
+            assert!(snap_gen.is_none());
+            {
+                let guard = shared.lock().unwrap();
+                assert_eq!(guard.last_event_id, Some(42));
+                assert_eq!(guard.unread_count, 1);
+            }
+
+            // Verify SidecarManager::notify_poll_now wakes the single polling loop notifier cleanly.
+            let mgr = SidecarManager::new();
+            let notifier = mgr.poll_notifier();
+            mgr.notify_poll_now();
+            tokio::time::timeout(Duration::from_secs(1), notifier.notified())
+                .await
+                .expect("stored notify permit must wake polling loop immediately");
         });
     }
 }
