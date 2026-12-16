@@ -22,6 +22,7 @@ from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .feishu_worker import (
+    allocate_fetch_generation,
     clear_silent_resync,
     connect as connect_state_db,
     hydrate_snapshot_timestamps,
@@ -844,6 +845,9 @@ def sync_single_paper(pid, env, *, silent=False):
     args = ["--check-paper", pid]
     if silent:
         args.append("--silent")
+    raw_gen = str((env or {}).get("MONITOR_FETCH_GEN", "")).strip()
+    if raw_gen.isdigit() and int(raw_gen) > 0:
+        args.extend(["--fetch-gen", raw_gen])
     cmd = build_subcommand("check-paper", "app.feishu_worker", *args)
     try:
         result = _run_tracked_subprocess(cmd, env=env, timeout=90, text=True)
@@ -1787,6 +1791,9 @@ def create_app(directory=None, static_dir=None):
             if is_archived(cfg, pid):
                 raise HTTPException(400, "已归档论文已停止监控，如需同步请先恢复监控。")
             env = store.environment()
+            with closing(connect_state_db(str(store.directory / "monitor.sqlite3"))) as db:
+                fetch_gen = allocate_fetch_generation(db, pid)
+            env["MONITOR_FETCH_GEN"] = str(fetch_gen)
         with app.state.paper_check_lock:
             if pid in app.state.paper_checks:
                 raise HTTPException(409, "该论文正在同步中，请稍候。")
@@ -1827,7 +1834,6 @@ def create_app(directory=None, static_dir=None):
             cfg.get("paper_failovers", {}).pop(pid, None)
             if not cfg["papers"]:
                 store.data["enabled"] = False
-            store.save()
             dbfile = store.directory / "monitor.sqlite3"
             if dbfile.exists():
                 db = connect_state_db(str(dbfile))
@@ -1836,8 +1842,8 @@ def create_app(directory=None, static_dir=None):
                     clear_silent_resync(db, pid)
                     db.execute("BEGIN IMMEDIATE")
                     try:
-                        # Advance monotonic fetch generation tombstone instead of deleting paper_sync_meta,
-                        # so pre-removal in-flight fetches are rejected whether or not the paper is re-added.
+                        # Advance monotonic fetch generation tombstone BEFORE saving settings.enc so
+                        # any external worker or pre-removal in-flight /check immediately sees the tombstone.
                         tombstone_paper_generation(db, pid)
                         if payload.purge_snapshot:
                             db.execute("DELETE FROM snapshots WHERE paper=?", (pid,))
@@ -1856,6 +1862,7 @@ def create_app(directory=None, static_dir=None):
                         raise
                 finally:
                     db.close()
+            store.save()
             app.state.supervisor.restart()
         msg = "已永久移除论文及本地快照。" if payload.purge_snapshot else "已移除监控，本地历史记录仍保留。"
         return {"message": msg}

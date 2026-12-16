@@ -250,6 +250,13 @@ def _read_committed_fetch_gen(db, pid: str) -> int:
         return 0
 
 
+def is_fetch_generation_current(db, pid: str, fetch_gen: int | None) -> bool:
+    """Return True iff fetch_gen has not been superseded by a newer commit or removal tombstone."""
+    if fetch_gen is None or db is None:
+        return True
+    return int(fetch_gen) >= _read_committed_fetch_gen(db, pid)
+
+
 def _advance_committed_fetch_gen(db, pid: str, fetch_gen: int | None) -> None:
     if fetch_gen is None:
         return
@@ -1151,7 +1158,7 @@ def _record_check_failure_if_current(db, pid: str, error: dict, now: float, *, f
         raise
 
 
-def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
+def check_paper_once(db, pid, *, silent=False, refresh_calendar=True, fetch_gen=None):
     """Fetch a single paper, update snapshot/checks/progress in SQLite, and return sync metadata."""
     from .account_failover import (
         attempt_account_failover,
@@ -1161,43 +1168,64 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
     from .check_diagnostics import details, record, resolved
     now = time.time()
     failover_meta = None
-    fetch_gen = None
+    bound_gen = int(fetch_gen) if fetch_gen is not None else None
     try:
-        fetch_gen = allocate_fetch_generation(db, pid)
+        if bound_gen is None:
+            bound_gen = allocate_fetch_generation(db, pid)
+        elif not is_fetch_generation_current(db, pid, bound_gen):
+            return {
+                "paper_id": pid,
+                "checked_at": time.time(),
+                "visible_notes": 0,
+                "changed": False,
+                "notified": False,
+                "silent_resync": False,
+            }
         try:
             snapshot, client, root = fetch_snapshot(pid, with_context=True)
         except Exception as primary_exc:
             primary_error = details(primary_exc)
             failover_result = None
             if is_failover_eligible_error(primary_error) and _supports_credential_fetch():
-                fetch_gen = allocate_fetch_generation(db, pid)
+                # Keep the original bound_gen across failover retries so a pre-removal request
+                # can NEVER mint a newer generation above a deletion tombstone!
                 failover_result = attempt_account_failover(
                     db,
                     pid,
                     primary_error,
                     fetcher=_fetch_for_failover,
                     now=now,
+                    fetch_gen=bound_gen,
                 )
             if failover_result is None:
+                if not is_fetch_generation_current(db, pid, bound_gen):
+                    return {
+                        "paper_id": pid,
+                        "checked_at": time.time(),
+                        "visible_notes": 0,
+                        "changed": False,
+                        "notified": False,
+                        "silent_resync": False,
+                    }
                 raise
             snapshot = failover_result["snapshot"]
             client = failover_result["client"]
             root = failover_result["root"]
             failover_meta = failover_result["failover"]
-        outcome = observe(db, pid, snapshot, silent=silent, fetch_gen=fetch_gen)
+        outcome = observe(db, pid, snapshot, silent=silent, fetch_gen=bound_gen)
         checked_at = time.time()
         still_current = _record_check_success_if_current(
             db,
             pid,
             checked_at,
-            fetch_gen=fetch_gen,
+            fetch_gen=bound_gen,
             resolved_fn=resolved,
             clear_cooldown_fn=clear_failover_cooldown,
         )
         if refresh_calendar and still_current:
             try:
                 from .paper_progress import refresh_progress
-                refresh_progress(db, pid, client, root, now=checked_at)
+                refresh_progress(db, pid, client, root, now=checked_at, fetch_gen=bound_gen)
             except Exception:
                 log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
         summary = {
@@ -1211,7 +1239,7 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
         return summary
     except Exception as exc:
         error = details(exc)
-        _record_check_failure_if_current(db, pid, error, now, fetch_gen=fetch_gen, record_fn=record)
+        _record_check_failure_if_current(db, pid, error, now, fetch_gen=bound_gen, record_fn=record)
         raise
 
 
@@ -1666,13 +1694,18 @@ def healthcheck():
         db.close()
 
 
-def _run_single_paper_cli(pid, *, silent=False):
+def _run_single_paper_cli(pid, *, silent=False, fetch_gen=None):
     """Bounded subprocess entrypoint for single-paper sync; outputs structured JSON only."""
     logging.disable(logging.CRITICAL)
+    eff_gen = fetch_gen
+    if eff_gen is None:
+        raw_env_gen = os.getenv("MONITOR_FETCH_GEN", "").strip()
+        if raw_env_gen.isdigit() and int(raw_env_gen) > 0:
+            eff_gen = int(raw_env_gen)
     db = connect(os.getenv("STATE_DB", "/data/monitor.sqlite3"))
     try:
         with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
-            summary = check_paper_once(db, pid, silent=silent, refresh_calendar=True)
+            summary = check_paper_once(db, pid, silent=silent, refresh_calendar=True, fetch_gen=eff_gen)
         result = {"ok": True, **summary}
     except Exception as exc:
         from .openreview_sessions import RequestFailure
@@ -1708,13 +1741,14 @@ def main():
     parser.add_argument("--check-paper", default="")
     parser.add_argument("--silent", action="store_true")
     parser.add_argument("--state-db", default="")
+    parser.add_argument("--fetch-gen", type=int, default=None)
     args = parser.parse_args()
     if args.state_db:
         os.environ["STATE_DB"] = args.state_db
     if args.healthcheck:
         raise SystemExit(healthcheck())
     if args.check_paper:
-        _run_single_paper_cli(paper_id(args.check_paper), silent=args.silent)
+        _run_single_paper_cli(paper_id(args.check_paper), silent=args.silent, fetch_gen=args.fetch_gen)
         return
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("openreview").setLevel(logging.CRITICAL)
@@ -1798,6 +1832,7 @@ def main():
                                             info["error"],
                                             fetcher=_fetch_for_failover,
                                             now=time.time(),
+                                            fetch_gen=fetch_gen,
                                         )
                                         if failover_result is not None:
                                             snapshot = failover_result["snapshot"]
@@ -1833,7 +1868,7 @@ def main():
                                         with alarm_guard(45):
                                             try:
                                                 from .paper_progress import refresh_progress
-                                                refresh_progress(db, pid, *context)
+                                                refresh_progress(db, pid, *context, fetch_gen=fetch_gen)
                                             except Exception:
                                                 log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
                                     stop.wait(1)
@@ -1862,13 +1897,15 @@ def main():
                                             "error": primary_error,
                                         }
                                     if is_failover_eligible_error(primary_error) and _supports_credential_fetch():
-                                        fetch_gen = allocate_fetch_generation(db, pid)
+                                        # Reuse the original fetch_gen across failover so tombstoned papers
+                                        # cannot be overwritten or switched by a stale round.
                                         failover_result = attempt_account_failover(
                                             db,
                                             pid,
                                             primary_error,
                                             fetcher=_fetch_for_failover,
                                             now=time.time(),
+                                            fetch_gen=fetch_gen,
                                         )
                                     if failover_result is None:
                                         raise
@@ -1951,7 +1988,7 @@ def main():
                             with alarm_guard(45):
                                 try:
                                     from .paper_progress import refresh_progress
-                                    refresh_progress(db, pid, *context)
+                                    refresh_progress(db, pid, *context, fetch_gen=fetch_gen)
                                 except Exception:
                                     log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
                         stop.wait(1)

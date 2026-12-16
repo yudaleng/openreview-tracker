@@ -149,6 +149,7 @@ def persist_paper_failover(
     to_account_id,
     reason,
     switched_at=None,
+    before_commit_check=None,
 ):
     """Atomically switch config.paper_accounts[pid] and record non-sensitive failover metadata.
 
@@ -164,6 +165,8 @@ def persist_paper_failover(
         return None
     ts = time.time() if switched_at is None else float(switched_at)
     with settings_file_lock(root, exclusive=True):
+        if before_commit_check is not None and not before_commit_check():
+            return None
         if not enc_path.exists():
             return None
         cipher = Fernet(key_path.read_bytes())

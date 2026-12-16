@@ -236,7 +236,126 @@ def _get_win32_kernel32():
     kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
     return kernel32, FILETIME, wintypes
+
+
+def _parse_windows_env_block_utf16(raw_bytes: bytes) -> dict[str, str]:
+    """Extract STATE_DB and MONITOR_SETTINGS_DIR from a UTF-16LE Windows PEB environment block."""
+    if not raw_bytes:
+        return {}
+    # Truncate to even byte length for UTF-16LE decoding.
+    text = raw_bytes[: len(raw_bytes) - (len(raw_bytes) % 2)].decode("utf-16-le", errors="ignore")
+    env: dict[str, str] = {}
+    for item in text.split("\x00"):
+        if not item:
+            break
+        if "=" in item:
+            k, v = item.split("=", 1)
+            key = k.strip().upper()
+            if key in {"STATE_DB", "MONITOR_SETTINGS_DIR"}:
+                env[key] = v
+    return env
+
+
+def _read_windows_handle_env(kernel32, handle) -> dict[str, str] | None:
+    """Safely read STATE_DB / MONITOR_SETTINGS_DIR from a verified 64-bit Windows process handle via PEB."""
+    if not handle or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None
+    try:
+        class _ProcessBasicInformation(ctypes.Structure):
+            _fields_ = [
+                ("Reserved1", ctypes.c_void_p),
+                ("PebBaseAddress", ctypes.c_void_p),
+                ("Reserved2", ctypes.c_void_p * 2),
+                ("UniqueProcessId", ctypes.c_size_t),
+                ("Reserved3", ctypes.c_void_p),
+            ]
+
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtQueryInformationProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+
+        pbi = _ProcessBasicInformation()
+        ret_len = ctypes.c_uint32(0)
+        if ntdll.NtQueryInformationProcess(handle, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), ctypes.byref(ret_len)) != 0:
+            return None
+        peb_addr = int(pbi.PebBaseAddress or 0)
+        if peb_addr <= 0:
+            return None
+
+        def _read_u64(addr: int) -> int | None:
+            val = ctypes.c_uint64(0)
+            read_n = ctypes.c_size_t(0)
+            ok = kernel32.ReadProcessMemory(
+                handle,
+                ctypes.c_void_p(addr),
+                ctypes.byref(val),
+                ctypes.sizeof(val),
+                ctypes.byref(read_n),
+            )
+            if not ok or read_n.value != ctypes.sizeof(val):
+                return None
+            return int(val.value)
+
+        # 64-bit Windows PEB -> ProcessParameters (+0x20), Environment (+0x80), EnvironmentSize (+0x3F0).
+        params_addr = _read_u64(peb_addr + 0x20)
+        if not params_addr:
+            return None
+        env_addr = _read_u64(params_addr + 0x80)
+        if not env_addr:
+            return None
+        env_size = _read_u64(params_addr + 0x3F0) or 65536
+        env_size = max(512, min(int(env_size), 262144))
+
+        buf = ctypes.create_string_buffer(env_size)
+        read_n = ctypes.c_size_t(0)
+        ok = kernel32.ReadProcessMemory(
+            handle,
+            ctypes.c_void_p(env_addr),
+            buf,
+            env_size,
+            ctypes.byref(read_n),
+        )
+        if not ok or read_n.value < 4:
+            return None
+        return _parse_windows_env_block_utf16(buf.raw[: read_n.value])
+    except Exception:
+        return None
+
+
+def _read_windows_process_env(pid: int, *, kernel32=None, handle=None) -> dict[str, str] | None:
+    """Read STATE_DB / MONITOR_SETTINGS_DIR from a Windows process handle (or open read-only if omitted)."""
+    if handle is not None and kernel32 is not None:
+        return _read_windows_handle_env(kernel32, handle)
+    if not sys.platform.startswith("win"):
+        return None
+    PROCESS_QUERY_INFORMATION = 0x0400
+    PROCESS_VM_READ = 0x0010
+    try:
+        k32, _ft, _wt = _get_win32_kernel32()
+        h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, int(pid))
+        if not h:
+            return None
+        try:
+            return _read_windows_handle_env(k32, h)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
 
 
 def _windows_handle_creation_time(kernel32, filetime_cls, handle) -> str | None:
@@ -370,7 +489,7 @@ def is_process_alive(pid: int, *, expected_start_time: str | None = None) -> boo
                     return False
                 if expected_start_time:
                     actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
-                    if actual is not None and actual != expected_start_time:
+                    if actual is not None and not _windows_creation_times_match(expected_start_time, actual):
                         return False
                 return True
             finally:
@@ -505,7 +624,7 @@ def is_legacy_orphan_worker_command(command: str) -> bool:
 
 
 _WINDOWS_FILETIME_EPOCH_OFFSET_100NS = 116444736000000000
-_WINDOWS_CREATION_TOLERANCE_100NS = 20_000_000  # 2 seconds for CIM ms/DMTF rounding
+_WINDOWS_CREATION_TOLERANCE_100NS = 10_000  # 1 millisecond (strictly rejects 1s PID reuse substitutes)
 
 
 def _cim_creation_date_to_filetime_ticks(raw) -> int | None:
@@ -660,20 +779,23 @@ def find_legacy_orphan_worker_entries(
                 continue
 
         # Fail-closed ownership proof:
-        # 1) Process environment (POSIX /proc or KERN_PROCARGS2) proving STATE_DB or MONITOR_SETTINGS_DIR;
-        # 2) Explicit --state-db <path> in real CommandLine argv (Win32_Process 5-column projection);
-        # 3) On Windows, verified worker.owner.json matching PID + ExecutablePath + STATE_DB + creation time.
+        # 1) Explicit --state-db <path> in argv ALWAYS takes strict precedence over inherited env
+        #    (matching feishu_worker.main() priority, so env=A + argv=--state-db B never matches A);
+        # 2) Otherwise process environment (POSIX /proc, macOS KERN_PROCARGS2, or Windows PEB) proving
+        #    STATE_DB or MONITOR_SETTINGS_DIR;
+        # 3) Otherwise on Windows, verified worker.owner.json matching PID + ExecutablePath + STATE_DB + creation time.
         env = entry.get("env")
         argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name=plat)
         proc_dir = ""
         proc_db = ""
-        if isinstance(env, dict):
+        if argv_db:
+            proc_db = argv_db
+        elif isinstance(env, dict):
             proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name=plat)
             proc_db = _normalize_compare_path(env.get("STATE_DB"), platform_name=plat)
-        if not proc_db and argv_db:
-            proc_db = argv_db
         if (
-            not proc_db
+            not argv_db
+            and not proc_db
             and not proc_dir
             and plat.startswith("win")
             and isinstance(owner_record, dict)
@@ -1012,9 +1134,15 @@ def _parse_windows_cim_processes(raw_json: str) -> list[dict]:
         argv = _split_windows_command_line(cmdline if isinstance(cmdline, str) else "")
         if not argv:
             continue
-        raw_creation = item.get("CreationDate")
-        cim_ticks = _cim_creation_date_to_filetime_ticks(raw_creation)
-        start_time = str(cim_ticks) if cim_ticks is not None else (str(raw_creation or "").strip() or None)
+        raw_ft = item.get("CreationFileTime")
+        cim_ticks: int | None = None
+        if not isinstance(raw_ft, bool) and isinstance(raw_ft, int) and raw_ft > 0:
+            cim_ticks = raw_ft
+        elif isinstance(raw_ft, str) and raw_ft.strip().isdigit() and int(raw_ft.strip()) > 0:
+            cim_ticks = int(raw_ft.strip())
+        if cim_ticks is None:
+            cim_ticks = _cim_creation_date_to_filetime_ticks(item.get("CreationDate"))
+        start_time = str(cim_ticks) if cim_ticks is not None else None
         entries.append({
             "pid": pid,
             "ppid": ppid,
@@ -1030,7 +1158,8 @@ def _list_windows_process_entries() -> list[dict]:
     """Query exact sidecar Windows process metadata via bounded PowerShell CIM without console flash."""
     ps_cmd = (
         "Get-CimInstance Win32_Process -Filter \"Name='openreview-tracker-server.exe'\" "
-        "| Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate "
+        "| Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate,"
+        "@{Name='CreationFileTime';Expression={if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null }}} "
         "| ConvertTo-Json -Compress"
     )
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -1173,6 +1302,9 @@ def _attempt_posix_orphan_termination(
     """Return 'terminated', 'still_alive', or 'gone_or_reused' for one verified POSIX orphan."""
     pid = entry["pid"]
     start_time = entry.get("start_time")
+    if not start_time:
+        # Mandatory creation token: never signal without a non-empty creation identity.
+        return "still_alive" if is_process_alive(pid) else "gone_or_reused"
     if not _reverify_posix_orphan(
         entry,
         target_data_dir=target_data_dir,
@@ -1211,6 +1343,42 @@ def _attempt_posix_orphan_termination(
     return "terminated" if not is_process_alive(pid, expected_start_time=start_time) else "still_alive"
 
 
+def _find_structural_windows_orphan_candidates(
+    entries: list[dict],
+    *,
+    current_pid: int,
+    exclude_pids=(),
+    expected_exe: str | Path | None = None,
+    pid_alive_fn=None,
+) -> list[dict]:
+    """Find Windows orphaned sidecar worker processes matching exact EXE, exact worker argv, and dead PPID."""
+    excluded = {int(current_pid)} | {int(p) for p in exclude_pids if p}
+    alive_checker = pid_alive_fn or is_process_alive
+    out: list[dict] = []
+    seen: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        ppid = entry.get("ppid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid in excluded or pid in seen:
+            continue
+        if isinstance(ppid, bool) or not isinstance(ppid, int):
+            continue
+        if not is_exact_sidecar_worker_argv(
+            entry.get("argv"),
+            exe_path=entry.get("exe_path"),
+            expected_exe=expected_exe,
+            platform_name="win32",
+        ):
+            continue
+        if ppid > 0 and alive_checker(ppid):
+            continue
+        seen.add(pid)
+        out.append(entry)
+    return sorted(out, key=lambda item: item["pid"])
+
+
 def cleanup_legacy_orphan_workers(
     *,
     target_data_dir,
@@ -1236,7 +1404,9 @@ def cleanup_legacy_orphan_workers(
         if pid not in terminated:
             terminated.append(pid)
 
+    entries: list[dict] = []
     orphans: list[dict] = []
+    owner_record: dict | None = None
     try:
         entries = _list_process_entries()
         owner_record = read_worker_owner_record(target_state_db) if sys.platform.startswith("win") else None
@@ -1250,37 +1420,100 @@ def cleanup_legacy_orphan_workers(
             owner_record=owner_record,
         )
     except Exception:
+        entries = []
         orphans = []
 
-    for entry in orphans:
-        pid = entry["pid"]
-        start_time = entry.get("start_time")
-        handled_pids.add(pid)
-        try:
-            if sys.platform.startswith("win"):
-                PROCESS_TERMINATE = 0x0001
-                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-                SYNCHRONIZE = 0x00100000
-                WAIT_OBJECT_0 = 0
+    if sys.platform.startswith("win"):
+        proven_by_pid = {item["pid"]: item for item in orphans}
+        structural = _find_structural_windows_orphan_candidates(
+            entries,
+            current_pid=os.getpid(),
+            exclude_pids=exclude_pids,
+            expected_exe=expected_exe,
+        )
+        # Ensure all already-proven entries are covered even if mocked without standard structure.
+        candidates_by_pid = {item["pid"]: item for item in structural}
+        candidates_by_pid.update(proven_by_pid)
+
+        PROCESS_TERMINATE = 0x0001
+        PROCESS_VM_READ = 0x0010
+        PROCESS_QUERY_INFORMATION = 0x0400
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0
+
+        for pid, entry in sorted(candidates_by_pid.items()):
+            start_time = entry.get("start_time")
+            handled_pids.add(pid)
+            already_proven = pid in proven_by_pid
+            argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name="win32")
+            norm_db = _normalize_compare_path(target_state_db, platform_name="win32")
+            if argv_db and norm_db and argv_db != norm_db:
+                # Explicitly belongs to a different database -> ignore completely.
+                continue
+
+            if not start_time:
+                # Mandatory non-empty creation token: NEVER call TerminateProcess when CreationDate is missing!
+                if is_process_alive(pid):
+                    _record_alive(pid, None)
+                continue
+
+            try:
                 kernel32, filetime_cls, _wintypes = _get_win32_kernel32()
                 handle = kernel32.OpenProcess(
-                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE,
                     False,
                     int(pid),
                 )
+                if not handle:
+                    handle = kernel32.OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                        False,
+                        int(pid),
+                    )
                 if not handle:
                     if is_process_alive(pid, expected_start_time=start_time):
                         _record_alive(pid, start_time)
                     continue
                 try:
-                    if start_time:
-                        actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
-                        if actual is None:
-                            if is_process_alive(pid, expected_start_time=start_time):
-                                _record_alive(pid, start_time)
+                    actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
+                    if actual is None:
+                        if is_process_alive(pid, expected_start_time=start_time):
+                            _record_alive(pid, start_time)
+                        continue
+                    if not _windows_creation_times_match(start_time, actual):
+                        # PID was reused by a different process (creation time mismatch beyond 1ms).
+                        continue
+
+                    proven_same_db = already_proven
+                    if not proven_same_db:
+                        # Legacy Windows v0.1.3/v0.1.4 worker without --state-db / worker.owner.json:
+                        # inspect PEB environment on the exact verified handle to prove STATE_DB ownership.
+                        proc_env = _read_windows_process_env(pid, kernel32=kernel32, handle=handle)
+                        if isinstance(proc_env, dict) and (
+                            proc_env.get("STATE_DB") or proc_env.get("MONITOR_SETTINGS_DIR")
+                        ):
+                            rechecked = find_legacy_orphan_worker_entries(
+                                [{**entry, "env": proc_env}],
+                                current_pid=os.getpid(),
+                                exclude_pids=exclude_pids,
+                                target_data_dir=target_data_dir,
+                                target_state_db=target_state_db,
+                                expected_exe=expected_exe,
+                                platform_name="win32",
+                                owner_record=owner_record,
+                            )
+                            if rechecked:
+                                proven_same_db = True
+                            else:
+                                # Proven foreign database -> neither terminate nor block.
+                                continue
+                        else:
+                            # Cannot verify ownership: fail-closed (NEVER terminate!), but retain as
+                            # survivor so Supervisor defers launching a competing same-DB writer.
+                            _record_alive(pid, start_time)
                             continue
-                        if not _windows_creation_times_match(start_time, actual):
-                            continue
+
                     if kernel32.TerminateProcess(handle, 1):
                         wait_rc = kernel32.WaitForSingleObject(handle, int(max(100, wait_timeout * 1000)))
                         if wait_rc == WAIT_OBJECT_0 or not is_process_alive(pid, expected_start_time=start_time):
@@ -1291,7 +1524,16 @@ def cleanup_legacy_orphan_workers(
                         _record_alive(pid, start_time)
                 finally:
                     kernel32.CloseHandle(handle)
-            else:
+            except (ProcessLookupError, PermissionError, OSError):
+                if is_process_alive(pid, expected_start_time=start_time):
+                    _record_alive(pid, start_time)
+                continue
+    else:
+        for entry in orphans:
+            pid = entry["pid"]
+            start_time = entry.get("start_time")
+            handled_pids.add(pid)
+            try:
                 outcome = _attempt_posix_orphan_termination(
                     entry,
                     target_data_dir=target_data_dir,
@@ -1305,10 +1547,10 @@ def cleanup_legacy_orphan_workers(
                     _record_terminated(pid)
                 elif outcome == "still_alive":
                     _record_alive(pid, start_time)
-        except (ProcessLookupError, PermissionError, OSError):
-            if is_process_alive(pid, expected_start_time=start_time):
-                _record_alive(pid, start_time)
-            continue
+            except (ProcessLookupError, PermissionError, OSError):
+                if is_process_alive(pid, expected_start_time=start_time):
+                    _record_alive(pid, start_time)
+                continue
 
     # Cross-round continuity: never drop previously confirmed same-DB survivors if this round's
     # scan timed out, returned empty, or transiently failed to read process metadata.
