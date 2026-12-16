@@ -360,17 +360,20 @@ def refresh_shared(db,venue,client,force=False,now=None,*,paper_pid=None,fetch_g
     if not venue: return
     if force:
         with db: db.execute("UPDATE progress_cache SET next_try=0 WHERE kind='venue' AND key=?",(venue,))
-    if not _attempt(db,'venue',venue,now,21600,paper_pid=paper_pid,fetch_gen=fetch_gen,lifecycle_id=lifecycle_id): return
+    claim_token = _attempt(db,'venue',venue,now,21600,paper_pid=paper_pid,fetch_gen=fetch_gen,lifecycle_id=lifecycle_id)
+    if not claim_token: return
     try:
         config=manual_config(db,venue)
         with open(os.devnull,'w') as quiet,redirect_stdout(quiet): data=automatic_schedule(venue,client,config['source_url'])
         if manual_config(db,venue)['source_url'] != config['source_url']:
             if paper_pid is not None:
-                from .paper_progress import _is_paper_gen_current
+                from .paper_progress import _is_paper_gen_current, _release_stale_venue_claim
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     if _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
-                        db.execute("UPDATE progress_cache SET next_try=0 WHERE kind='venue' AND key=?", (venue,))
+                        db.execute("UPDATE progress_cache SET next_try=0, claim_token='', prev_next_try=0 WHERE kind='venue' AND key=?", (venue,))
+                    else:
+                        _release_stale_venue_claim(db, venue, claim_token)
                     db.commit()
                 except Exception:
                     if db.in_transaction:
@@ -379,11 +382,11 @@ def refresh_shared(db,venue,client,force=False,now=None,*,paper_pid=None,fetch_g
             else:
                 with db: db.execute("UPDATE progress_cache SET next_try=0 WHERE kind='venue' AND key=?",(venue,))
             return None
-        if not _save(db,'venue',venue,data,now,21600,paper_pid=paper_pid,fetch_gen=fetch_gen,lifecycle_id=lifecycle_id):
+        if not _save(db,'venue',venue,data,now,21600,paper_pid=paper_pid,fetch_gen=fetch_gen,lifecycle_id=lifecycle_id,claim_token=claim_token):
             return None
         return data
     except Exception:
-        _failed(db,'venue',venue,now,paper_pid=paper_pid,fetch_gen=fetch_gen,lifecycle_id=lifecycle_id)
+        _failed(db,'venue',venue,now,paper_pid=paper_pid,fetch_gen=fetch_gen,lifecycle_id=lifecycle_id,claim_token=claim_token)
         raise RuntimeError('暂时无法获取日程。可检查官方链接，或直接手动补充。') from None
 
 

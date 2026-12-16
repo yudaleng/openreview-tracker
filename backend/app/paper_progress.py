@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import secrets
+import sqlite3
 import time
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
@@ -36,11 +38,29 @@ def canonical_venue(value):
     return re.sub(r'/(?:Submission|Blind_Submission)$', '', str(value or '').rstrip('/'))
 
 
+def _ensure_progress_cache_columns(db):
+    cols = {row[1] for row in db.execute('PRAGMA table_info(progress_cache)').fetchall()}
+    for col, ddl in (
+        ('claim_token', "ALTER TABLE progress_cache ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''"),
+        ('prev_next_try', 'ALTER TABLE progress_cache ADD COLUMN prev_next_try REAL NOT NULL DEFAULT 0'),
+    ):
+        if col not in cols:
+            try:
+                db.execute(ddl)
+            except sqlite3.OperationalError as exc:
+                if 'duplicate column' not in str(exc).lower():
+                    raise
+
+
 def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS progress_cache (
         kind TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL DEFAULT '{}',
         checked_at REAL NOT NULL DEFAULT 0, next_try REAL NOT NULL DEFAULT 0,
-        failed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind,key))''')
+        failed INTEGER NOT NULL DEFAULT 0,
+        claim_token TEXT NOT NULL DEFAULT '',
+        prev_next_try REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(kind,key))''')
+    _ensure_progress_cache_columns(db)
     db.commit()
     from .conference_schedules import initialize_manual
     initialize_manual(db)
@@ -63,10 +83,26 @@ def _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id=None) -> bool:
     return is_fetch_generation_current(db, pid, fetch_gen, expected_lifecycle_id=lifecycle_id)
 
 
+def _release_stale_venue_claim(db, key, claim_token):
+    """Restore previous venue cooldown (or remove brand-new empty placeholder) when our claim cancels."""
+    if claim_token:
+        db.execute(
+            "DELETE FROM progress_cache WHERE kind='venue' AND key=? AND claim_token=? AND checked_at=0",
+            (key, claim_token),
+        )
+        db.execute(
+            "UPDATE progress_cache SET next_try=prev_next_try, claim_token='', prev_next_try=0 "
+            "WHERE kind='venue' AND key=? AND claim_token=?",
+            (key, claim_token),
+        )
+    else:
+        db.execute("DELETE FROM progress_cache WHERE kind='venue' AND key=? AND checked_at=0", (key,))
+
+
 def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None):
     row = cached(db, kind, key)
     if row and row['next_try'] > now:
-        return False
+        return ''
     # Persist the cooldown before network access, including when the worker times out.
     if paper_pid is not None:
         started_tx = False
@@ -74,12 +110,68 @@ def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None, lifecyc
             db.execute('BEGIN IMMEDIATE')
             started_tx = True
         try:
+            _ensure_progress_cache_columns(db)
             if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
                 if started_tx:
                     db.commit()
+                return ''
+            existing = db.execute(
+                'SELECT next_try FROM progress_cache WHERE kind=? AND key=?',
+                (kind, key),
+            ).fetchone()
+            if existing and float(existing[0] or 0) > now:
+                if started_tx:
+                    db.commit()
+                return ''
+            token = secrets.token_hex(12)
+            if existing is not None:
+                prev_next_try = float(existing[0] or 0)
+                db.execute(
+                    'UPDATE progress_cache SET next_try=?, claim_token=?, prev_next_try=? WHERE kind=? AND key=?',
+                    (now + ttl, token, prev_next_try, kind, key),
+                )
+            else:
+                db.execute(
+                    'INSERT INTO progress_cache(kind,key,next_try,claim_token,prev_next_try) VALUES (?,?,?,?,0)',
+                    (kind, key, now + ttl, token),
+                )
+            if started_tx:
+                db.commit()
+            return token
+        except Exception:
+            if started_tx and db.in_transaction:
+                db.rollback()
+            raise
+    token = secrets.token_hex(12)
+    with db:
+        _ensure_progress_cache_columns(db)
+        db.execute(
+            "INSERT INTO progress_cache(kind,key,next_try,claim_token,prev_next_try) VALUES (?,?,?,?,0) "
+            "ON CONFLICT(kind,key) DO UPDATE SET next_try=excluded.next_try, claim_token='', prev_next_try=0",
+            (kind, key, now + ttl, ''),
+        )
+    return token
+
+
+def _save(db, kind, key, data, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, claim_token=None):
+    if paper_pid is not None:
+        started_tx = False
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+            started_tx = True
+        try:
+            _ensure_progress_cache_columns(db)
+            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+                if kind == 'venue':
+                    _release_stale_venue_claim(db, key, claim_token)
+                if started_tx:
+                    db.commit()
                 return False
-            db.execute('INSERT INTO progress_cache(kind,key,next_try) VALUES (?,?,?) ON CONFLICT(kind,key) DO UPDATE SET next_try=excluded.next_try',
-                       (kind, key, now + ttl))
+            db.execute(
+                "INSERT OR REPLACE INTO progress_cache(kind,key,body,checked_at,next_try,failed,claim_token,prev_next_try) "
+                "VALUES (?,?,?,?,?,0,'',0)",
+                (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl),
+            )
             if started_tx:
                 db.commit()
             return True
@@ -88,53 +180,33 @@ def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None, lifecyc
                 db.rollback()
             raise
     with db:
-        db.execute('INSERT INTO progress_cache(kind,key,next_try) VALUES (?,?,?) ON CONFLICT(kind,key) DO UPDATE SET next_try=excluded.next_try',
-                   (kind, key, now + ttl))
+        _ensure_progress_cache_columns(db)
+        db.execute(
+            "INSERT OR REPLACE INTO progress_cache(kind,key,body,checked_at,next_try,failed,claim_token,prev_next_try) "
+            "VALUES (?,?,?,?,?,0,'',0)",
+            (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl),
+        )
     return True
 
 
-def _save(db, kind, key, data, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None):
+def _failed(db, kind, key, now, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, claim_token=None):
     if paper_pid is not None:
         started_tx = False
         if not db.in_transaction:
             db.execute('BEGIN IMMEDIATE')
             started_tx = True
         try:
+            _ensure_progress_cache_columns(db)
             if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
                 if kind == 'venue':
-                    db.execute("DELETE FROM progress_cache WHERE kind='venue' AND key=? AND checked_at=0", (key,))
-                if started_tx:
-                    db.commit()
-                return False
-            db.execute('INSERT OR REPLACE INTO progress_cache VALUES (?,?,?,?,?,0)',
-                       (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl))
-            if started_tx:
-                db.commit()
-            return True
-        except Exception:
-            if started_tx and db.in_transaction:
-                db.rollback()
-            raise
-    with db:
-        db.execute('INSERT OR REPLACE INTO progress_cache VALUES (?,?,?,?,?,0)',
-                   (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl))
-    return True
-
-
-def _failed(db, kind, key, now, *, paper_pid=None, fetch_gen=None, lifecycle_id=None):
-    if paper_pid is not None:
-        started_tx = False
-        if not db.in_transaction:
-            db.execute('BEGIN IMMEDIATE')
-            started_tx = True
-        try:
-            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
-                if kind == 'venue':
-                    db.execute("DELETE FROM progress_cache WHERE kind='venue' AND key=? AND checked_at=0", (key,))
+                    _release_stale_venue_claim(db, key, claim_token)
                 if started_tx:
                     db.commit()
                 return
-            db.execute('UPDATE progress_cache SET failed=1,next_try=? WHERE kind=? AND key=?', (now + 900, kind, key))
+            db.execute(
+                "UPDATE progress_cache SET failed=1,next_try=?,claim_token='',prev_next_try=0 WHERE kind=? AND key=?",
+                (now + 900, kind, key),
+            )
             if started_tx:
                 db.commit()
             return
@@ -143,7 +215,11 @@ def _failed(db, kind, key, now, *, paper_pid=None, fetch_gen=None, lifecycle_id=
                 db.rollback()
             raise
     with db:
-        db.execute('UPDATE progress_cache SET failed=1,next_try=? WHERE kind=? AND key=?', (now + 900, kind, key))
+        _ensure_progress_cache_columns(db)
+        db.execute(
+            "UPDATE progress_cache SET failed=1,next_try=?,claim_token='',prev_next_try=0 WHERE kind=? AND key=?",
+            (now + 900, kind, key),
+        )
 
 
 class CalendarHTML(HTMLParser):

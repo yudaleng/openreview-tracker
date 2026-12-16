@@ -748,40 +748,48 @@ class ProcessScanList(list):
         self.error = error
 
 
-def _is_parent_alive_for_child(
+def _classify_windows_parent_liveness(
     child_rec: dict,
     pid_map: dict[int, dict],
     *,
     pid_alive_fn=None,
     pid_start_time_fn=None,
-) -> bool:
-    """Return True only when child_rec's original Windows parent is proven still alive (not PID-reused).
+) -> str:
+    """Classify a Windows worker's parent liveness into three explicit states:
 
-    Compares parent creation time against child creation time:
-    - If parent is absent or ppid == child.pid -> False (dead / orphan).
-    - If parent creation time > child creation time -> False (PID reused by a newer process -> orphan).
-    - If parent creation time is unparseable while child creation time exists -> False (conservative:
-      never silently skip ownership verification).
+    - 'alive_original': parent PID exists and proven creation_time <= child creation_time -> NOT an orphan.
+    - 'dead_or_reused': parent PID does not exist / exited, or ppid == pid, or proven parent
+      creation_time > child creation_time (PID reused by newer process) -> PROVEN orphan.
+    - 'unknown': parent appears alive (in CIM or OS) but parent or child creation_time cannot be
+      verified even after native handle GetProcessTimes fallback -> FAIL-CLOSED (never terminate!).
     """
     pid = child_rec.get("pid")
     ppid = child_rec.get("ppid")
     if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid <= 0 or ppid == pid:
-        return False
+        return "dead_or_reused"
     child_ticks = _cim_creation_date_to_filetime_ticks(child_rec.get("start_time"))
+    alive_checker = pid_alive_fn or is_process_alive
+    start_checker = pid_start_time_fn or process_start_time
+
     parent_rec = pid_map.get(ppid)
     if parent_rec is not None:
         parent_ticks = _cim_creation_date_to_filetime_ticks(parent_rec.get("start_time"))
+        if parent_ticks is None:
+            # Always invoke native handle fallback (OpenProcess + GetProcessTimes on ppid) when CIM
+            # returned a live parent record with missing/unparseable CreationDate!
+            parent_ticks = _cim_creation_date_to_filetime_ticks(start_checker(ppid))
+            if parent_ticks is None and not alive_checker(ppid):
+                return "dead_or_reused"
         if parent_ticks is not None and child_ticks is not None:
-            return parent_ticks <= child_ticks
-        return False
-    alive_checker = pid_alive_fn or is_process_alive
+            return "alive_original" if parent_ticks <= child_ticks else "dead_or_reused"
+        return "unknown"
+
     if not alive_checker(ppid):
-        return False
-    start_checker = pid_start_time_fn or process_start_time
+        return "dead_or_reused"
     parent_ticks = _cim_creation_date_to_filetime_ticks(start_checker(ppid))
     if parent_ticks is not None and child_ticks is not None:
-        return parent_ticks <= child_ticks
-    return False
+        return "alive_original" if parent_ticks <= child_ticks else "dead_or_reused"
+    return "unknown"
 
 
 def find_legacy_orphan_worker_entries(
@@ -831,11 +839,14 @@ def find_legacy_orphan_worker_entries(
         ):
             continue
         if plat.startswith("win"):
-            if _is_parent_alive_for_child(
-                entry,
-                pid_map,
-                pid_alive_fn=pid_alive_fn,
-                pid_start_time_fn=pid_start_time_fn,
+            if (
+                _classify_windows_parent_liveness(
+                    entry,
+                    pid_map,
+                    pid_alive_fn=pid_alive_fn,
+                    pid_start_time_fn=pid_start_time_fn,
+                )
+                != "dead_or_reused"
             ):
                 continue
         else:
@@ -1174,21 +1185,38 @@ def _split_windows_command_line(cmdline: str) -> list[str]:
     return args
 
 
-def _parse_windows_cim_processes(raw_json: str) -> ProcessScanList:
+def _parse_windows_cim_processes(raw_json: str, *, require_envelope: bool = False) -> ProcessScanList:
     """Parse Win32_Process JSON (ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate/CreationFileTime).
 
-    Retains parent process records even when ExecutablePath or CommandLine is null so parent PID
-    reuse can be detected accurately by comparing creation times. Returns a ProcessScanList whose
-    `scan_ok` distinguishes clean empty output from malformed/truncated JSON.
+    When require_envelope=True (used for live PowerShell CIM output), requires the explicit
+    {"ok": true, "processes": [...]} sentinel envelope and NEVER treats empty stdout as a clean
+    empty process list. Retains parent records even with null ExecutablePath/CommandLine so parent
+    PID reuse can be checked via creation times.
     """
     text = str(raw_json or "").strip()
     if not text:
+        if require_envelope:
+            return ProcessScanList([], scan_ok=False, error="cim_empty_stdout")
         return ProcessScanList([], scan_ok=True)
     try:
         parsed = json.loads(text)
     except (TypeError, ValueError):
         return ProcessScanList([], scan_ok=False, error="invalid_cim_json")
-    if isinstance(parsed, dict):
+    if isinstance(parsed, dict) and "ok" in parsed and "processes" in parsed:
+        if parsed.get("ok") is not True:
+            return ProcessScanList([], scan_ok=False, error="cim_envelope_not_ok")
+        raw_procs = parsed.get("processes")
+        if raw_procs is None:
+            items = []
+        elif isinstance(raw_procs, dict):
+            items = [raw_procs]
+        elif isinstance(raw_procs, list):
+            items = raw_procs
+        else:
+            return ProcessScanList([], scan_ok=False, error="invalid_cim_processes_shape")
+    elif require_envelope:
+        return ProcessScanList([], scan_ok=False, error="missing_cim_envelope")
+    elif isinstance(parsed, dict):
         items = [parsed]
     elif isinstance(parsed, list):
         items = parsed
@@ -1231,13 +1259,19 @@ def _parse_windows_cim_processes(raw_json: str) -> ProcessScanList:
 def _list_windows_process_entries() -> ProcessScanList:
     """Query exact sidecar Windows process metadata AND their parent creation times via bounded PowerShell CIM."""
     ps_cmd = (
-        "$all = @(Get-CimInstance Win32_Process); "
+        "$ErrorActionPreference = 'Stop'; "
+        "try { "
+        "$all = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop); "
         "$workers = @($all | Where-Object { $_.Name -ieq 'openreview-tracker-server.exe' }); "
         "$ppids = @($workers | ForEach-Object { $_.ParentProcessId } | Sort-Object -Unique); "
         "$needed = @($all | Where-Object { $_.Name -ieq 'openreview-tracker-server.exe' -or ($ppids -contains $_.ProcessId) }); "
-        "$needed | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate,"
-        "@{Name='CreationFileTime';Expression={if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null }}} "
-        "| ConvertTo-Json -Compress"
+        "$items = @($needed | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate,"
+        "@{Name='CreationFileTime';Expression={if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null }}}); "
+        "@{ ok = $true; processes = $items } | ConvertTo-Json -Depth 4 -Compress "
+        "} catch { "
+        "[Console]::Error.WriteLine($_.Exception.Message); "
+        "exit 1 "
+        "}"
     )
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
@@ -1250,7 +1284,11 @@ def _list_windows_process_entries() -> ProcessScanList:
         )
         if proc.returncode != 0:
             return ProcessScanList([], scan_ok=False, error=f"cim_exit_{proc.returncode}")
-        return _parse_windows_cim_processes(proc.stdout)
+        if (proc.stderr or "").strip():
+            return ProcessScanList([], scan_ok=False, error="cim_stderr")
+        if not (proc.stdout or "").strip():
+            return ProcessScanList([], scan_ok=False, error="cim_empty_stdout")
+        return _parse_windows_cim_processes(proc.stdout, require_envelope=True)
     except subprocess.TimeoutExpired:
         return ProcessScanList([], scan_ok=False, error="cim_timeout")
     except Exception as exc:
@@ -1437,8 +1475,14 @@ def _find_structural_windows_orphan_candidates(
     expected_exe: str | Path | None = None,
     pid_alive_fn=None,
     pid_start_time_fn=None,
+    include_unknown_parent: bool = False,
 ) -> list[dict]:
-    """Find Windows orphaned sidecar worker processes matching exact EXE, exact worker argv, and dead/reused PPID."""
+    """Find Windows orphaned sidecar worker processes matching exact EXE, exact worker argv, and parent liveness.
+
+    Excludes 'alive_original' parents. When include_unknown_parent=False (default), returns only
+    proven 'dead_or_reused' orphans; when True, also includes 'unknown' parent candidates so
+    cleanup_legacy_orphan_workers can defer launch fail-closed without ever calling TerminateProcess.
+    """
     excluded = {int(current_pid)} | {int(p) for p in exclude_pids if p}
     pid_map: dict[int, dict] = {}
     for item in entries:
@@ -1464,12 +1508,15 @@ def _find_structural_windows_orphan_candidates(
             platform_name="win32",
         ):
             continue
-        if _is_parent_alive_for_child(
+        parent_state = _classify_windows_parent_liveness(
             entry,
             pid_map,
             pid_alive_fn=pid_alive_fn,
             pid_start_time_fn=pid_start_time_fn,
-        ):
+        )
+        if parent_state == "alive_original":
+            continue
+        if parent_state == "unknown" and not include_unknown_parent:
             continue
         seen.add(pid)
         out.append(entry)
@@ -1532,12 +1579,19 @@ def cleanup_legacy_orphan_workers(
         scan_error = type(exc).__name__
 
     if sys.platform.startswith("win"):
+        pid_map: dict[int, dict] = {}
+        for item in entries:
+            if isinstance(item, dict):
+                ipid = item.get("pid")
+                if not isinstance(ipid, bool) and isinstance(ipid, int) and ipid > 0:
+                    pid_map[ipid] = item
         proven_by_pid = {item["pid"]: item for item in orphans}
         structural = _find_structural_windows_orphan_candidates(
             entries,
             current_pid=os.getpid(),
             exclude_pids=exclude_pids,
             expected_exe=expected_exe,
+            include_unknown_parent=True,
         )
         # Ensure all already-proven entries are covered even if mocked without standard structure.
         candidates_by_pid = {item["pid"]: item for item in structural}
@@ -1555,10 +1609,50 @@ def cleanup_legacy_orphan_workers(
             start_time = entry.get("start_time")
             handled_pids.add(pid)
             already_proven = pid in proven_by_pid
+            parent_state = _classify_windows_parent_liveness(entry, pid_map)
+            if parent_state == "alive_original":
+                # Live original parent confirmed (CIM or native handle fallback): not an orphan.
+                continue
+
             argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name="win32")
             if argv_db and norm_db and argv_db != norm_db:
                 # Explicitly proven to belong to a different database -> ignore AND unblock if previously pending!
                 _record_other_db(pid, start_time)
+                continue
+
+            if parent_state == "unknown":
+                # Parent liveness could not be proven (missing CIM CreationDate + native fallback unavailable):
+                # FAIL-CLOSED: NEVER call TerminateProcess! If PEB explicitly proves a different DB, unblock;
+                # otherwise retain in still_alive_pids to defer launch safely.
+                if start_time and norm_db:
+                    try:
+                        kernel32, filetime_cls, _wintypes = _get_win32_kernel32()
+                        ro_handle = kernel32.OpenProcess(
+                            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                            False,
+                            int(pid),
+                        )
+                        if ro_handle:
+                            try:
+                                actual = _windows_handle_creation_time(kernel32, filetime_cls, ro_handle)
+                                if actual is not None and not _windows_creation_times_match(start_time, actual):
+                                    continue
+                                if actual is not None:
+                                    proc_env = _read_windows_process_env(pid, kernel32=kernel32, handle=ro_handle)
+                                    peb_db = (
+                                        _normalize_compare_path(proc_env.get("STATE_DB"), platform_name="win32")
+                                        if isinstance(proc_env, dict)
+                                        else ""
+                                    )
+                                    if peb_db and peb_db != norm_db:
+                                        _record_other_db(pid, start_time)
+                                        continue
+                            finally:
+                                kernel32.CloseHandle(ro_handle)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                if is_process_alive(pid, expected_start_time=start_time) if start_time else is_process_alive(pid):
+                    _record_alive(pid, start_time)
                 continue
 
             if not start_time:

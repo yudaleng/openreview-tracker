@@ -1155,24 +1155,41 @@ def connect(path):
         raise
 
 
-def _score_context(db, pid, snapshot):
-    """Safely load cached score schemas and optional per-venue score preferences."""
+_UNSET = object()
+
+
+def _load_venue_score_prefs(pid, snapshot):
+    """Read per-venue score preferences from encrypted settings OUTSIDE any SQLite write transaction."""
+    from .paper_probe import metadata_from_note
+    from .paper_progress import canonical_venue
+    venue = canonical_venue(metadata_from_note(snapshot.get(pid) or {}).get("venue_id"))
+    directory = os.getenv("MONITOR_SETTINGS_DIR")
+    if not directory or not venue:
+        return None
+    try:
+        from .monitor_accounts import read_settings_payload
+        data, _ = read_settings_payload(directory, locked=True)
+        cfg = data.get("config", {}) if isinstance(data, dict) else {}
+        return (cfg.get("venue_score_prefs") or {}).get(venue)
+    except Exception:
+        return None
+
+
+def _score_context(db, pid, snapshot, *, venue_prefs=_UNSET):
+    """Safely load cached score schemas and optional per-venue score preferences.
+
+    When called inside a SQLite write transaction, callers MUST pass pre-resolved `venue_prefs`
+    loaded before BEGIN IMMEDIATE to preserve universal lock order (settings.lock -> SQLite).
+    """
     from .paper_probe import metadata_from_note
     from .paper_progress import canonical_venue, load_score_schemas
     venue = canonical_venue(metadata_from_note(snapshot.get(pid) or {}).get("venue_id"))
     schemas = load_score_schemas(db, pid, venue)
-    venue_prefs = None
-    directory = os.getenv("MONITOR_SETTINGS_DIR")
-    if directory and venue:
-        try:
-            from cryptography.fernet import Fernet
-            root = Path(directory)
-            cfg = json.loads(Fernet((root / "settings.key").read_bytes()).decrypt(
-                (root / "settings.enc").read_bytes())).get("config", {})
-            venue_prefs = (cfg.get("venue_score_prefs") or {}).get(venue)
-        except Exception:
-            venue_prefs = None
-    return schemas, venue_prefs
+    if venue_prefs is _UNSET:
+        eff_prefs = None if getattr(db, "in_transaction", False) else _load_venue_score_prefs(pid, snapshot)
+    else:
+        eff_prefs = venue_prefs
+    return schemas, eff_prefs
 
 
 def set_silent_resync(db, pid, now=None):
@@ -1248,22 +1265,22 @@ def _target_channel_ids(channels=None):
     return [""]
 
 
-def enqueue_messages(
+def _enqueue_messages_in_tx(
     db,
     messages,
     *,
-    channels=None,
+    channel_ids,
     reminder_id=None,
     record_desktop=True,
     desktop_paper_id="",
     desktop_kind="",
     desktop_route="",
 ):
-    """Insert encoded messages into outbox (isolated per enabled channel) and desktop_events."""
-    channel_ids = _target_channel_ids(channels)
+    """Transactional outbox + desktop_events insert using pre-resolved channel_ids (NEVER touches settings.lock)."""
+    resolved_ids = list(channel_ids) if channel_ids else [""]
     rows = []
     for body in messages:
-        for cid in channel_ids:
+        for cid in resolved_ids:
             rows.append((body, cid, reminder_id))
     first_oid = None
     for body, cid, rid in rows:
@@ -1286,6 +1303,44 @@ def enqueue_messages(
     return first_oid
 
 
+def enqueue_messages(
+    db,
+    messages,
+    *,
+    channels=None,
+    channel_ids=None,
+    reminder_id=None,
+    record_desktop=True,
+    desktop_paper_id="",
+    desktop_kind="",
+    desktop_route="",
+):
+    """Insert encoded messages into outbox (isolated per enabled channel) and desktop_events.
+
+    Enforces universal lock order (Level 1: settings.lock -> Level 2: SQLite): refuses to
+    implicitly acquire settings.lock when called inside an active SQLite transaction.
+    """
+    if channel_ids is None:
+        if channels is None and getattr(db, "in_transaction", False) and os.getenv("MONITOR_SETTINGS_DIR"):
+            raise RuntimeError(
+                "enqueue_messages() cannot implicitly acquire settings.lock inside an active SQLite "
+                "transaction; pre-resolve channels or channel_ids before BEGIN IMMEDIATE"
+            )
+        resolved_ids = _target_channel_ids(channels)
+    else:
+        resolved_ids = list(channel_ids) or [""]
+    return _enqueue_messages_in_tx(
+        db,
+        messages,
+        channel_ids=resolved_ids,
+        reminder_id=reminder_id,
+        record_desktop=record_desktop,
+        desktop_paper_id=desktop_paper_id,
+        desktop_kind=desktop_kind,
+        desktop_route=desktop_route,
+    )
+
+
 def observe(
     db,
     pid,
@@ -1296,13 +1351,20 @@ def observe(
     fetch_gen=None,
     expected_lifecycle_id=None,
     allow_baseline_reset=False,
+    channels=None,
 ):
     if pid not in snapshot or not all(isinstance(n, dict) and n.get("id") == k
                                      for k, n in snapshot.items()):
         raise ValueError("Incomplete or invalid snapshot")
     stored_snapshot = strip_extra_timestamps(snapshot)
     body = canonical(stored_snapshot)
+    # Universal lock order (Level 1: settings.lock -> Level 2: SQLite BEGIN IMMEDIATE):
+    # pre-resolve ALL settings-backed inputs (locale, venue_score_prefs, notification channel_ids)
+    # BEFORE opening the SQLite write transaction so observe() NEVER acquires settings.lock while
+    # holding a SQLite transaction.
     eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
+    pre_venue_prefs = _load_venue_score_prefs(pid, snapshot)
+    pre_channel_ids = _target_channel_ids(channels) if not silent else [""]
 
     from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
 
@@ -1345,7 +1407,9 @@ def observe(
 
         if silent or silent_flag:
             changed = row is None or not snapshots_semantically_equal(previous_snapshot, snapshot)
-            schemas, venue_prefs = _score_context(db, pid, snapshot) if changed else (None, None)
+            schemas, venue_prefs = (
+                _score_context(db, pid, snapshot, venue_prefs=pre_venue_prefs) if changed else (None, None)
+            )
             if changed:
                 record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
             save_note_timestamps(db, pid, snapshot, previous_snapshot=previous_snapshot)
@@ -1382,7 +1446,7 @@ def observe(
             _advance_committed_fetch_gen(db, pid, fetch_gen)
             result = {"changed": False, "notified": False, "silent_resync": False}
         else:
-            schemas, venue_prefs = _score_context(db, pid, snapshot)
+            schemas, venue_prefs = _score_context(db, pid, snapshot, venue_prefs=pre_venue_prefs)
             if previous_snapshot is not None:
                 cards = update_cards(pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)
             else:
@@ -1393,9 +1457,10 @@ def observe(
             # Commit snapshot and notification together. Failed sends remain in outbox.
             encoded = [encode_card(c, lang=eff_lang) for c in cards]
             desktop_kind = _classify_desktop_event_kind(previous_snapshot, snapshot, cards)
-            enqueue_messages(
+            _enqueue_messages_in_tx(
                 db,
                 encoded,
+                channel_ids=pre_channel_ids,
                 desktop_paper_id=pid,
                 desktop_kind=desktop_kind,
                 desktop_route=f"/papers/{pid}",
@@ -2048,7 +2113,7 @@ def _check_parent_alive(expected_ppid: int | None, expected_start_time: str | No
     return True
 
 
-def notification_loop(path, expected_ppid=None, expected_start_time=None):
+def notification_loop(path, expected_ppid=None, expected_start_time=None, *, paper_lifecycle_map=None):
     """Use a separate connection so slow source reads cannot block scheduled reminders."""
     from .milestone_reminders import tick, read_runtime
     from .notifiers import has_enabled_channels
@@ -2060,7 +2125,7 @@ def notification_loop(path, expected_ppid=None, expected_start_time=None):
             notification_ready.clear()
             try:
                 runtime = read_runtime()
-                tick(db, runtime, time.time())
+                tick(db, runtime, time.time(), paper_lifecycle_map=paper_lifecycle_map)
                 if os.getenv("FEISHU_WEBHOOK_URL") or has_enabled_channels(runtime.get("config", {})):
                     deliver(db)
             except Exception:
@@ -2228,8 +2293,12 @@ def main():
         )
         from .check_diagnostics import details, record, resolved, retry_delay
         from .monitor_accounts import account_key_for_paper
-        dispatcher = threading.Thread(target=notification_loop,
-                                      args=(state_db, expected_ppid, expected_start_time), daemon=True)
+        dispatcher = threading.Thread(
+            target=notification_loop,
+            args=(state_db, expected_ppid, expected_start_time),
+            kwargs={"paper_lifecycle_map": lifecycle_map},
+            daemon=True,
+        )
         dispatcher.start()
         try:
             while not stop.is_set():
@@ -2447,6 +2516,7 @@ def main():
                                         f"{alert_t['worker_alert_detail'].format(failures=failures[pid], summary=error['summary'], endpoint=error['endpoint'], status=error['http_status'] or alert_t['worker_alert_unknown'])}"
                                         f"{tail}"
                                     )
+                                    alert_channel_ids = _target_channel_ids(None)
                                     enqueued_alert = False
                                     db.execute("BEGIN IMMEDIATE")
                                     try:
@@ -2456,9 +2526,10 @@ def main():
                                             fetch_gen,
                                             expected_lifecycle_id=paper_lc,
                                         ):
-                                            enqueue_messages(
+                                            _enqueue_messages_in_tx(
                                                 db,
                                                 [alert_text],
+                                                channel_ids=alert_channel_ids,
                                                 desktop_paper_id=pid,
                                                 desktop_kind="mfa_required" if error["category"] == "mfa_required" else "check_error",
                                                 desktop_route="/settings" if error["category"] == "mfa_required" else f"/papers/{pid}",

@@ -34,9 +34,9 @@ def read_runtime():
     directory = os.getenv("MONITOR_SETTINGS_DIR")
     if not directory:
         return {"enabled": False, "config": {}}
-    root = Path(directory)
-    return json.loads(Fernet((root / "settings.key").read_bytes()).decrypt(
-        (root / "settings.enc").read_bytes()))
+    from .monitor_accounts import read_settings_payload
+    data, _ = read_settings_payload(directory, locked=True)
+    return data if isinstance(data, dict) else {"enabled": False, "config": {}}
 
 
 def target_time(event, prefs):
@@ -95,16 +95,32 @@ def reminder_card(pid, metadata, progress, event, target, minutes, *, lang=None)
     return card(t["title_milestone"], "orange", elements)
 
 
-def tick(db, runtime, now):
-    """Reconcile next events, cancel invalid queued cards, atomically enqueue crossings."""
+def tick(db, runtime, now, *, paper_lifecycle_map=None):
+    """Reconcile next events, cancel invalid queued cards, atomically enqueue crossings.
+
+    Enforces universal lock order (all settings/channels/locale resolved before SQLite BEGIN IMMEDIATE)
+    and verifies per-paper active state, lifecycle_id, non-pending-delete, and pending-row CAS
+    inside the SAME BEGIN IMMEDIATE transaction before inserting into outbox or desktop_events.
+    """
     from .paper_lifecycle import active_papers
     from .paper_progress import load_progress
     from .feishu_cards import encode_card
-    from .feishu_worker import enqueue_messages, load_all_snapshots, read_transaction
+    from .feishu_worker import (
+        _enqueue_messages_in_tx,
+        _target_channel_ids,
+        is_fetch_generation_current,
+        load_all_snapshots,
+        read_transaction,
+    )
     from .notifiers import get_enabled_channels
+
     config = runtime.get("config", {})
     prefs = settings(config)
     enabled_channels = get_enabled_channels(config)
+    pre_channel_ids = _target_channel_ids(enabled_channels)
+    lang = get_configured_locale(config)
+    lc_map = paper_lifecycle_map if isinstance(paper_lifecycle_map, dict) else {}
+
     active = {}
     if runtime.get("enabled") and prefs["enabled"] and enabled_channels:
         with read_transaction(db):
@@ -125,68 +141,165 @@ def tick(db, runtime, now):
                     later = [target - m * 60 for m in prefs["lead_minutes"] if m < minutes]
                     expires = min([due + GRACE, target] + later)
                     active[key] = (pid, due, expires, metadata, progress, event, target, minutes)
-    with db:
-        rows = {row[0]: row[1:] for row in db.execute(
-            "SELECT id,paper,due,expires,status,outbox_id,updated_at FROM milestone_reminders")}
+
+    # Pre-render encoded cards before opening BEGIN IMMEDIATE (keeps SQLite write tx minimal).
+    rendered_cards = {}
+    for key, value in active.items():
+        pid, due, expires, metadata, progress, event, target, minutes = value
+        if due <= now < expires:
+            rendered_cards[key] = encode_card(
+                reminder_card(pid, metadata, progress, event, target, minutes, lang=lang),
+                lang=lang,
+            )
+
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        # Check live lifecycle/active/pending-delete state inside BEGIN IMMEDIATE!
+        paper_allowed_cache: dict[str, bool] = {}
+
+        def _paper_is_current(pid: str) -> bool:
+            if pid not in paper_allowed_cache:
+                expected_lc = lc_map.get(pid)
+                if expected_lc is not None and int(expected_lc) <= 0:
+                    paper_allowed_cache[pid] = False
+                else:
+                    paper_allowed_cache[pid] = is_fetch_generation_current(
+                        db,
+                        pid,
+                        None,
+                        expected_lifecycle_id=expected_lc,
+                    )
+            return paper_allowed_cache[pid]
+
+        rows = {
+            row[0]: row[1:]
+            for row in db.execute(
+                "SELECT id,paper,due,expires,status,outbox_id,updated_at FROM milestone_reminders"
+            ).fetchall()
+        }
         for key, row in rows.items():
             pid, due, expires, status, oid, updated = row
-            if key in active and status in {"pending", "queued"}:
+            paper_ok = _paper_is_current(pid)
+            if key in active and paper_ok and status in {"pending", "queued"}:
                 expires = active[key][2]
                 db.execute("UPDATE milestone_reminders SET expires=? WHERE id=?", (expires, key))
-            if status in {"pending", "queued"} and (key not in active or now >= expires):
+            if status in {"pending", "queued"} and (key not in active or not paper_ok or now >= expires):
                 if oid is not None:
                     db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, key))
                 else:
                     db.execute("DELETE FROM outbox WHERE reminder_id=?", (key,))
-                db.execute("UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?", (now, key))
+                db.execute(
+                    "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
+                    (now, key),
+                )
         for key, value in active.items():
             pid, due, expires, metadata, progress, event, target, minutes = value
+            if not _paper_is_current(pid):
+                continue
             row = rows.get(key)
             if row is None:
                 # Start watching future thresholds only; enabling never replays missed alerts.
-                db.execute("INSERT INTO milestone_reminders VALUES (?,?,?,?,?,NULL,?)",
-                           (key, pid, due, expires, "pending" if due > now else "skipped", now))
+                db.execute(
+                    "INSERT INTO milestone_reminders VALUES (?,?,?,?,?,NULL,?)",
+                    (key, pid, due, expires, "pending" if due > now else "skipped", now),
+                )
             elif row[3] == "skipped" and due > now:
-                db.execute("UPDATE milestone_reminders SET status='pending',expires=?,updated_at=? WHERE id=?", (expires, now, key))
+                db.execute(
+                    "UPDATE milestone_reminders SET status='pending',expires=?,updated_at=? WHERE id=?",
+                    (expires, now, key),
+                )
             elif row[3] == "pending" and due <= now < expires:
-                lang = get_configured_locale(config)
-                body = encode_card(reminder_card(pid, metadata, progress, event, target, minutes, lang=lang), lang=lang)
-                oid = enqueue_messages(
+                # Atomically claim the still-pending row BEFORE inserting into outbox / desktop_events!
+                cur = db.execute(
+                    "UPDATE milestone_reminders SET status='queued',updated_at=? "
+                    "WHERE id=? AND paper=? AND status='pending'",
+                    (now, key, pid),
+                )
+                if cur.rowcount != 1:
+                    continue
+                body = rendered_cards[key]
+                oid = _enqueue_messages_in_tx(
                     db,
                     [body],
-                    channels=enabled_channels,
+                    channel_ids=pre_channel_ids,
                     reminder_id=key,
                     record_desktop=True,
                     desktop_paper_id=pid,
                     desktop_kind="milestone_reminder",
                     desktop_route=f"/papers/{pid}",
                 )
-                db.execute("UPDATE milestone_reminders SET status='queued',outbox_id=?,updated_at=? WHERE id=?", (oid, now, key))
+                db.execute(
+                    "UPDATE milestone_reminders SET outbox_id=? WHERE id=? AND status='queued'",
+                    (oid, key),
+                )
         # Sent/skipped records are only needed while their events could recur in this window.
-        db.execute("DELETE FROM milestone_reminders WHERE status IN ('sent','skipped') AND expires < ?", (now - 90 * 86400,))
+        db.execute(
+            "DELETE FROM milestone_reminders WHERE status IN ('sent','skipped') AND expires < ?",
+            (now - 90 * 86400,),
+        )
+        if started_tx:
+            db.commit()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
+    """Drop reminder outbox rows that are expired, cancelled, purged, or belong to inactive/deleting papers."""
+    from .feishu_worker import is_fetch_generation_current
+
     row = None
     if reminder_id:
         row = db.execute(
-            "SELECT id, expires FROM milestone_reminders WHERE id=? AND status='queued'",
+            "SELECT id, paper, expires, status FROM milestone_reminders WHERE id=?",
             (reminder_id,),
         ).fetchone()
-    if row is None:
-        row = db.execute(
-            "SELECT id, expires FROM milestone_reminders WHERE outbox_id=? AND status='queued'",
-            (oid,),
-        ).fetchone()
-    if row and now >= row[1]:
-        rid = row[0]
-        if commit:
-            with db:
+        # Defense-in-depth: outbox carries a reminder_id whose milestone_reminders row was purged
+        # (e.g. permanent delete) or is no longer queued, or whose paper is inactive/pending delete.
+        should_drop = (
+            row is None
+            or row[3] != "queued"
+            or not is_fetch_generation_current(db, row[1], None)
+            or now >= row[2]
+        )
+        if should_drop:
+            rid = row[0] if row else reminder_id
+            def _drop():
                 db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, rid))
-                db.execute("UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?", (now, rid))
-        else:
+                if row is not None:
+                    db.execute(
+                        "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
+                        (now, rid),
+                    )
+            if commit and not db.in_transaction:
+                with db:
+                    _drop()
+            else:
+                _drop()
+            return True
+        return False
+
+    row = db.execute(
+        "SELECT id, paper, expires, status FROM milestone_reminders WHERE outbox_id=? AND status='queued'",
+        (oid,),
+    ).fetchone()
+    if row and (not is_fetch_generation_current(db, row[1], None) or now >= row[2]):
+        rid = row[0]
+        def _drop_legacy():
             db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, rid))
-            db.execute("UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?", (now, rid))
+            db.execute(
+                "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
+                (now, rid),
+            )
+        if commit and not db.in_transaction:
+            with db:
+                _drop_legacy()
+        else:
+            _drop_legacy()
         return True
     return False
 

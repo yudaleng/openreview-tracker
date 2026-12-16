@@ -1876,26 +1876,28 @@ def create_app(directory=None, static_dir=None):
     def check_single_monitor(pid: str, data: SingleCheckInput | None = None):
         payload = data or SingleCheckInput()
         store = app.state.store
-        with store.lock:
-            reconcile_pending_deletes(store)
-            cfg = store.data.get("config", {})
-            if pid not in cfg.get("papers", []):
-                raise HTTPException(404, "未找到这篇监控论文。")
-            if is_archived(cfg, pid):
-                raise HTTPException(400, "已归档论文已停止监控，如需同步请先恢复监控。")
-            env = store.environment()
-            with closing(connect_state_db(str(store.directory / "monitor.sqlite3"))) as db:
-                lifecycle_id = activate_paper_lifecycle(db, pid)
-                fetch_gen = allocate_fetch_generation(db, pid, expected_lifecycle_id=lifecycle_id)
-            if fetch_gen is None:
-                raise HTTPException(409, "论文状态正在变更，请重试。")
-            env["MONITOR_FETCH_GEN"] = str(fetch_gen)
-            env["MONITOR_LIFECYCLE_ID"] = str(lifecycle_id)
+        # Claim per-paper check slot FIRST so a duplicate concurrent /check returns HTTP 409
+        # immediately WITHOUT allocating a newer fetch_gen that would invalidate an active failover!
         with app.state.paper_check_lock:
             if pid in app.state.paper_checks:
                 raise HTTPException(409, "该论文正在同步中，请稍候。")
             app.state.paper_checks.add(pid)
         try:
+            with store.lock:
+                reconcile_pending_deletes(store)
+                cfg = store.data.get("config", {})
+                if pid not in cfg.get("papers", []):
+                    raise HTTPException(404, "未找到这篇监控论文。")
+                if is_archived(cfg, pid):
+                    raise HTTPException(400, "已归档论文已停止监控，如需同步请先恢复监控。")
+                env = store.environment()
+                with closing(connect_state_db(str(store.directory / "monitor.sqlite3"))) as db:
+                    lifecycle_id = activate_paper_lifecycle(db, pid)
+                    fetch_gen = allocate_fetch_generation(db, pid, expected_lifecycle_id=lifecycle_id)
+                if fetch_gen is None:
+                    raise HTTPException(404, "未找到这篇监控论文。")
+                env["MONITOR_FETCH_GEN"] = str(fetch_gen)
+                env["MONITOR_LIFECYCLE_ID"] = str(lifecycle_id)
             sync_result = sync_single_paper(pid, env, silent=payload.silent)
         finally:
             with app.state.paper_check_lock:
