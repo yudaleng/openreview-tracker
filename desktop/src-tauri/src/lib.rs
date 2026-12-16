@@ -417,9 +417,6 @@ struct DesktopState {
     base_url: Option<String>,
     token: String,
     data_dir: Option<PathBuf>,
-    sidecar_pid: Option<u32>,
-    #[cfg(windows)]
-    sidecar_job: Option<WindowsJobHandle>,
     unread_count: usize,
     last_event_id: Option<i64>,
     active_count: usize,
@@ -432,7 +429,37 @@ struct DesktopState {
     last_popover_blur: Option<Instant>,
 }
 
-struct SidecarHandle(AsyncMutex<Option<AsyncChild>>);
+struct ManagedSidecar {
+    pid: u32,
+    child: Option<AsyncChild>,
+    _stdin_pipe: Option<tokio::process::ChildStdin>,
+    #[cfg(windows)]
+    job: Option<WindowsJobHandle>,
+}
+
+#[derive(Clone, Default)]
+struct SidecarManager {
+    inner: Arc<Mutex<Option<ManagedSidecar>>>,
+}
+
+impl SidecarManager {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn publish(&self, sidecar: ManagedSidecar) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(sidecar);
+        }
+    }
+
+    fn take(&self) -> Option<ManagedSidecar> {
+        self.inner.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
 struct PendingUpdateState(AsyncMutex<Option<Update>>);
 
 #[cfg(windows)]
@@ -460,9 +487,6 @@ impl DesktopState {
             base_url: None,
             token,
             data_dir: None,
-            sidecar_pid: None,
-            #[cfg(windows)]
-            sidecar_job: None,
             unread_count: 0,
             last_event_id: None,
             active_count: 0,
@@ -473,6 +497,22 @@ impl DesktopState {
             locale,
             labels: labels_for(locale),
             last_popover_blur: None,
+        }
+    }
+
+    fn tray_snapshot(&self) -> TraySnapshot {
+        TraySnapshot {
+            open_label: self.open_menu_label(),
+            sync_label: self.labels.sync_now,
+            sync_enabled: self.active_count > 0,
+            toggle_label: self.toggle_menu_label(),
+            toggle_enabled: self.active_count > 0,
+            autostart_label: self.labels.launch_at_login,
+            autostart_checked: self.autostart_enabled,
+            update_label: self.labels.check_updates,
+            quit_label: self.labels.quit,
+            tooltip: self.tooltip_text(),
+            unread_count: self.unread_count,
         }
     }
 
@@ -621,6 +661,21 @@ impl DesktopState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TraySnapshot {
+    open_label: String,
+    sync_label: &'static str,
+    sync_enabled: bool,
+    toggle_label: &'static str,
+    toggle_enabled: bool,
+    autostart_label: &'static str,
+    autostart_checked: bool,
+    update_label: &'static str,
+    quit_label: &'static str,
+    tooltip: String,
+    unread_count: usize,
+}
+
 #[derive(Clone)]
 struct TrayHandles {
     open_item: MenuItem<Wry>,
@@ -633,21 +688,21 @@ struct TrayHandles {
 }
 
 impl TrayHandles {
-    fn sync_from_state(&self, state: &DesktopState) {
-        let _ = self.open_item.set_text(state.open_menu_label());
-        let _ = self.sync_item.set_text(state.labels.sync_now);
-        let _ = self.sync_item.set_enabled(state.active_count > 0);
-        let _ = self.toggle_item.set_text(state.toggle_menu_label());
-        let _ = self.toggle_item.set_enabled(state.active_count > 0);
-        let _ = self.autostart_item.set_text(state.labels.launch_at_login);
-        let _ = self.autostart_item.set_checked(state.autostart_enabled);
-        let _ = self.update_item.set_text(state.labels.check_updates);
-        let _ = self.quit_item.set_text(state.labels.quit);
-        let _ = self.tray.set_tooltip(Some(state.tooltip_text()));
+    fn apply_snapshot(&self, snap: &TraySnapshot) {
+        let _ = self.open_item.set_text(&snap.open_label);
+        let _ = self.sync_item.set_text(snap.sync_label);
+        let _ = self.sync_item.set_enabled(snap.sync_enabled);
+        let _ = self.toggle_item.set_text(snap.toggle_label);
+        let _ = self.toggle_item.set_enabled(snap.toggle_enabled);
+        let _ = self.autostart_item.set_text(snap.autostart_label);
+        let _ = self.autostart_item.set_checked(snap.autostart_checked);
+        let _ = self.update_item.set_text(snap.update_label);
+        let _ = self.quit_item.set_text(snap.quit_label);
+        let _ = self.tray.set_tooltip(Some(&snap.tooltip));
         #[cfg(target_os = "macos")]
         {
-            if state.unread_count > 0 {
-                let _ = self.tray.set_title(Some(format!("{}", state.unread_count)));
+            if snap.unread_count > 0 {
+                let _ = self.tray.set_title(Some(format!("{}", snap.unread_count)));
             } else {
                 let _ = self.tray.set_title(Some(""));
             }
@@ -833,9 +888,12 @@ fn show_main_window(
     if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
         let _ = popover.hide();
     }
-    if let Ok(mut guard) = shared.lock() {
+    let tray_snap = shared.lock().ok().map(|mut guard| {
         guard.unread_count = 0;
-        handles.sync_from_state(&guard);
+        guard.tray_snapshot()
+    });
+    if let Some(snap) = tray_snap {
+        handles.apply_snapshot(&snap);
     }
     #[cfg(target_os = "macos")]
     {
@@ -871,7 +929,8 @@ const SIDECAR_SHUTDOWN_GRACE: Duration = Duration::from_millis(2500);
 
 #[cfg(unix)]
 fn signal_unix_process_group(pgid: u32, sig: libc::c_int) -> bool {
-    if pgid == 0 || pgid > i32::MAX as u32 {
+    // Defensively reject pgid <= 1 so kill(-1, ...) can never signal unrelated processes.
+    if pgid <= 1 || pgid > i32::MAX as u32 {
         return false;
     }
     // SAFETY: libc::kill with negative pid signals every process in process group `pgid`.
@@ -880,7 +939,7 @@ fn signal_unix_process_group(pgid: u32, sig: libc::c_int) -> bool {
 
 #[cfg(unix)]
 fn unix_process_group_alive(pgid: u32) -> bool {
-    if pgid == 0 || pgid > i32::MAX as u32 {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
         return false;
     }
     // SAFETY: Signal 0 probes whether any process remains in process group `pgid`.
@@ -908,8 +967,14 @@ fn terminate_unix_process_group_sync(pgid: u32, grace: Duration) {
 
 #[cfg(unix)]
 async fn terminate_unix_process_group_async(child: &mut AsyncChild, pgid: u32, grace: Duration) {
+    let deadline = Instant::now() + grace;
     let _ = signal_unix_process_group(pgid, libc::SIGTERM);
     let waited = tokio::time::timeout(grace, child.wait()).await;
+    // Give any surviving children in the process group the remainder of the SIGTERM grace window
+    // before escalating to SIGKILL so worker shutdown can flush SQLite and release worker.lock.
+    while Instant::now() < deadline && unix_process_group_alive(pgid) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
     if waited.is_err() || unix_process_group_alive(pgid) {
         let _ = signal_unix_process_group(pgid, libc::SIGKILL);
     }
@@ -919,7 +984,7 @@ async fn terminate_unix_process_group_async(child: &mut AsyncChild, pgid: u32, g
 }
 
 #[cfg(windows)]
-fn attach_child_to_kill_on_close_job(child: &AsyncChild) -> Option<WindowsJobHandle> {
+fn attach_child_to_kill_on_close_job(child: &AsyncChild) -> Result<WindowsJobHandle, String> {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::null;
@@ -930,16 +995,18 @@ fn attach_child_to_kill_on_close_job(child: &AsyncChild) -> Option<WindowsJobHan
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    let raw_proc = child.raw_handle()?;
+    let raw_proc = child
+        .raw_handle()
+        .ok_or_else(|| "missing Win32 process handle for sidecar".to_string())?;
     let proc_handle: HANDLE = raw_proc as HANDLE;
     if proc_handle == 0 {
-        return None;
+        return Err("null Win32 process handle for sidecar".into());
     }
-    // SAFETY: Win32 Job Object creation, configuration, and assignment for the owned child handle.
+    // SAFETY: Win32 Job Object creation, configuration, and assignment for the owned suspended child handle.
     unsafe {
         let job = CreateJobObjectW(null(), null());
         if job == 0 {
-            return None;
+            return Err("CreateJobObjectW failed".into());
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -951,91 +1018,128 @@ fn attach_child_to_kill_on_close_job(child: &AsyncChild) -> Option<WindowsJobHan
         );
         if ok_set == 0 {
             CloseHandle(job);
-            return None;
+            return Err("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed".into());
         }
         let ok_assign = AssignProcessToJobObject(job, proc_handle);
         if ok_assign == 0 {
             CloseHandle(job);
-            return None;
+            return Err("AssignProcessToJobObject failed".into());
         }
-        Some(WindowsJobHandle(job))
+        Ok(WindowsJobHandle(job))
     }
 }
 
 #[cfg(windows)]
-fn taskkill_windows_tree(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-}
-
-fn terminate_sidecar_sync(shared: &Arc<Mutex<DesktopState>>) {
-    #[cfg(unix)]
-    {
-        let pid = shared.lock().ok().and_then(|mut g| g.sidecar_pid.take());
-        if let Some(pid) = pid {
-            terminate_unix_process_group_sync(pid, SIDECAR_SHUTDOWN_GRACE);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let (pid, job) = shared
-            .lock()
-            .ok()
-            .map(|mut g| (g.sidecar_pid.take(), g.sidecar_job.take()))
-            .unwrap_or((None, None));
-        if let Some(pid) = pid {
-            taskkill_windows_tree(pid);
-        }
-        drop(job);
-    }
-}
-
-async fn kill_sidecar_async(app: &AppHandle, shared: &Arc<Mutex<DesktopState>>) {
-    #[cfg(unix)]
-    let taken_pid = shared.lock().ok().and_then(|mut g| g.sidecar_pid.take());
-
-    #[cfg(windows)]
-    let (taken_pid, taken_job) = shared
-        .lock()
-        .ok()
-        .map(|mut g| (g.sidecar_pid.take(), g.sidecar_job.take()))
-        .unwrap_or((None, None));
-
-    let child_opt = if let Some(handle) = app.try_state::<SidecarHandle>() {
-        let mut child_guard = handle.0.lock().await;
-        child_guard.take()
-    } else {
-        None
+fn resume_windows_process_threads(pid: u32) -> Result<(), String> {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: Enumerates threads of the newly spawned suspended child and resumes its primary thread.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return Err("CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed".into());
+        }
+        let mut entry: THREADENTRY32 = zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut resumed = 0usize;
+        if Thread32First(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if thread != 0 {
+                        if ResumeThread(thread) != u32::MAX {
+                            resumed += 1;
+                        }
+                        CloseHandle(thread);
+                    }
+                }
+                entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                if Thread32Next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        if resumed == 0 {
+            return Err(format!("no suspended threads resumed for sidecar PID {}", pid));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn terminate_windows_child_handle_sync(child: &AsyncChild, wait_ms: u32) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+    if let Some(raw_proc) = child.raw_handle() {
+        let proc_handle: HANDLE = raw_proc as HANDLE;
+        if proc_handle != 0 {
+            // SAFETY: Owned process handle from AsyncChild; bounded wait prevents blocking forever.
+            unsafe {
+                TerminateProcess(proc_handle, 1);
+                WaitForSingleObject(proc_handle, wait_ms);
+            }
+        }
+    }
+}
+
+fn terminate_sidecar_sync(manager: &SidecarManager) {
+    let Some(mut sidecar) = manager.take() else {
+        return;
+    };
+    // Close inherited stdin pipe first to signal immediate EOF to the sidecar parent watchdog.
+    drop(sidecar._stdin_pipe.take());
 
     #[cfg(unix)]
     {
-        if let Some(mut child) = child_opt {
-            let pgid = child.id().or(taken_pid);
-            if let Some(pgid) = pgid {
+        terminate_unix_process_group_sync(sidecar.pid, SIDECAR_SHUTDOWN_GRACE);
+        if let Some(ref mut child) = sidecar.child {
+            let _ = child.try_wait();
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Dropping the Job Object closes its handle and atomically terminates the entire process tree.
+        drop(sidecar.job.take());
+        if let Some(ref child) = sidecar.child {
+            terminate_windows_child_handle_sync(child, 2000);
+        }
+    }
+}
+
+async fn kill_sidecar_async(manager: &SidecarManager) {
+    let Some(mut sidecar) = manager.take() else {
+        return;
+    };
+    // Close inherited stdin pipe first so the sidecar's parent-pipe watchdog starts graceful shutdown immediately.
+    drop(sidecar._stdin_pipe.take());
+
+    #[cfg(unix)]
+    {
+        if let Some(mut child) = sidecar.child.take() {
+            let pgid = child.id().unwrap_or(sidecar.pid);
+            if pgid > 1 {
                 terminate_unix_process_group_async(&mut child, pgid, SIDECAR_SHUTDOWN_GRACE).await;
             } else {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
-        } else if let Some(pid) = taken_pid {
-            terminate_unix_process_group_sync(pid, SIDECAR_SHUTDOWN_GRACE);
+        } else {
+            terminate_unix_process_group_sync(sidecar.pid, SIDECAR_SHUTDOWN_GRACE);
         }
     }
 
     #[cfg(windows)]
     {
-        let pid = child_opt.as_ref().and_then(|c| c.id()).or(taken_pid);
-        if let Some(pid) = pid {
-            // Kill the full process tree BEFORE waiting/reaping the parent PID so /T stays valid.
-            taskkill_windows_tree(pid);
-        }
-        drop(taken_job);
-        if let Some(mut child) = child_opt {
+        // Closing the Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) terminates the whole sidecar + worker tree.
+        drop(sidecar.job.take());
+        if let Some(mut child) = sidecar.child.take() {
             if tokio::time::timeout(SIDECAR_SHUTDOWN_GRACE, child.wait())
                 .await
                 .is_err()
@@ -1067,8 +1171,10 @@ fn build_sidecar_command(
     ])
     .env("MONITOR_DESKTOP_MODE", "1")
     .env("MONITOR_DESKTOP_TOKEN", token)
+    .env("MONITOR_DESKTOP_PARENT_PIPE", "1")
     .env("MONITOR_PORT", "0")
     .env("MONITOR_DATA_DIR", data_dir_str)
+    .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
@@ -1082,7 +1188,9 @@ fn build_sidecar_command(
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        // Start suspended so we attach the KILL_ON_JOB_CLOSE Job Object BEFORE any sidecar code executes.
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
 
     cmd
@@ -1093,6 +1201,7 @@ async fn run_sidecar_lifecycle(
     data_dir_str: String,
     ready_app: AppHandle,
     ready_shared: Arc<Mutex<DesktopState>>,
+    ready_sidecar: SidecarManager,
     ready_handles: TrayHandles,
     ready_client: reqwest::Client,
     ready_token: String,
@@ -1110,16 +1219,43 @@ async fn run_sidecar_lifecycle(
         }
     };
 
-    #[cfg(windows)]
-    let job_handle = attach_child_to_kill_on_close_job(&child);
-
-    if let Ok(mut guard) = ready_shared.lock() {
-        guard.sidecar_pid = child.id();
-        #[cfg(windows)]
-        {
-            guard.sidecar_job = job_handle;
+    let pid = match child.id() {
+        Some(pid) if pid > 1 => pid,
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            eprintln!("[openreview-tracker] spawned sidecar returned invalid PID; aborted");
+            return;
         }
-    }
+    };
+
+    #[cfg(windows)]
+    let job_handle = match attach_child_to_kill_on_close_job(&child) {
+        Ok(job) => match resume_windows_process_threads(pid) {
+            Ok(()) => Some(job),
+            Err(err) => {
+                drop(job);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                eprintln!(
+                    "[openreview-tracker] failed to resume sidecar after Job attach ({}); terminated",
+                    err
+                );
+                return;
+            }
+        },
+        Err(err) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            eprintln!(
+                "[openreview-tracker] failed to bind sidecar to Windows Job Object ({}); terminated",
+                err
+            );
+            return;
+        }
+    };
+
+    let stdin_pipe = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -1134,10 +1270,13 @@ async fn run_sidecar_lifecycle(
         });
     }
 
-    if let Some(handle) = ready_app.try_state::<SidecarHandle>() {
-        let mut guard = handle.0.lock().await;
-        *guard = Some(child);
-    }
+    ready_sidecar.publish(ManagedSidecar {
+        pid,
+        child: Some(child),
+        _stdin_pipe: stdin_pipe,
+        #[cfg(windows)]
+        job: job_handle,
+    });
 
     let Some(stdout) = stdout else { return };
     let mut reader = BufReader::new(stdout).lines();
@@ -1147,9 +1286,12 @@ async fn run_sidecar_lifecycle(
         let trimmed = line.trim();
         if let Some(json_str) = trimmed.strip_prefix(READY_PREFIX) {
             if let Ok(signal) = serde_json::from_str::<ReadySignal>(json_str) {
-                if let Ok(mut guard) = ready_shared.lock() {
+                let tray_snap = ready_shared.lock().ok().map(|mut guard| {
                     guard.base_url = Some(signal.url.clone());
-                    ready_handles.sync_from_state(&guard);
+                    guard.tray_snapshot()
+                });
+                if let Some(snap) = tray_snap {
+                    ready_handles.apply_snapshot(&snap);
                 }
                 let base = signal.url.trim_end_matches('/');
                 let main_url_str = format!("{}/?desktop_token={}", base, ready_token);
@@ -1276,22 +1418,33 @@ async fn poll_sidecar_once(
                     .iter()
                     .filter(|m| m.status != "archived" && m.failures > 0)
                     .count();
-                if let Ok(mut guard) = shared.lock() {
-                    guard.active_count = payload.active_count;
-                    guard.enabled = payload.enabled;
-                    guard.running = payload.running;
-                    guard.error_count = error_count;
-                    if let Some(raw_lang) = payload.language.as_deref() {
-                        if let Some(loc) = match_supported_locale(raw_lang) {
-                            if guard.locale != loc {
-                                guard.set_locale(loc);
-                                if let Some(dir) = guard.data_dir.clone() {
-                                    save_persisted_locale(&dir, loc);
+                let (locale_to_save, tray_snap) = {
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.active_count = payload.active_count;
+                        guard.enabled = payload.enabled;
+                        guard.running = payload.running;
+                        guard.error_count = error_count;
+                        let mut persist = None;
+                        if let Some(raw_lang) = payload.language.as_deref() {
+                            if let Some(loc) = match_supported_locale(raw_lang) {
+                                if guard.locale != loc {
+                                    guard.set_locale(loc);
+                                    if let Some(dir) = guard.data_dir.clone() {
+                                        persist = Some((dir, loc));
+                                    }
                                 }
                             }
                         }
+                        (persist, Some(guard.tray_snapshot()))
+                    } else {
+                        (None, None)
                     }
-                    handles.sync_from_state(&guard);
+                };
+                if let Some((dir, loc)) = locale_to_save {
+                    save_persisted_locale(&dir, loc);
+                }
+                if let Some(snap) = tray_snap {
+                    handles.apply_snapshot(&snap);
                 }
             }
         }
@@ -1340,14 +1493,19 @@ async fn poll_sidecar_once(
                     }
                 }
 
-                if let Ok(mut guard) = shared.lock() {
+                let tray_snap = shared.lock().ok().and_then(|mut guard| {
                     if payload.latest_event_id > prev_id {
                         guard.last_event_id = Some(payload.latest_event_id);
                     }
                     if !payload.events.is_empty() && !main_focused {
                         guard.unread_count = guard.unread_count.saturating_add(payload.events.len());
-                        handles.sync_from_state(&guard);
+                        Some(guard.tray_snapshot())
+                    } else {
+                        None
                     }
+                });
+                if let Some(snap) = tray_snap {
+                    handles.apply_snapshot(&snap);
                 }
             }
         }
@@ -1508,9 +1666,9 @@ fn hide_tray_popover(app: AppHandle) {
 #[tauri::command]
 async fn quit_app(
     app: AppHandle,
-    shared: tauri::State<'_, Arc<Mutex<DesktopState>>>,
+    sidecar: tauri::State<'_, SidecarManager>,
 ) -> Result<(), String> {
-    kill_sidecar_async(&app, shared.inner()).await;
+    kill_sidecar_async(sidecar.inner()).await;
     app.exit(0);
     Ok(())
 }
@@ -1545,9 +1703,12 @@ fn set_autostart(
             .map_err(|e| format!("Failed to disable launch at login: {}", e))?;
     }
     let actual = app.autolaunch().is_enabled().unwrap_or(enabled);
-    if let Ok(mut guard) = shared.lock() {
+    let tray_snap = shared.lock().ok().map(|mut guard| {
         guard.autostart_enabled = actual;
-        handles.sync_from_state(&guard);
+        guard.tray_snapshot()
+    });
+    if let Some(snap) = tray_snap {
+        handles.apply_snapshot(&snap);
     }
     Ok(AutostartResponse { enabled: actual })
 }
@@ -1559,12 +1720,19 @@ fn set_app_language(
     lang: String,
 ) -> Result<String, String> {
     let locale = normalize_locale(&lang);
-    if let Ok(mut guard) = shared.lock() {
-        guard.set_locale(locale);
-        if let Some(dir) = guard.data_dir.clone() {
-            save_persisted_locale(&dir, locale);
+    let (data_dir, tray_snap) = {
+        if let Ok(mut guard) = shared.lock() {
+            guard.set_locale(locale);
+            (guard.data_dir.clone(), Some(guard.tray_snapshot()))
+        } else {
+            (None, None)
         }
-        handles.sync_from_state(&guard);
+    };
+    if let Some(dir) = data_dir {
+        save_persisted_locale(&dir, locale);
+    }
+    if let Some(snap) = tray_snap {
+        handles.apply_snapshot(&snap);
     }
     Ok(locale.as_code().to_string())
 }
@@ -1573,6 +1741,7 @@ fn set_app_language(
 async fn check_for_updates(
     app: AppHandle,
     client: tauri::State<'_, reqwest::Client>,
+    sidecar: tauri::State<'_, SidecarManager>,
     pending: tauri::State<'_, PendingUpdateState>,
 ) -> Result<UpdateCheckResponse, String> {
     let current = env!("CARGO_PKG_VERSION");
@@ -1582,9 +1751,13 @@ async fn check_for_updates(
     if let Some(pubkey) = updater_pubkey() {
         let endpoint_str = updater_endpoint_url(repo_slug);
         if let Ok(endpoint_url) = Url::parse(&endpoint_str) {
+            let before_exit_sidecar = sidecar.inner().clone();
             if let Ok(builder) = app
                 .updater_builder()
                 .pubkey(pubkey)
+                .on_before_exit(move || {
+                    terminate_sidecar_sync(&before_exit_sidecar);
+                })
                 .endpoints(vec![endpoint_url])
             {
                 if let Ok(updater) = builder.build() {
@@ -1742,7 +1915,7 @@ fn dispatch_update_progress(
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
-    shared: tauri::State<'_, Arc<Mutex<DesktopState>>>,
+    sidecar: tauri::State<'_, SidecarManager>,
     pending: tauri::State<'_, PendingUpdateState>,
     on_event: Channel<UpdateProgressEvent>,
 ) -> Result<(), String> {
@@ -1761,9 +1934,13 @@ async fn install_update(
             let endpoint_str = updater_endpoint_url(github_repo_slug());
             let endpoint_url = Url::parse(&endpoint_str)
                 .map_err(|e| format!("Invalid updater endpoint URL: {}", e))?;
+            let before_exit_sidecar = sidecar.inner().clone();
             let updater = app
                 .updater_builder()
                 .pubkey(pubkey)
+                .on_before_exit(move || {
+                    terminate_sidecar_sync(&before_exit_sidecar);
+                })
                 .endpoints(vec![endpoint_url])
                 .map_err(|e| format!("Failed to configure updater: {}", e))?
                 .build()
@@ -1789,8 +1966,11 @@ async fn install_update(
     let tracker_cb = Arc::clone(&tracker);
     let tracker_fin = Arc::clone(&tracker);
 
-    update
-        .download_and_install(
+    // Two-step update: download & verify signature first while the app is healthy, then terminate
+    // the entire sidecar process tree BEFORE invoking update.install() (which calls process::exit(0)
+    // immediately on Windows after launching the installer).
+    let bytes = update
+        .download(
             move |chunk_len, content_len| {
                 let maybe_ev = tracker_cb
                     .lock()
@@ -1814,9 +1994,14 @@ async fn install_update(
             },
         )
         .await
-        .map_err(|e| format!("Failed to download and install update: {}", e))?;
+        .map_err(|e| format!("Failed to download update: {}", e))?;
 
-    kill_sidecar_async(&app, shared.inner()).await;
+    kill_sidecar_async(sidecar.inner()).await;
+
+    update
+        .install(bytes)
+        .map_err(|e| format!("Failed to install update: {}", e))?;
+
     app.restart();
 }
 
@@ -1890,22 +2075,28 @@ pub fn run() {
         .expect("failed to build HTTP client");
 
     let shared_setup = Arc::clone(&shared);
-    let shared_exit = Arc::clone(&shared);
+    let sidecar_manager = SidecarManager::new();
+    let sidecar_setup = sidecar_manager.clone();
+    let sidecar_exit = sidecar_manager.clone();
     let client_setup = http_client.clone();
 
     #[cfg(desktop)]
     let mut builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
         |app, _args, _cwd| {
-            if let (Some(handles), Some(state)) = (
-                app.try_state::<TrayHandles>(),
-                app.try_state::<Arc<Mutex<DesktopState>>>(),
-            ) {
-                show_main_window(app, &state, &handles, None);
-            } else if let Some(window) = app.get_webview_window(MAIN_LABEL) {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            // Dispatch window & tray actions onto the UI main thread to prevent cross-thread deadlocks.
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let (Some(handles), Some(state)) = (
+                    app_handle.try_state::<TrayHandles>(),
+                    app_handle.try_state::<Arc<Mutex<DesktopState>>>(),
+                ) {
+                    show_main_window(&app_handle, &state, &handles, None);
+                } else if let Some(window) = app_handle.get_webview_window(MAIN_LABEL) {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            });
         },
     ));
     #[cfg(not(desktop))]
@@ -1930,7 +2121,7 @@ pub fn run() {
 
     let app = builder
         .manage(http_client)
-        .manage(SidecarHandle(AsyncMutex::new(None)))
+        .manage(sidecar_manager)
         .manage(PendingUpdateState(AsyncMutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             open_main_window,
@@ -2022,8 +2213,9 @@ pub fn run() {
                 quit_item,
                 tray: tray.clone(),
             };
-            if let Ok(guard) = shared_setup.lock() {
-                handles.sync_from_state(&guard);
+            let init_snap = shared_setup.lock().ok().map(|guard| guard.tray_snapshot());
+            if let Some(snap) = init_snap {
+                handles.apply_snapshot(&snap);
             }
 
             app.manage(handles.clone());
@@ -2031,6 +2223,7 @@ pub fn run() {
 
             // Wire right-click menu actions.
             let menu_shared = Arc::clone(&shared_setup);
+            let menu_sidecar = sidecar_setup.clone();
             let menu_handles = handles.clone();
             let menu_client = client_setup.clone();
             app.on_menu_event(move |app, event| match event.id().as_ref() {
@@ -2066,9 +2259,12 @@ pub fn run() {
                         app.autolaunch().disable()
                     };
                     let actual = app.autolaunch().is_enabled().unwrap_or(target);
-                    if let Ok(mut guard) = menu_shared.lock() {
+                    let tray_snap = menu_shared.lock().ok().map(|mut guard| {
                         guard.autostart_enabled = actual;
-                        menu_handles.sync_from_state(&guard);
+                        guard.tray_snapshot()
+                    });
+                    if let Some(snap) = tray_snap {
+                        menu_handles.apply_snapshot(&snap);
                     }
                 }
                 MENU_UPDATE_ID => {
@@ -2081,9 +2277,9 @@ pub fn run() {
                 }
                 MENU_QUIT_ID => {
                     let app_clone = app.clone();
-                    let shared_clone = Arc::clone(&menu_shared);
+                    let sidecar_clone = menu_sidecar.clone();
                     tauri::async_runtime::spawn(async move {
-                        kill_sidecar_async(&app_clone, &shared_clone).await;
+                        kill_sidecar_async(&sidecar_clone).await;
                         app_clone.exit(0);
                     });
                 }
@@ -2138,11 +2334,16 @@ pub fn run() {
                         hide_to_tray(&win_app);
                     }
                     WindowEvent::Focused(true) => {
-                        if let Ok(mut guard) = focus_shared.lock() {
+                        let tray_snap = focus_shared.lock().ok().and_then(|mut guard| {
                             if guard.unread_count > 0 {
                                 guard.unread_count = 0;
-                                focus_handles.sync_from_state(&guard);
+                                Some(guard.tray_snapshot())
+                            } else {
+                                None
                             }
+                        });
+                        if let Some(snap) = tray_snap {
+                            focus_handles.apply_snapshot(&snap);
                         }
                     }
                     _ => {}
@@ -2156,6 +2357,7 @@ pub fn run() {
 
             let ready_app = app_handle.clone();
             let ready_shared = Arc::clone(&shared_setup);
+            let ready_sidecar = sidecar_setup;
             let ready_handles = handles.clone();
             let ready_client = client_setup.clone();
             let ready_token = token.clone();
@@ -2165,6 +2367,7 @@ pub fn run() {
                 data_dir_str,
                 ready_app,
                 ready_shared,
+                ready_sidecar,
                 ready_handles,
                 ready_client,
                 ready_token,
@@ -2177,7 +2380,7 @@ pub fn run() {
 
     app.run(move |app_handle, event| match event {
         RunEvent::Exit => {
-            terminate_sidecar_sync(&shared_exit);
+            terminate_sidecar_sync(&sidecar_exit);
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
@@ -2788,6 +2991,28 @@ mod tests {
                 "child worker PID {} must not survive sync process-group termination",
                 child_pid2
             );
+
+            // 3) Defensive PGID <= 1 rejection so kill(-1, ...) can never be issued.
+            assert!(!signal_unix_process_group(0, 0));
+            assert!(!signal_unix_process_group(1, 0));
+            assert!(!unix_process_group_alive(0));
+            assert!(!unix_process_group_alive(1));
         });
+    }
+
+    #[test]
+    fn sidecar_manager_take_is_single_owner_and_idempotent() {
+        let mgr = SidecarManager::new();
+        assert!(mgr.take().is_none());
+        mgr.publish(ManagedSidecar {
+            pid: 4242,
+            child: None,
+            _stdin_pipe: None,
+            #[cfg(windows)]
+            job: None,
+        });
+        let first = mgr.take();
+        assert_eq!(first.as_ref().map(|s| s.pid), Some(4242));
+        assert!(mgr.take().is_none());
     }
 }
