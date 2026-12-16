@@ -229,6 +229,8 @@ def backfill_all_score_history_timestamps(db) -> int:
             snapshot = json.loads(snap_row[0])
         except (TypeError, ValueError):
             continue
+        from .feishu_worker import hydrate_snapshot_timestamps
+        snapshot = hydrate_snapshot_timestamps(db, pid, snapshot)
         total += backfill_score_history_timestamps(db, pid, snapshot)
     return total
 
@@ -542,7 +544,9 @@ def load_score_history(
         })
 
     if snapshot and any(item["time_source"] != "openreview" for item in result):
-        updates = _compute_backfill_updates(result, snapshot)
+        from .feishu_worker import hydrate_snapshot_timestamps
+        hydrated_snapshot = hydrate_snapshot_timestamps(db, pid, snapshot)
+        updates = _compute_backfill_updates(result, hydrated_snapshot)
         if updates:
             for item in result:
                 patched = updates.get(item["id"])

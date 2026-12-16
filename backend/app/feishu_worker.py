@@ -6,6 +6,7 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -15,13 +16,25 @@ import time
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
-from .feishu_cards import baseline_card, decode_card, encode_card, test_card, update_cards
+from .feishu_cards import (
+    EXTRA_TIMESTAMP_KEYS,
+    VOLATILE_TIMESTAMP_KEYS,
+    baseline_card,
+    decode_card,
+    encode_card,
+    notes_semantically_equal,
+    snapshots_semantically_equal,
+    test_card,
+    update_cards,
+)
 from .i18n import all_localized_values, load_runtime_locale, normalize_locale, notification_copy
 from .platform_compat import (
     adjust_schedules_after_wake,
     alarm_guard,
     detect_sleep_wake,
     install_signal_handlers,
+    is_parent_alive,
+    try_acquire_singleton_lock,
 )
 
 log = logging.getLogger("monitor")
@@ -42,7 +55,8 @@ def paper_id(value):
     return value
 
 
-_BACKFILL_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "tmdate"))
+_BACKFILL_TIMESTAMP_KEYS = VOLATILE_TIMESTAMP_KEYS
+_OUTBOX_CLAIM_LEASE_SECONDS = 60.0
 
 
 def normalize(note):
@@ -65,24 +79,168 @@ def _serialize_note(note):
     return normalize(raw)
 
 
+def _clean_timestamp_ms(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return int(value)
+
+
+def strip_extra_timestamps(snapshot):
+    """Strip cdate/tcdate/tmdate so snapshots.body stays byte-compatible with v0.1.0-v0.1.3."""
+    if not isinstance(snapshot, dict):
+        return snapshot
+    return {
+        nid: ({k: v for k, v in note.items() if k not in EXTRA_TIMESTAMP_KEYS} if isinstance(note, dict) else note)
+        for nid, note in snapshot.items()
+    }
+
+
+def extract_note_timestamps(snapshot):
+    """Extract validated (cdate, tcdate, mdate, tmdate) tuples for notes in a snapshot."""
+    if not isinstance(snapshot, dict):
+        return {}
+    result = {}
+    for nid, note in snapshot.items():
+        if not isinstance(note, dict):
+            continue
+        vals = (
+            _clean_timestamp_ms(note.get("cdate")),
+            _clean_timestamp_ms(note.get("tcdate")),
+            _clean_timestamp_ms(note.get("mdate")),
+            _clean_timestamp_ms(note.get("tmdate")),
+        )
+        if any(v is not None for v in vals):
+            result[nid] = vals
+    return result
+
+
+def save_note_timestamps(db, pid, snapshot):
+    """Persist per-note OpenReview timestamps in note_timestamps (caller owns transaction)."""
+    if db is None or not isinstance(snapshot, dict):
+        return 0
+    try:
+        existing = {
+            row[0]: (row[1], row[2], row[3], row[4])
+            for row in db.execute(
+                "SELECT note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps WHERE paper=?",
+                (pid,),
+            ).fetchall()
+        }
+    except sqlite3.OperationalError:
+        return 0
+
+    incoming = extract_note_timestamps(snapshot)
+    writes = 0
+    for nid, vals in incoming.items():
+        prev = existing.get(nid)
+        merged = tuple(
+            inc if inc is not None else old
+            for inc, old in zip(vals, prev or (None, None, None, None))
+        )
+        if prev != merged:
+            db.execute(
+                """INSERT INTO note_timestamps(paper, note_id, cdate, tcdate, mdate, tmdate)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(paper, note_id) DO UPDATE SET
+                       cdate=excluded.cdate,
+                       tcdate=excluded.tcdate,
+                       mdate=excluded.mdate,
+                       tmdate=excluded.tmdate""",
+                (pid, nid, *merged),
+            )
+            writes += 1
+
+    stale = set(existing) - set(snapshot)
+    for nid in stale:
+        db.execute("DELETE FROM note_timestamps WHERE paper=? AND note_id=?", (pid, nid))
+        writes += 1
+    return writes
+
+
+def load_note_timestamps(db, pid):
+    """Load persisted OpenReview timestamps for a paper; degrades cleanly if table absent."""
+    if db is None:
+        return {}
+    try:
+        rows = db.execute(
+            "SELECT note_id, cdate, tcdate, mdate, tmdate FROM note_timestamps WHERE paper=?",
+            (pid,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    result = {}
+    for nid, cdate, tcdate, mdate, tmdate in rows:
+        entry = {}
+        for key, val in (("cdate", cdate), ("tcdate", tcdate), ("mdate", mdate), ("tmdate", tmdate)):
+            cleaned = _clean_timestamp_ms(val)
+            if cleaned is not None:
+                entry[key] = cleaned
+        if entry:
+            result[nid] = entry
+    return result
+
+
+def hydrate_snapshot_timestamps(db, pid, snapshot):
+    """Merge persisted note_timestamps into a snapshot copy for display and score history."""
+    if db is None or not isinstance(snapshot, dict) or not snapshot:
+        return snapshot
+    ts_map = load_note_timestamps(db, pid)
+    if not ts_map:
+        return snapshot
+    hydrated = {}
+    for nid, note in snapshot.items():
+        if isinstance(note, dict) and nid in ts_map:
+            merged = dict(note)
+            for key, val in ts_map[nid].items():
+                if _clean_timestamp_ms(merged.get(key)) is None:
+                    merged[key] = val
+            hydrated[nid] = merged
+        else:
+            hydrated[nid] = note
+    return hydrated
+
+
+def migrate_snapshot_timestamps(db):
+    """Idempotently extract v0.1.4 snapshot timestamps to note_timestamps and normalize snapshots.body."""
+    try:
+        rows = db.execute("SELECT paper, body FROM snapshots").fetchall()
+    except sqlite3.OperationalError:
+        return 0
+    migrated = 0
+    updates = []
+    for pid, raw_body in rows:
+        try:
+            snap = json.loads(raw_body)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(snap, dict):
+            continue
+        has_extra = any(
+            isinstance(note, dict) and any(k in note for k in EXTRA_TIMESTAMP_KEYS)
+            for note in snap.values()
+        )
+        if has_extra:
+            updates.append((pid, snap))
+    if not updates:
+        return 0
+    with db:
+        for pid, snap in updates:
+            save_note_timestamps(db, pid, snap)
+            db.execute("UPDATE snapshots SET body=? WHERE paper=?", (canonical(strip_extra_timestamps(snap)), pid))
+            migrated += 1
+    return migrated
+
+
 def notes_equal_ignoring_timestamp_backfill(old, new):
-    """Return True if two note dicts are identical or differ only by newly backfilled timestamp keys."""
-    if old == new:
-        return True
-    if not isinstance(old, dict) or not isinstance(new, dict):
-        return False
-    extra_keys = set(new) - set(old)
-    if not extra_keys or not extra_keys.issubset(_BACKFILL_TIMESTAMP_KEYS):
-        return False
-    return set(old).issubset(set(new)) and all(new.get(k) == v for k, v in old.items())
+    """Backward-compatible alias for semantic note equality ignoring volatile timestamps."""
+    return notes_semantically_equal(old, new)
 
 
 def _is_timestamp_metadata_backfill_only(before, after):
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        return False
-    if set(before) != set(after):
-        return False
-    return all(notes_equal_ignoring_timestamp_backfill(before[nid], after[nid]) for nid in after)
+    """Backward-compatible alias for semantic snapshot equality ignoring volatile timestamps."""
+    return snapshots_semantically_equal(before, after)
 
 
 def fetch_snapshot(pid, with_context=False, *, credentials=None, allow_login=True):
@@ -199,6 +357,15 @@ def connect(path):
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript("""
         CREATE TABLE IF NOT EXISTS snapshots (paper TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS note_timestamps (
+            paper TEXT NOT NULL,
+            note_id TEXT NOT NULL,
+            cdate INTEGER,
+            tcdate INTEGER,
+            mdate INTEGER,
+            tmdate INTEGER,
+            PRIMARY KEY (paper, note_id)
+        );
         CREATE TABLE IF NOT EXISTS outbox (
             id INTEGER PRIMARY KEY, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
             next_try REAL NOT NULL DEFAULT 0, channel_id TEXT NOT NULL DEFAULT '',
@@ -213,6 +380,7 @@ def connect(path):
         );
     """)
     _ensure_outbox_columns(db)
+    migrate_snapshot_timestamps(db)
     from .paper_progress import initialize
     initialize(db)
     from .check_diagnostics import initialize as initialize_diagnostics
@@ -364,16 +532,18 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
                                      for k, n in snapshot.items()):
         raise ValueError("Incomplete or invalid snapshot")
     row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
-    body = canonical(snapshot)
+    stored_snapshot = strip_extra_timestamps(snapshot)
+    body = canonical(stored_snapshot)
     silent_flag = has_silent_resync(db, pid)
     previous_snapshot = json.loads(row[0]) if row else None
     if silent or silent_flag:
-        changed = row is None or row[0] != body
+        changed = row is None or not snapshots_semantically_equal(previous_snapshot, snapshot)
         schemas, venue_prefs = _score_context(db, pid, snapshot) if changed else (None, None)
         with db:
             from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
             if changed:
                 record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
+            save_note_timestamps(db, pid, snapshot)
             backfill_score_history_timestamps(db, pid, snapshot)
             db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (pid, body))
             db.execute("DELETE FROM resync_flags WHERE paper=?", (pid,))
@@ -381,13 +551,15 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
     if row and row[0] == body:
         with db:
             from .score_history import backfill_score_history_timestamps
+            save_note_timestamps(db, pid, snapshot)
             backfill_score_history_timestamps(db, pid, snapshot)
         return {"changed": False, "notified": False, "silent_resync": False}
-    if previous_snapshot is not None and _is_timestamp_metadata_backfill_only(previous_snapshot, snapshot):
-        # Upgrading pre-existing snapshots to include cdate/tcdate/tmdate should silently
-        # persist the richer timestamps and backfill legacy score_history rows without spamming alerts.
+    if previous_snapshot is not None and snapshots_semantically_equal(previous_snapshot, snapshot):
+        # Timestamp-only drift (e.g. OpenReview tmdate/cdate/mdate update or legacy v0.1.4 snapshot)
+        # silently refreshes note_timestamps, byte-compatible snapshots.body, and score_history without alerts.
         with db:
             from .score_history import backfill_score_history_timestamps
+            save_note_timestamps(db, pid, snapshot)
             backfill_score_history_timestamps(db, pid, snapshot)
             db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (pid, body))
         return {"changed": False, "notified": False, "silent_resync": False}
@@ -400,6 +572,7 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
             cards = [baseline_card(pid, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)]
         from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
         record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
+        save_note_timestamps(db, pid, snapshot)
         backfill_score_history_timestamps(db, pid, snapshot)
         # Commit snapshot and notification together. Failed sends remain in outbox.
         encoded = [encode_card(c, lang=eff_lang) for c in cards]
@@ -481,6 +654,17 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True):
         raise
 
 
+def _claim_outbox_row(db, oid, now, *, lease_seconds=_OUTBOX_CLAIM_LEASE_SECONDS):
+    """Atomically claim a due outbox row before external delivery to prevent duplicate sends."""
+    lease_until = float(now) + float(lease_seconds)
+    with db:
+        cur = db.execute(
+            "UPDATE outbox SET next_try=? WHERE id=? AND next_try<=?",
+            (lease_until, oid, float(now)),
+        )
+        return cur.rowcount == 1
+
+
 def _deliver_single_channel(db, channel_id, send_fn, now, realtime):
     from .milestone_reminders import expire_before_send, mark_sent
     rows = db.execute(
@@ -497,6 +681,8 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime):
             continue
         if next_try > now:
             break
+        if not _claim_outbox_row(db, oid, now):
+            continue
         try:
             send_fn(body)
         except Exception:
@@ -570,13 +756,40 @@ def deliver(db, sender=None, now=None, channels=None):
         )
 
 
-def notification_loop(path):
+def worker_lock_path(state_db_path) -> Path:
+    return Path(state_db_path).expanduser().resolve().parent / "worker.lock"
+
+
+def _expected_parent_pid() -> int | None:
+    raw = os.getenv("MONITOR_PARENT_PID", "").strip()
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+        return pid if pid > 0 else None
+    except ValueError:
+        return None
+
+
+def _check_parent_alive(expected_ppid: int | None) -> bool:
+    if expected_ppid is None:
+        return True
+    if not is_parent_alive(expected_ppid):
+        log.warning("Parent supervisor process %s exited; stopping worker cleanly", expected_ppid)
+        stop.set()
+        return False
+    return True
+
+
+def notification_loop(path, expected_ppid=None):
     """Use a separate connection so slow source reads cannot block scheduled reminders."""
     from .milestone_reminders import tick, read_runtime
     from .notifiers import has_enabled_channels
     db = connect(path)
     try:
         while not stop.is_set():
+            if not _check_parent_alive(expected_ppid):
+                break
             notification_ready.clear()
             try:
                 runtime = read_runtime()
@@ -662,204 +875,216 @@ def main():
     if bool(os.getenv("OPENREVIEW_USERNAME")) != bool(os.getenv("OPENREVIEW_PASSWORD")):
         raise ValueError("Set both OPENREVIEW_USERNAME and OPENREVIEW_PASSWORD")
     interval = max(60, int(os.getenv("POLL_INTERVAL_SECONDS", "300")))
-    db = connect(os.getenv("STATE_DB", "/data/monitor.sqlite3"))
-    # A hung SDK call exits the process on POSIX, allowing the supervisor to recover it.
-    def deadline(signum, frame):
-        os._exit(1)
-    install_signal_handlers(lambda *_: stop.set(), on_alarm=deadline)
-    due = 0
-    last_wall = time.time()
-    last_mono = time.monotonic()
-    failures = {pid: count for pid,count in db.execute('SELECT paper,failures FROM checks') if count}
-    next_checks = {}
-    from .account_failover import (
-        attempt_account_failover,
-        clear_failover_cooldown,
-        is_failover_eligible_error,
-    )
-    from .check_diagnostics import details, record, resolved, retry_delay
-    from .monitor_accounts import account_key_for_paper
-    dispatcher = threading.Thread(target=notification_loop,
-                                  args=(os.getenv("STATE_DB", "/data/monitor.sqlite3"),), daemon=True)
-    dispatcher.start()
+    state_db = os.getenv("STATE_DB", "/data/monitor.sqlite3")
+    expected_ppid = _expected_parent_pid()
+    lock_file = worker_lock_path(state_db)
+    worker_lock = try_acquire_singleton_lock(lock_file)
+    if worker_lock is None:
+        log.warning("Another monitor worker is already active for %s; exiting cleanly", lock_file)
+        return
     try:
-        while not stop.is_set():
-            now_wall = time.time()
-            now_mono = time.monotonic()
-            wake_jump = detect_sleep_wake(last_wall, now_wall, last_mono, now_mono, interval)
-            if wake_jump > 0:
-                log.info("Detected sleep/wake time jump (%.0fs); scheduling immediate catch-up check", wake_jump)
-                adjust_schedules_after_wake(next_checks, now_wall - last_wall, now_mono - last_mono)
-                due = now_mono
-            last_wall, last_mono = now_wall, now_mono
-            if time.monotonic() >= due:
-                blocked_accounts = {}
-                for pid in ids:
-                    if stop.is_set():
-                        break
-                    if time.monotonic() < next_checks.get(pid,0):
-                        continue
-                    acct_key = account_key_for_paper(pid)
-                    if acct_key and acct_key in blocked_accounts:
-                        info = blocked_accounts[acct_key]
-                        if info["category"] == "mfa_required" and _supports_credential_fetch():
-                            context = None
-                            switched = False
-                            with alarm_guard(120):
-                                try:
-                                    failover_result = attempt_account_failover(
-                                        db,
-                                        pid,
-                                        info["error"],
-                                        fetcher=_fetch_for_failover,
-                                        now=time.time(),
-                                    )
-                                    if failover_result is not None:
-                                        snapshot = failover_result["snapshot"]
-                                        client = failover_result["client"]
-                                        root = failover_result["root"]
-                                        observe(db, pid, snapshot)
-                                        now_ok = time.time()
-                                        with db:
-                                            db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, now_ok))
-                                            resolved(db, pid, now_ok)
-                                            clear_failover_cooldown(db, pid)
-                                        failures.pop(pid, None)
-                                        next_checks[pid] = time.monotonic() + interval
-                                        fo = failover_result["failover"]
-                                        log.info(
-                                            "Auto-switched paper %s account from %s to %s (%s)",
-                                            pid, fo["from_label"], fo["to_label"], fo["reason"],
+        db = connect(state_db)
+        # A hung SDK call exits the process on POSIX, allowing the supervisor to recover it.
+        def deadline(signum, frame):
+            os._exit(1)
+        install_signal_handlers(lambda *_: stop.set(), on_alarm=deadline)
+        due = 0
+        last_wall = time.time()
+        last_mono = time.monotonic()
+        failures = {pid: count for pid,count in db.execute('SELECT paper,failures FROM checks') if count}
+        next_checks = {}
+        from .account_failover import (
+            attempt_account_failover,
+            clear_failover_cooldown,
+            is_failover_eligible_error,
+        )
+        from .check_diagnostics import details, record, resolved, retry_delay
+        from .monitor_accounts import account_key_for_paper
+        dispatcher = threading.Thread(target=notification_loop,
+                                      args=(state_db, expected_ppid), daemon=True)
+        dispatcher.start()
+        try:
+            while not stop.is_set():
+                if not _check_parent_alive(expected_ppid):
+                    break
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                wake_jump = detect_sleep_wake(last_wall, now_wall, last_mono, now_mono, interval)
+                if wake_jump > 0:
+                    log.info("Detected sleep/wake time jump (%.0fs); scheduling immediate catch-up check", wake_jump)
+                    adjust_schedules_after_wake(next_checks, now_wall - last_wall, now_mono - last_mono)
+                    due = now_mono
+                last_wall, last_mono = now_wall, now_mono
+                if time.monotonic() >= due:
+                    blocked_accounts = {}
+                    for pid in ids:
+                        if stop.is_set() or not _check_parent_alive(expected_ppid):
+                            break
+                        if time.monotonic() < next_checks.get(pid,0):
+                            continue
+                        acct_key = account_key_for_paper(pid)
+                        if acct_key and acct_key in blocked_accounts:
+                            info = blocked_accounts[acct_key]
+                            if info["category"] == "mfa_required" and _supports_credential_fetch():
+                                context = None
+                                switched = False
+                                with alarm_guard(120):
+                                    try:
+                                        failover_result = attempt_account_failover(
+                                            db,
+                                            pid,
+                                            info["error"],
+                                            fetcher=_fetch_for_failover,
+                                            now=time.time(),
                                         )
-                                        context = (client, root)
-                                        switched = True
-                                except Exception as exc:
-                                    log.warning(
-                                        "Failover attempt aborted for %s while primary account blocked: %s",
-                                        pid, type(exc).__name__,
-                                    )
-                            if switched:
-                                if context and not stop.is_set():
-                                    with alarm_guard(45):
-                                        try:
-                                            from .paper_progress import refresh_progress
-                                            refresh_progress(db, pid, *context)
-                                        except Exception:
-                                            log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
-                                stop.wait(1)
-                                continue
-                        next_checks[pid] = time.monotonic() + info["delay"]
-                        log.info("Skipping paper %s in current round; shared account blocked (%s)", pid, info["category"])
-                        continue
-                    context = None
-                    with alarm_guard(120):
-                        try:
-                            failover_result = None
+                                        if failover_result is not None:
+                                            snapshot = failover_result["snapshot"]
+                                            client = failover_result["client"]
+                                            root = failover_result["root"]
+                                            observe(db, pid, snapshot)
+                                            now_ok = time.time()
+                                            with db:
+                                                db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, now_ok))
+                                                resolved(db, pid, now_ok)
+                                                clear_failover_cooldown(db, pid)
+                                            failures.pop(pid, None)
+                                            next_checks[pid] = time.monotonic() + interval
+                                            fo = failover_result["failover"]
+                                            log.info(
+                                                "Auto-switched paper %s account from %s to %s (%s)",
+                                                pid, fo["from_label"], fo["to_label"], fo["reason"],
+                                            )
+                                            context = (client, root)
+                                            switched = True
+                                    except Exception as exc:
+                                        log.warning(
+                                            "Failover attempt aborted for %s while primary account blocked: %s",
+                                            pid, type(exc).__name__,
+                                        )
+                                if switched:
+                                    if context and not stop.is_set():
+                                        with alarm_guard(45):
+                                            try:
+                                                from .paper_progress import refresh_progress
+                                                refresh_progress(db, pid, *context)
+                                            except Exception:
+                                                log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
+                                    stop.wait(1)
+                                    continue
+                            next_checks[pid] = time.monotonic() + info["delay"]
+                            log.info("Skipping paper %s in current round; shared account blocked (%s)", pid, info["category"])
+                            continue
+                        context = None
+                        with alarm_guard(120):
                             try:
-                                snapshot, client, root = fetch_snapshot(pid, with_context=True)
-                            except Exception as primary_exc:
-                                primary_error = details(primary_exc)
-                                if acct_key and (
-                                    primary_error["category"] == "mfa_required"
-                                    or (primary_error["category"] == "rate_limit" and primary_error.get("endpoint") == "/login")
-                                ):
-                                    primary_delay = retry_delay(primary_error, failures.get(pid, 0) + 1, interval)
-                                    blocked_accounts[acct_key] = {
-                                        "category": primary_error["category"],
-                                        "delay": primary_delay,
-                                        "error": primary_error,
-                                    }
-                                if is_failover_eligible_error(primary_error) and _supports_credential_fetch():
-                                    failover_result = attempt_account_failover(
-                                        db,
-                                        pid,
-                                        primary_error,
-                                        fetcher=_fetch_for_failover,
-                                        now=time.time(),
-                                    )
-                                if failover_result is None:
-                                    raise
-                                snapshot = failover_result["snapshot"]
-                                client = failover_result["client"]
-                                root = failover_result["root"]
-                            observe(db, pid, snapshot)
-                            now_ok = time.time()
-                            with db:
-                                db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, now_ok))
-                                resolved(db, pid, now_ok)
-                                clear_failover_cooldown(db, pid)
-                            failures.pop(pid, None)
-                            next_checks[pid] = time.monotonic() + interval
-                            if failover_result is not None:
-                                fo = failover_result["failover"]
-                                log.info(
-                                    "Auto-switched paper %s account from %s to %s (%s)",
-                                    pid, fo["from_label"], fo["to_label"], fo["reason"],
-                                )
-                            else:
-                                log.info("Checked paper %s", pid)
-                            context = (client, root)
-                        except Exception as exc:
-                            error = details(exc)
-                            failures[pid] = failures.get(pid, 0) + 1
-                            with db:
-                                db.execute("INSERT INTO checks(paper, failures) VALUES (?, ?) ON CONFLICT(paper) "
-                                           "DO UPDATE SET failures=excluded.failures", (pid, failures[pid]))
-                                record(db,pid,error,time.time())
-                            delay=retry_delay(error,failures[pid],interval)
-                            next_checks[pid]=time.monotonic()+delay
-                            if acct_key and (
-                                error["category"] == "mfa_required"
-                                or (error["category"] == "rate_limit" and error.get("endpoint") == "/login")
-                            ):
-                                blocked_accounts[acct_key] = {
-                                    "category": error["category"],
-                                    "delay": delay,
-                                    "error": error,
-                                }
-                            log.warning("OpenReview check failed for %s (attempt %s): %s; endpoint=%s HTTP=%s retry_in=%ss",
-                                        pid,failures[pid],error['summary'],error['endpoint'],error['http_status'] or 'unknown',delay)
-                            if failures[pid] in {3, 12, 48}:
-                                alert_t = notification_copy(load_runtime_locale())
-                                tail = (
-                                    alert_t["worker_alert_mfa_tail"]
-                                    if error["category"] == "mfa_required"
-                                    else alert_t["worker_alert_retry_tail"]
-                                )
-                                alert_text = (
-                                    f"{alert_t['worker_alert_header']}\n"
-                                    f"{alert_t['worker_alert_paper'].format(pid=pid)}\n"
-                                    f"{alert_t['worker_alert_detail'].format(failures=failures[pid], summary=error['summary'], endpoint=error['endpoint'], status=error['http_status'] or alert_t['worker_alert_unknown'])}"
-                                    f"{tail}"
-                                )
+                                failover_result = None
+                                try:
+                                    snapshot, client, root = fetch_snapshot(pid, with_context=True)
+                                except Exception as primary_exc:
+                                    primary_error = details(primary_exc)
+                                    if acct_key and (
+                                        primary_error["category"] == "mfa_required"
+                                        or (primary_error["category"] == "rate_limit" and primary_error.get("endpoint") == "/login")
+                                    ):
+                                        primary_delay = retry_delay(primary_error, failures.get(pid, 0) + 1, interval)
+                                        blocked_accounts[acct_key] = {
+                                            "category": primary_error["category"],
+                                            "delay": primary_delay,
+                                            "error": primary_error,
+                                        }
+                                    if is_failover_eligible_error(primary_error) and _supports_credential_fetch():
+                                        failover_result = attempt_account_failover(
+                                            db,
+                                            pid,
+                                            primary_error,
+                                            fetcher=_fetch_for_failover,
+                                            now=time.time(),
+                                        )
+                                    if failover_result is None:
+                                        raise
+                                    snapshot = failover_result["snapshot"]
+                                    client = failover_result["client"]
+                                    root = failover_result["root"]
+                                observe(db, pid, snapshot)
+                                now_ok = time.time()
                                 with db:
-                                    enqueue_messages(
-                                        db,
-                                        [alert_text],
-                                        desktop_paper_id=pid,
-                                        desktop_kind="mfa_required" if error["category"] == "mfa_required" else "check_error",
-                                        desktop_route="/settings" if error["category"] == "mfa_required" else f"/papers/{pid}",
+                                    db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (pid, now_ok))
+                                    resolved(db, pid, now_ok)
+                                    clear_failover_cooldown(db, pid)
+                                failures.pop(pid, None)
+                                next_checks[pid] = time.monotonic() + interval
+                                if failover_result is not None:
+                                    fo = failover_result["failover"]
+                                    log.info(
+                                        "Auto-switched paper %s account from %s to %s (%s)",
+                                        pid, fo["from_label"], fo["to_label"], fo["reason"],
                                     )
-                                notification_ready.set()
-                    if context and not stop.is_set():
-                        # Save paper changes first. Optional calendar access has its own
-                        # deadline and cooldown, so a slow source cannot lose a review alert.
-                        with alarm_guard(45):
-                            try:
-                                from .paper_progress import refresh_progress
-                                refresh_progress(db, pid, *context)
-                            except Exception:
-                                log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
-                    stop.wait(1)
-                due = min(next_checks.values(),default=time.monotonic()+interval)
-                last_wall, last_mono = time.time(), time.monotonic()
-            with db:
-                db.execute("INSERT OR REPLACE INTO meta VALUES ('heartbeat', ?)", (time.time(),))
-            stop.wait(10)
+                                else:
+                                    log.info("Checked paper %s", pid)
+                                context = (client, root)
+                            except Exception as exc:
+                                error = details(exc)
+                                failures[pid] = failures.get(pid, 0) + 1
+                                with db:
+                                    db.execute("INSERT INTO checks(paper, failures) VALUES (?, ?) ON CONFLICT(paper) "
+                                               "DO UPDATE SET failures=excluded.failures", (pid, failures[pid]))
+                                    record(db,pid,error,time.time())
+                                delay=retry_delay(error,failures[pid],interval)
+                                next_checks[pid]=time.monotonic()+delay
+                                if acct_key and (
+                                    error["category"] == "mfa_required"
+                                    or (error["category"] == "rate_limit" and error.get("endpoint") == "/login")
+                                ):
+                                    blocked_accounts[acct_key] = {
+                                        "category": error["category"],
+                                        "delay": delay,
+                                        "error": error,
+                                    }
+                                log.warning("OpenReview check failed for %s (attempt %s): %s; endpoint=%s HTTP=%s retry_in=%ss",
+                                            pid,failures[pid],error['summary'],error['endpoint'],error['http_status'] or 'unknown',delay)
+                                if failures[pid] in {3, 12, 48}:
+                                    alert_t = notification_copy(load_runtime_locale())
+                                    tail = (
+                                        alert_t["worker_alert_mfa_tail"]
+                                        if error["category"] == "mfa_required"
+                                        else alert_t["worker_alert_retry_tail"]
+                                    )
+                                    alert_text = (
+                                        f"{alert_t['worker_alert_header']}\n"
+                                        f"{alert_t['worker_alert_paper'].format(pid=pid)}\n"
+                                        f"{alert_t['worker_alert_detail'].format(failures=failures[pid], summary=error['summary'], endpoint=error['endpoint'], status=error['http_status'] or alert_t['worker_alert_unknown'])}"
+                                        f"{tail}"
+                                    )
+                                    with db:
+                                        enqueue_messages(
+                                            db,
+                                            [alert_text],
+                                            desktop_paper_id=pid,
+                                            desktop_kind="mfa_required" if error["category"] == "mfa_required" else "check_error",
+                                            desktop_route="/settings" if error["category"] == "mfa_required" else f"/papers/{pid}",
+                                        )
+                                    notification_ready.set()
+                        if context and not stop.is_set():
+                            # Save paper changes first. Optional calendar access has its own
+                            # deadline and cooldown, so a slow source cannot lose a review alert.
+                            with alarm_guard(45):
+                                try:
+                                    from .paper_progress import refresh_progress
+                                    refresh_progress(db, pid, *context)
+                                except Exception:
+                                    log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
+                        stop.wait(1)
+                    due = min(next_checks.values(),default=time.monotonic()+interval)
+                    last_wall, last_mono = time.time(), time.monotonic()
+                with db:
+                    db.execute("INSERT OR REPLACE INTO meta VALUES ('heartbeat', ?)", (time.time(),))
+                stop.wait(10)
+        finally:
+            notification_ready.set()
+            dispatcher.join(timeout=25)
+            db.close()
     finally:
-        notification_ready.set()
-        dispatcher.join(timeout=25)
-        db.close()
+        worker_lock.release()
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .feishu_worker import (
     clear_silent_resync,
     connect as connect_state_db,
+    hydrate_snapshot_timestamps,
     paper_id,
     pending_silent_resyncs,
     set_silent_resync,
@@ -86,6 +87,7 @@ from .i18n import (
     normalize_locale,
     validate_locale,
 )
+from .platform_compat import cleanup_legacy_orphan_workers
 from .runtime_exec import build_subcommand, resolve_static_monitor_dir
 from .totp import normalize_totp_secret
 from .version import APP_VERSION, check_latest_release, get_github_repo
@@ -273,8 +275,18 @@ class Supervisor:
             self.record(line.rstrip()[:1000])
 
     def start(self):
+        if is_desktop_mode() or getattr(sys, "frozen", False):
+            reaped = cleanup_legacy_orphan_workers(
+                target_data_dir=self.store.directory,
+                target_state_db=self.store.directory / "monitor.sqlite3",
+                exclude_pids=(self.process.pid,) if self.process and self.process.pid else (),
+            )
+            if reaped:
+                self.record(f"已清理 {len(reaped)} 个历史遗留后台监控进程。")
+        env = self.store.environment()
+        env["MONITOR_PARENT_PID"] = str(os.getpid())
         self.process = subprocess.Popen(
-            build_subcommand("worker", "app.feishu_worker"), env=self.store.environment(),
+            build_subcommand("worker", "app.feishu_worker"), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         threading.Thread(target=self.capture, args=(self.process,), daemon=True).start()
@@ -1043,6 +1055,8 @@ def create_app(directory=None, static_dir=None):
                 with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)) as db:
                     row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
                     snapshot = json.loads(row[0]) if row else {}
+                    if snapshot:
+                        snapshot = hydrate_snapshot_timestamps(db, pid, snapshot)
                     progress = load_progress(db, pid, snapshot, metadata)
                     v_id = canonical_venue(progress.get("venue_id") or metadata.get("venue_id"))
                     schemas = load_score_schemas(db, pid, v_id)
@@ -1686,6 +1700,7 @@ def create_app(directory=None, static_dir=None):
                     if payload.purge_snapshot:
                         with db:
                             db.execute("DELETE FROM snapshots WHERE paper=?", (pid,))
+                            db.execute("DELETE FROM note_timestamps WHERE paper=?", (pid,))
                             db.execute("DELETE FROM checks WHERE paper=?", (pid,))
                             db.execute("DELETE FROM check_errors WHERE paper=?", (pid,))
                             db.execute("DELETE FROM milestone_reminders WHERE paper=?", (pid,))
