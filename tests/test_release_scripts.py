@@ -56,7 +56,7 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         changelog_path = REPO_ROOT / "CHANGELOG.md"
         self.assertTrue(changelog_path.is_file(), "CHANGELOG.md must exist at repo root")
         text = changelog_path.read_text(encoding="utf-8")
-        for tag in ("v0.1.0", "v0.1.1", "v0.1.2", "v0.1.3"):
+        for tag in ("v0.1.0", "v0.1.1", "v0.1.2", "v0.1.3", "v0.1.4"):
             sec = extract_release_notes.extract_changelog_section(text, tag)
             self.assertIsNotNone(sec, f"CHANGELOG.md should document {tag}")
             self.assertGreater(len(sec), 20)
