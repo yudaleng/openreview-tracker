@@ -280,7 +280,7 @@ export const ko: LocaleDictionary = {
   'detail.exportFailed': '리버털 패키지 내보내기에 실패했습니다',
   'detail.scoreHistoryTitle': '점수 변동 이력',
   'detail.scoreHistoryCount': '변경 {updates}회 · 총 {total}건',
-  'detail.scoreHistoryInitialOnly': '초기 기록 {total}건',
+  'detail.scoreHistoryInitialOnly': '초기 평가 {total}건',
   'detail.scoreHistoryInitialBadge': '초기',
   'detail.scoreHistoryUpdatedBadge': '변경',
   'detail.scoreHistoryEmpty': '아직 기록된 점수 변동이 없습니다. 리뷰어가 점수를 수정하면 자동으로 기록됩니다.',

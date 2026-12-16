@@ -37,6 +37,7 @@ import {
   progressBasisLabel,
   scoreDimensionLabel,
 } from '../lib/labels';
+import { formatScoreDelta, groupScoreHistory } from '../lib/scoreHistory';
 import {
   countdown,
   dateLabel,
@@ -383,9 +384,14 @@ export function PaperDetailPage() {
 
   const scoreHistory = details?.score_history ?? [];
   const scoreTrajectories = details?.score_trajectories ?? {};
+  const scoreHistoryGroups = useMemo(() => groupScoreHistory(scoreHistory), [scoreHistory]);
   const scoreUpdatesCount = useMemo(
-    () => scoreHistory.filter((item) => item.change_type === 'updated').length,
-    [scoreHistory],
+    () => scoreHistoryGroups.filter((group) => group.change_type === 'updated').length,
+    [scoreHistoryGroups],
+  );
+  const threadReviewIds = useMemo(
+    () => new Set((details?.threads ?? []).map((th) => th.review_id)),
+    [details],
   );
 
   const jumpToThread = (reviewId: string) => {
@@ -1154,7 +1160,7 @@ export function PaperDetailPage() {
           )}
 
           {/* Collapsible Score History Timeline */}
-          {scoreHistory.length > 0 && (
+          {scoreHistoryGroups.length > 0 && (
             <div className="score-history-box">
               <button
                 type="button"
@@ -1172,55 +1178,127 @@ export function PaperDetailPage() {
                   <strong>{t('detail.scoreHistoryTitle')}</strong>
                   <span className="muted-meta tabular-nums">
                     {scoreUpdatesCount > 0
-                      ? t('detail.scoreHistoryCount', { updates: scoreUpdatesCount, total: scoreHistory.length })
-                      : t('detail.scoreHistoryInitialOnly', { total: scoreHistory.length })}
+                      ? t('detail.scoreHistoryCount', {
+                          updates: scoreUpdatesCount,
+                          total: scoreHistoryGroups.length,
+                        })
+                      : t('detail.scoreHistoryInitialOnly', { total: scoreHistoryGroups.length })}
                   </span>
                 </span>
               </button>
 
               {scoreHistoryOpen && (
                 <ol className="score-history-timeline collapse-panel-enter">
-                  {scoreHistory.map((item) => {
-                    const isUpdated = item.change_type === 'updated';
-                    const isUp = (item.delta ?? 0) > 0;
-                    const isDown = (item.delta ?? 0) < 0;
+                  {scoreHistoryGroups.map((group) => {
+                    const isUpdated = group.change_type === 'updated';
+                    const dotClass =
+                      group.dot_tone === 'up'
+                        ? 'is-up'
+                        : group.dot_tone === 'down'
+                          ? 'is-down'
+                          : group.dot_tone === 'updated'
+                            ? 'is-updated'
+                            : '';
+                    const badgeClass = isUpdated
+                      ? group.dot_tone === 'up'
+                        ? 'pill pill--xs pill--good'
+                        : group.dot_tone === 'down'
+                          ? 'pill pill--xs pill--danger'
+                          : 'pill pill--xs pill--info'
+                      : 'pill pill--xs';
+                    const canJump = threadReviewIds.has(group.review_id);
+
                     return (
-                      <li key={item.id} className="score-history-item">
-                        <span
-                          className={`score-history-dot ${
-                            isUpdated ? (isUp ? 'is-up' : isDown ? 'is-down' : 'is-updated') : ''
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <div className="score-history-body">
-                          <div className="score-history-row">
-                            <strong>{item.reviewer}</strong>
-                            <span className="pill pill--xs pill--muted">{item.label}</span>
-                            {isUpdated ? (
-                              <span className="score-history-change tabular-nums">
-                                <span>{item.old_numeric ?? item.old_raw}</span>
-                                <span> → </span>
-                                <strong>{item.new_numeric ?? item.new_raw}</strong>
-                                {item.delta !== null && item.delta !== 0 && (
-                                  <span
-                                    className={`score-delta-badge ${
-                                      isUp ? 'score-delta-badge--up' : 'score-delta-badge--down'
-                                    }`}
-                                  >
-                                    {isUp ? `↑ +${Math.abs(item.delta)}` : `↓ -${Math.abs(item.delta)}`}
-                                  </span>
-                                )}
+                      <li key={group.key} className="score-history-item">
+                        <span className={`score-history-dot ${dotClass}`} aria-hidden="true" />
+                        <div className="score-history-card">
+                          <div className="score-history-header">
+                            <div className="score-history-meta">
+                              {canJump ? (
+                                <button
+                                  type="button"
+                                  className="score-history-reviewer"
+                                  onClick={() => jumpToThread(group.review_id)}
+                                >
+                                  {group.reviewer}
+                                </button>
+                              ) : (
+                                <strong className="score-history-reviewer-name">{group.reviewer}</strong>
+                              )}
+                              <span className={badgeClass}>
+                                {isUpdated
+                                  ? t('detail.scoreHistoryUpdatedBadge')
+                                  : t('detail.scoreHistoryInitialBadge')}
                               </span>
-                            ) : (
-                              <span className="score-history-change tabular-nums">
-                                <span className="pill pill--xs">{t('detail.scoreHistoryInitialBadge')}</span>
-                                <strong>{item.new_numeric ?? item.new_raw}</strong>
-                                {item.scale_max != null && <span className="muted-meta">/{item.scale_max}</span>}
-                              </span>
-                            )}
+                            </div>
+                            <time
+                              className="score-history-time muted-meta tabular-nums"
+                              dateTime={new Date(group.recorded_at * 1000).toISOString()}
+                            >
+                              {formatTime(group.recorded_at, timeOpts)}
+                            </time>
                           </div>
-                          <div className="score-history-time muted-meta tabular-nums">
-                            {formatTime(item.recorded_at, timeOpts)}
+
+                          <div className="score-history-chips">
+                            {group.items.map((item) => {
+                              const itemIsUpdated = item.change_type === 'updated';
+                              const isUp = (item.delta ?? 0) > 0;
+                              const isDown = (item.delta ?? 0) < 0;
+                              const isPrimary = item.role === 'primary';
+                              const chipToneClass = itemIsUpdated
+                                ? isUp
+                                  ? 'score-history-chip--up'
+                                  : isDown
+                                    ? 'score-history-chip--down'
+                                    : 'score-history-chip--updated'
+                                : isPrimary
+                                  ? 'score-history-chip--primary'
+                                  : '';
+                              const dimLabel = scoreDimensionLabel(item.field, item.label, locale);
+                              const tooltip = itemIsUpdated
+                                ? `${dimLabel}: ${item.old_raw ?? item.old_numeric ?? ''} → ${item.new_raw ?? item.new_numeric ?? ''}`
+                                : `${dimLabel}: ${item.new_raw ?? item.new_numeric ?? ''}`;
+
+                              return (
+                                <span
+                                  key={item.id}
+                                  className={`score-history-chip tabular-nums ${chipToneClass}`}
+                                  title={tooltip}
+                                >
+                                  <span className="score-history-chip-label">{dimLabel}</span>
+                                  {itemIsUpdated ? (
+                                    <span className="score-history-chip-change">
+                                      <span className="score-history-chip-old">
+                                        {item.old_numeric ?? item.old_raw}
+                                      </span>
+                                      <span className="score-history-chip-arrow" aria-hidden="true">
+                                        →
+                                      </span>
+                                      <strong>{item.new_numeric ?? item.new_raw}</strong>
+                                      {item.scale_max != null && (
+                                        <span className="subscore-scale">/{item.scale_max}</span>
+                                      )}
+                                      {item.delta !== null && item.delta !== 0 && (
+                                        <span
+                                          className={`score-history-chip-delta ${
+                                            isUp ? 'is-up' : 'is-down'
+                                          }`}
+                                        >
+                                          {formatScoreDelta(item.delta)}
+                                        </span>
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span className="score-history-chip-val">
+                                      <strong>{item.new_numeric ?? item.new_raw}</strong>
+                                      {item.scale_max != null && (
+                                        <span className="subscore-scale">/{item.scale_max}</span>
+                                      )}
+                                    </span>
+                                  )}
+                                </span>
+                              );
+                            })}
                           </div>
                         </div>
                       </li>

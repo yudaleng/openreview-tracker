@@ -199,6 +199,7 @@ export interface ScoreHistoryEntry {
   new_raw: string | null;
   scale_max: number | null;
   change_type: 'initial' | 'updated' | string;
+  time_source?: 'openreview' | 'openreview_fallback' | 'sync' | string;
   delta: number | null;
 }
 

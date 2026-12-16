@@ -165,8 +165,12 @@ def build_paper_details(pid, snapshot, metadata=None, check=None, account_label=
             dimensions = []
 
         rating = score["raw"] if score else None
-        raw_date = note.get("mdate") or note.get("tmdate")
-        modified_at = float(raw_date) / 1000 if isinstance(raw_date, (int, float)) and raw_date > 0 else None
+        raw_date = note.get("tmdate") or note.get("mdate") or note.get("tcdate") or note.get("cdate")
+        modified_at = (
+            float(raw_date) / 1000
+            if not isinstance(raw_date, bool) and isinstance(raw_date, (int, float)) and raw_date > 0
+            else None
+        )
         signatures = note.get("signatures") or []
         fallback_title = TYPE_LABELS[kind]
         if kind == "other":

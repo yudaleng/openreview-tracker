@@ -1048,7 +1048,7 @@ def create_app(directory=None, static_dir=None):
                     schemas = load_score_schemas(db, pid, v_id)
                     last_error = latest_check_errors(db).get(pid)
                     silent_pending = pid in pending_silent_resyncs(db)
-                    history = load_score_history(db, pid)
+                    history = load_score_history(db, pid, snapshot=snapshot)
                     row = db.execute("SELECT last_success,failures FROM checks WHERE paper=?", (pid,)).fetchone()
                     check = {"last_success": row[0], "failures": row[1]} if row else {}
             except sqlite3.OperationalError:

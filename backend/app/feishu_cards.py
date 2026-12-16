@@ -197,12 +197,26 @@ def score_change_blocks(before, after, *, schemas=None, venue_prefs=None, lang=N
     return blocks
 
 
+_BACKFILL_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "tmdate"))
+
+
+def _note_unchanged(old, new):
+    if old == new:
+        return True
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    extra_keys = set(new) - set(old)
+    if not extra_keys or not extra_keys.issubset(_BACKFILL_TIMESTAMP_KEYS):
+        return False
+    return set(old).issubset(set(new)) and all(new.get(k) == v for k, v in old.items())
+
+
 def content_change_blocks(pid, before, after, *, schemas=None, venue_prefs=None, lang=None):
     t = notification_copy(lang)
     type_labels = t["type_labels"]
     blocks = []
     old_parsed, new_parsed = _parse_review_pair(before, after, schemas=schemas, venue_prefs=venue_prefs)
-    changed = [(nid, before.get(nid), after[nid]) for nid in sorted(after) if before.get(nid) != after[nid]]
+    changed = [(nid, before.get(nid), after[nid]) for nid in sorted(after) if not _note_unchanged(before.get(nid), after[nid])]
     for nid, old, note in changed:
         kind = t["paper_info"] if nid == pid else type_labels.get(note_kind(note), type_labels["other"])
         who = reviewer_name(note, "")

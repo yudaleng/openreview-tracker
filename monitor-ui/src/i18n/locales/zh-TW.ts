@@ -279,10 +279,10 @@ export const zhTW: LocaleDictionary = {
   'detail.downloadMarkdownSuccess': '已下載 Rebuttal Markdown 檔案',
   'detail.exportFailed': '匯出 Rebuttal 包失敗',
   'detail.scoreHistoryTitle': '評分演變時間線',
-  'detail.scoreHistoryCount': '{updates} 次改分 · 共 {total} 筆紀錄',
-  'detail.scoreHistoryInitialOnly': '{total} 筆初始評分紀錄',
+  'detail.scoreHistoryCount': '{updates} 次改分 · 共 {total} 條動態',
+  'detail.scoreHistoryInitialOnly': '{total} 次首次評分',
   'detail.scoreHistoryInitialBadge': '首次評分',
-  'detail.scoreHistoryUpdatedBadge': '改分',
+  'detail.scoreHistoryUpdatedBadge': '評分變更',
   'detail.scoreHistoryEmpty': '尚無評分演變紀錄，後續輪詢偵測到審稿人改分時將自動記錄。',
   'detail.trajectoryTooltip': '評分軌跡：{traj}',
 

@@ -109,10 +109,26 @@ class MonitorTests(unittest.TestCase):
 
     def test_actual_sdk_note_serialization_and_paginated_fetch(self):
         import openreview
-        root = openreview.api.Note(id="paper", forum="paper", content={"title": {"value": "Title"}})
-        review = openreview.api.Note(id="review", forum="paper", replyto="paper",
-                                     content={"rating": {"value": "7"}},
-                                     invitations=["Venue/Official_Review"])
+        root = openreview.api.Note(
+            id="paper",
+            forum="paper",
+            cdate=1700000000000,
+            tcdate=1700000000000,
+            mdate=1700000005000,
+            tmdate=1700000005000,
+            content={"title": {"value": "Title"}},
+        )
+        review = openreview.api.Note(
+            id="review",
+            forum="paper",
+            replyto="paper",
+            cdate=1700000105000,
+            tcdate=1700000100000,
+            mdate=1700000205000,
+            tmdate=1700000200000,
+            content={"rating": {"value": "7"}},
+            invitations=["Venue/Official_Review"],
+        )
         with patch("app.openreview_sessions.ReadClient") as read_client_cls:
             client = read_client_cls.return_value
             client.get_note.return_value = root
@@ -120,6 +136,11 @@ class MonitorTests(unittest.TestCase):
             result = w.fetch_snapshot("paper")
             client.get_all_notes.assert_called_once_with(forum="paper")
             self.assertEqual(result["review"]["content"]["rating"]["value"], "7")
+            # openreview-py's Note.to_json() omits tcdate/tmdate; verify fetch_snapshot preserves them
+            self.assertEqual(result["review"]["tcdate"], 1700000100000)
+            self.assertEqual(result["review"]["cdate"], 1700000105000)
+            self.assertEqual(result["review"]["tmdate"], 1700000200000)
+            self.assertEqual(result["review"]["mdate"], 1700000205000)
             client.get_all_notes.side_effect = RuntimeError("offline")
             with self.assertRaises(RuntimeError):
                 w.fetch_snapshot("paper")

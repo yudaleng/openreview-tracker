@@ -279,10 +279,10 @@ export const zhCN: LocaleDictionary = {
   'detail.downloadMarkdownSuccess': '已下载 Rebuttal Markdown 文件',
   'detail.exportFailed': '导出 Rebuttal 包失败',
   'detail.scoreHistoryTitle': '评分演变时间线',
-  'detail.scoreHistoryCount': '{updates} 次改分 · 共 {total} 条记录',
-  'detail.scoreHistoryInitialOnly': '{total} 条初始评分记录',
+  'detail.scoreHistoryCount': '{updates} 次改分 · 共 {total} 条动态',
+  'detail.scoreHistoryInitialOnly': '{total} 次首次评分',
   'detail.scoreHistoryInitialBadge': '首次评分',
-  'detail.scoreHistoryUpdatedBadge': '改分',
+  'detail.scoreHistoryUpdatedBadge': '评分变更',
   'detail.scoreHistoryEmpty': '暂无评分演变记录，后续轮询检测到审稿人改分时会自动记录。',
   'detail.trajectoryTooltip': '评分轨迹：{traj}',
 

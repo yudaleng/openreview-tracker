@@ -42,12 +42,47 @@ def paper_id(value):
     return value
 
 
+_BACKFILL_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "tmdate"))
+
+
 def normalize(note):
-    """Track visible content, note kind and edit dates; ignore volatile API details."""
+    """Track visible content, note kind and timestamps; ignore volatile API details."""
     return {k: note[k] for k in (
         "id", "content", "invitations", "invitation", "signatures", "replyto",
-        "mdate", "tmdate", "ddate",
+        "cdate", "tcdate", "mdate", "tmdate", "ddate",
     ) if k in note}
+
+
+def _serialize_note(note):
+    raw = note.to_json() if hasattr(note, "to_json") else dict(note)
+    # openreview-py's api.Note.to_json() omits tcdate and tmdate even though
+    # from_json() populates them as instance attributes.
+    for key in ("tcdate", "tmdate", "cdate", "mdate"):
+        if raw.get(key) is None:
+            val = getattr(note, key, None)
+            if val is not None:
+                raw[key] = val
+    return normalize(raw)
+
+
+def notes_equal_ignoring_timestamp_backfill(old, new):
+    """Return True if two note dicts are identical or differ only by newly backfilled timestamp keys."""
+    if old == new:
+        return True
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    extra_keys = set(new) - set(old)
+    if not extra_keys or not extra_keys.issubset(_BACKFILL_TIMESTAMP_KEYS):
+        return False
+    return set(old).issubset(set(new)) and all(new.get(k) == v for k, v in old.items())
+
+
+def _is_timestamp_metadata_backfill_only(before, after):
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    if set(before) != set(after):
+        return False
+    return all(notes_equal_ignoring_timestamp_backfill(before[nid], after[nid]) for nid in after)
 
 
 def fetch_snapshot(pid, with_context=False, *, credentials=None, allow_login=True):
@@ -74,8 +109,8 @@ def _fetch_snapshot(pid, with_context=False, *, credentials=None, allow_login=Tr
     if root.forum != pid:
         raise ValueError("Configure the submission forum ID, not a reply ID")
     notes = client.get_all_notes(forum=pid)
-    notes_by_id = {n.id: normalize(n.to_json()) for n in notes}
-    notes_by_id[root.id] = normalize(root.to_json())
+    notes_by_id = {n.id: _serialize_note(n) for n in notes}
+    notes_by_id[root.id] = _serialize_note(root)
     return (notes_by_id, client, root) if with_context else notes_by_id
 
 
@@ -99,7 +134,7 @@ def describe_change(pid, before, after, *, lang=None):
     lines = [t["describe_header"], t["worker_alert_paper"].format(pid=pid)]
     for nid, note in sorted(after.items()):
         old = before.get(nid)
-        if old == note:
+        if notes_equal_ignoring_timestamp_backfill(old, note):
             continue
         kind = "/".join(note.get("invitations") or [note.get("invitation", "Note")])
         action = t["action_added"] if old is None else t["action_modified"]
@@ -249,7 +284,7 @@ def _classify_desktop_event_kind(before, after, cards):
     has_meta = False
     has_new_review = False
     for nid, note in after.items():
-        if before.get(nid) == note:
+        if notes_equal_ignoring_timestamp_backfill(before.get(nid), note):
             continue
         kind = note_kind(note)
         if kind == "decision":
@@ -336,13 +371,25 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
         changed = row is None or row[0] != body
         schemas, venue_prefs = _score_context(db, pid, snapshot) if changed else (None, None)
         with db:
+            from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
             if changed:
-                from .score_history import record_snapshot_score_changes
                 record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
+            backfill_score_history_timestamps(db, pid, snapshot)
             db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (pid, body))
             db.execute("DELETE FROM resync_flags WHERE paper=?", (pid,))
         return {"changed": changed, "notified": False, "silent_resync": True}
     if row and row[0] == body:
+        with db:
+            from .score_history import backfill_score_history_timestamps
+            backfill_score_history_timestamps(db, pid, snapshot)
+        return {"changed": False, "notified": False, "silent_resync": False}
+    if previous_snapshot is not None and _is_timestamp_metadata_backfill_only(previous_snapshot, snapshot):
+        # Upgrading pre-existing snapshots to include cdate/tcdate/tmdate should silently
+        # persist the richer timestamps and backfill legacy score_history rows without spamming alerts.
+        with db:
+            from .score_history import backfill_score_history_timestamps
+            backfill_score_history_timestamps(db, pid, snapshot)
+            db.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?)", (pid, body))
         return {"changed": False, "notified": False, "silent_resync": False}
     schemas, venue_prefs = _score_context(db, pid, snapshot)
     eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
@@ -351,8 +398,9 @@ def observe(db, pid, snapshot, *, silent=False, lang=None):
             cards = update_cards(pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)
         else:
             cards = [baseline_card(pid, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)]
-        from .score_history import record_snapshot_score_changes
+        from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
         record_snapshot_score_changes(db, pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs)
+        backfill_score_history_timestamps(db, pid, snapshot)
         # Commit snapshot and notification together. Failed sends remain in outbox.
         encoded = [encode_card(c, lang=eff_lang) for c in cards]
         desktop_kind = _classify_desktop_event_kind(previous_snapshot, snapshot, cards)
