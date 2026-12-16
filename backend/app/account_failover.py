@@ -272,17 +272,47 @@ def _in_negative_cooldown(db, pid, current_account_id, fingerprint, now):
     return saved_acct == acct_str and saved_fp == fingerprint and float(until) > now
 
 
-def _record_negative_cooldown(db, pid, current_account_id, fingerprint, now, cooldown_seconds):
+def _record_negative_cooldown(
+    db,
+    pid,
+    current_account_id,
+    fingerprint,
+    now,
+    cooldown_seconds,
+    *,
+    fetch_gen=None,
+    lifecycle_id=None,
+):
     if db is None:
         return
     acct_str = "" if current_account_id is None else str(current_account_id)
     try:
-        with db:
+        from .feishu_worker import is_fetch_generation_current
+        started_tx = False
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            if not is_fetch_generation_current(
+                db,
+                pid,
+                fetch_gen,
+                expected_lifecycle_id=lifecycle_id,
+            ):
+                if started_tx:
+                    db.commit()
+                return
             db.execute(
                 "INSERT OR REPLACE INTO failover_cooldowns"
                 "(paper, account_id, fingerprint, cooldown_until, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (pid, acct_str, fingerprint, float(now) + float(cooldown_seconds), float(now)),
             )
+            if started_tx:
+                db.commit()
+        except Exception:
+            if started_tx and db.in_transaction:
+                db.rollback()
+            raise
     except sqlite3.OperationalError:
         pass
 
@@ -311,13 +341,26 @@ def attempt_account_failover(
     now=None,
     cooldown_seconds=NEGATIVE_COOLDOWN_SECONDS,
     max_probe_seconds=60.0,
+    fetch_gen=None,
+    lifecycle_id=None,
 ):
     """Probe alternative accounts in strict tier order and atomically switch on success.
 
     Returns a dict with snapshot/client/root/account_id/tier/failover when switched,
-    or None if ineligible, in cooldown, or no candidate passes the visibility guard.
+    or None if ineligible, in cooldown, superseded by a newer fetch_gen/tombstone, or no
+    candidate passes the visibility guard.
     """
+    from .feishu_worker import hold_paper_commit_lock, is_fetch_generation_current
+
     if not is_failover_eligible_error(error):
+        return None
+    if not is_fetch_generation_current(
+        db,
+        pid,
+        fetch_gen,
+        expected_lifecycle_id=lifecycle_id,
+        require_latest_gen=True,
+    ):
         return None
 
     target_dir = directory if directory is not None else os.getenv("MONITOR_SETTINGS_DIR")
@@ -400,6 +443,16 @@ def attempt_account_failover(
             )
             continue
 
+        if not is_fetch_generation_current(
+            db,
+            pid,
+            fetch_gen,
+            expected_lifecycle_id=lifecycle_id,
+            require_latest_gen=True,
+        ):
+            log.info("Failover aborted for %s; fetch generation %s superseded/tombstoned", pid, fetch_gen)
+            return None
+
         switched_ts = check_now if fixed_now else pool.clock()
         failover_meta = persist_paper_failover(
             root,
@@ -408,14 +461,30 @@ def attempt_account_failover(
             to_account_id=cand["account_id"],
             reason=error.get("category") or "authentication",
             switched_at=switched_ts,
+            commit_lock=(
+                (lambda: hold_paper_commit_lock(db, pid, fetch_gen, expected_lifecycle_id=lifecycle_id))
+                if db is not None
+                else None
+            ),
         )
         if failover_meta is None:
-            log.info("Failover not persisted for %s; paper or account assignment changed concurrently", pid)
+            log.info("Failover not persisted for %s; paper, lifecycle, or account assignment changed concurrently", pid)
             return None
 
         if db is not None:
-            with db:
-                clear_failover_cooldown(db, pid)
+            started_tx = False
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            try:
+                if is_fetch_generation_current(db, pid, fetch_gen, expected_lifecycle_id=lifecycle_id):
+                    clear_failover_cooldown(db, pid)
+                if started_tx:
+                    db.commit()
+            except Exception:
+                if started_tx and db.in_transaction:
+                    db.rollback()
+                raise
         return {
             "snapshot": snapshot,
             "client": client,
@@ -431,5 +500,14 @@ def attempt_account_failover(
     post_fp = compute_candidates_fingerprint(
         accounts, current_account_id, post_cache, end_now, pool=pool
     )
-    _record_negative_cooldown(db, pid, current_account_id, post_fp, end_now, cooldown_seconds)
+    _record_negative_cooldown(
+        db,
+        pid,
+        current_account_id,
+        post_fp,
+        end_now,
+        cooldown_seconds,
+        fetch_gen=fetch_gen,
+        lifecycle_id=lifecycle_id,
+    )
     return None

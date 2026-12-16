@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import secrets
+import sqlite3
 import time
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
@@ -36,11 +38,29 @@ def canonical_venue(value):
     return re.sub(r'/(?:Submission|Blind_Submission)$', '', str(value or '').rstrip('/'))
 
 
+def _ensure_progress_cache_columns(db):
+    cols = {row[1] for row in db.execute('PRAGMA table_info(progress_cache)').fetchall()}
+    for col, ddl in (
+        ('claim_token', "ALTER TABLE progress_cache ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''"),
+        ('prev_next_try', 'ALTER TABLE progress_cache ADD COLUMN prev_next_try REAL NOT NULL DEFAULT 0'),
+    ):
+        if col not in cols:
+            try:
+                db.execute(ddl)
+            except sqlite3.OperationalError as exc:
+                if 'duplicate column' not in str(exc).lower():
+                    raise
+
+
 def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS progress_cache (
         kind TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL DEFAULT '{}',
         checked_at REAL NOT NULL DEFAULT 0, next_try REAL NOT NULL DEFAULT 0,
-        failed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(kind,key))''')
+        failed INTEGER NOT NULL DEFAULT 0,
+        claim_token TEXT NOT NULL DEFAULT '',
+        prev_next_try REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(kind,key))''')
+    _ensure_progress_cache_columns(db)
     db.commit()
     from .conference_schedules import initialize_manual
     initialize_manual(db)
@@ -56,26 +76,144 @@ def cached(db, kind, key):
         return None
 
 
-def _attempt(db, kind, key, now, ttl):
-    row = cached(db, kind, key)
-    if row and row['next_try'] > now:
-        return False
-    # Persist the cooldown before network access, including when the worker times out.
-    with db:
-        db.execute('INSERT INTO progress_cache(kind,key,next_try) VALUES (?,?,?) ON CONFLICT(kind,key) DO UPDATE SET next_try=excluded.next_try',
-                   (kind, key, now + ttl))
-    return True
+def _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id=None) -> bool:
+    if pid is None or db is None:
+        return True
+    from .feishu_worker import is_fetch_generation_current
+    return is_fetch_generation_current(db, pid, fetch_gen, expected_lifecycle_id=lifecycle_id)
 
 
-def _save(db, kind, key, data, now, ttl):
-    with db:
-        db.execute('INSERT OR REPLACE INTO progress_cache VALUES (?,?,?,?,?,0)',
-                   (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl))
+def _release_stale_venue_claim(db, key, claim_token):
+    """Restore previous venue cooldown (or remove brand-new empty placeholder) when our claim cancels."""
+    if claim_token:
+        db.execute(
+            "DELETE FROM progress_cache WHERE kind='venue' AND key=? AND claim_token=? AND checked_at=0",
+            (key, claim_token),
+        )
+        db.execute(
+            "UPDATE progress_cache SET next_try=prev_next_try, claim_token='', prev_next_try=0 "
+            "WHERE kind='venue' AND key=? AND claim_token=?",
+            (key, claim_token),
+        )
+    else:
+        db.execute("DELETE FROM progress_cache WHERE kind='venue' AND key=? AND checked_at=0", (key,))
 
 
-def _failed(db, kind, key, now):
-    with db:
-        db.execute('UPDATE progress_cache SET failed=1,next_try=? WHERE kind=? AND key=?', (now + 900, kind, key))
+def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, force=False):
+    if not force:
+        row = cached(db, kind, key)
+        if row and row['next_try'] > now:
+            return ''
+    # Persist the cooldown and unique claim_token atomically before network access (for BOTH
+    # automatic paper-triggered refreshes AND manual force-refreshes, so force=True supersedes
+    # any older in-flight claimant via strict claim_token CAS!).
+    started_tx = False
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+        started_tx = True
+    try:
+        _ensure_progress_cache_columns(db)
+        if paper_pid is not None and not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+            if started_tx:
+                db.commit()
+            return ''
+        existing = db.execute(
+            'SELECT next_try FROM progress_cache WHERE kind=? AND key=?',
+            (kind, key),
+        ).fetchone()
+        if not force and existing and float(existing[0] or 0) > now:
+            if started_tx:
+                db.commit()
+            return ''
+        token = secrets.token_hex(12)
+        if existing is not None:
+            prev_next_try = float(existing[0] or 0)
+            db.execute(
+                'UPDATE progress_cache SET next_try=?, claim_token=?, prev_next_try=? WHERE kind=? AND key=?',
+                (now + ttl, token, prev_next_try, kind, key),
+            )
+        else:
+            db.execute(
+                'INSERT INTO progress_cache(kind,key,next_try,claim_token,prev_next_try) VALUES (?,?,?,?,0)',
+                (kind, key, now + ttl, token),
+            )
+        if started_tx:
+            db.commit()
+        return token
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def _save(db, kind, key, data, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, claim_token=None):
+    started_tx = False
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+        started_tx = True
+    try:
+        _ensure_progress_cache_columns(db)
+        if paper_pid is not None and not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+            if kind == 'venue':
+                _release_stale_venue_claim(db, key, claim_token)
+            if started_tx:
+                db.commit()
+            return False
+        if claim_token:
+            # Strict CAS: only commit if this claim_token is STILL the authoritative claimant.
+            cur = db.execute(
+                "UPDATE progress_cache "
+                "SET body=?, checked_at=?, next_try=?, failed=0, claim_token='', prev_next_try=0 "
+                "WHERE kind=? AND key=? AND claim_token=?",
+                (json.dumps(data, ensure_ascii=False), now, now + ttl, kind, key, claim_token),
+            )
+            saved = cur.rowcount == 1
+        else:
+            db.execute(
+                "INSERT OR REPLACE INTO progress_cache(kind,key,body,checked_at,next_try,failed,claim_token,prev_next_try) "
+                "VALUES (?,?,?,?,?,0,'',0)",
+                (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl),
+            )
+            saved = True
+        if started_tx:
+            db.commit()
+        return saved
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def _failed(db, kind, key, now, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, claim_token=None):
+    started_tx = False
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+        started_tx = True
+    try:
+        _ensure_progress_cache_columns(db)
+        if paper_pid is not None and not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+            if kind == 'venue':
+                _release_stale_venue_claim(db, key, claim_token)
+            if started_tx:
+                db.commit()
+            return
+        if claim_token:
+            db.execute(
+                "UPDATE progress_cache SET failed=1,next_try=?,claim_token='',prev_next_try=0 "
+                "WHERE kind=? AND key=? AND claim_token=?",
+                (now + 900, kind, key, claim_token),
+            )
+        else:
+            db.execute(
+                "UPDATE progress_cache SET failed=1,next_try=?,claim_token='',prev_next_try=0 WHERE kind=? AND key=?",
+                (now + 900, kind, key),
+            )
+        if started_tx:
+            db.commit()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 class CalendarHTML(HTMLParser):
@@ -226,14 +364,17 @@ def load_score_schemas(db, pid, venue_id=None):
     return merged
 
 
-def refresh_progress(db, pid, client, root, now=None):
+def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None, lifecycle_id=None):
     """Optional metadata fetch; failures never invalidate a successful paper read."""
     if client is None or root is None: return
+    if not _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id):
+        return
     now = time.time() if now is None else now
-    raw = root.to_json()
-    raw['domain'] = getattr(root, 'domain', None)
+    raw = root.to_json() if hasattr(root, 'to_json') else dict(root)
+    raw['domain'] = getattr(root, 'domain', None) or raw.get('domain')
     venue = canonical_venue(raw['domain'] or metadata_from_note(raw)['venue_id'])
-    if _attempt(db, 'paper', pid, now, 3600):
+    paper_claim = _attempt(db, 'paper', pid, now, 3600, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id)
+    if paper_claim:
         try:
             with open(os.devnull, 'w') as quiet, redirect_stdout(quiet):
                 invitations = client.get_all_invitations(replyForum=pid)
@@ -245,23 +386,46 @@ def refresh_progress(db, pid, client, root, now=None):
             windows = [w for i in invitations if (w := invitation_window(i))]
             paper_kinds = {w['kind'] for w in windows}
             windows += [w for i in venue_invitations if (w := invitation_window(i)) and w['kind'] not in paper_kinds]
-            _save(db, 'paper', pid, {'venue_id': venue, 'windows': windows}, now, 3600)
+            if not _save(
+                db, 'paper', pid, {'venue_id': venue, 'windows': windows}, now, 3600,
+                paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id, claim_token=paper_claim,
+            ):
+                return
             try:
                 from .score_parser import extract_schemas_from_invitations
                 venue_schemas = extract_schemas_from_invitations([], venue_invitations)
                 paper_schemas = extract_schemas_from_invitations(invitations, [])
                 if venue:
                     for note_kind_key, fields in venue_schemas.items():
-                        _save(db, 'schema', f'{venue}:{note_kind_key}', {'venue_id': venue, 'fields': fields}, now, 86400)
+                        _save(
+                            db, 'schema', f'{venue}:{note_kind_key}', {'venue_id': venue, 'fields': fields},
+                            now, 86400, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id,
+                        )
                 for note_kind_key, fields in paper_schemas.items():
-                    _save(db, 'paper_schema', f'{pid}:{note_kind_key}', {'venue_id': venue, 'fields': fields}, now, 86400)
+                    _save(
+                        db, 'paper_schema', f'{pid}:{note_kind_key}', {'venue_id': venue, 'fields': fields},
+                        now, 86400, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id,
+                    )
             except Exception:
                 pass  # Schema caching is optional and must never fail progress refresh.
         except Exception:
-            _failed(db, 'paper', pid, now)
+            _failed(
+                db, 'paper', pid, now,
+                paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id, claim_token=paper_claim,
+            )
+    if not _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id):
+        return
     try:
         from .conference_schedules import refresh_shared
-        refresh_shared(db, venue, client, now=now)
+        refresh_shared(
+            db,
+            venue,
+            client,
+            now=now,
+            paper_pid=pid,
+            fetch_gen=fetch_gen,
+            lifecycle_id=lifecycle_id,
+        )
     except Exception:
         pass  # A shared-calendar error must never invalidate a successful paper read.
 

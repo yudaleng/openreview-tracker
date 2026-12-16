@@ -1,6 +1,7 @@
 """Private web console and supervisor for the Feishu monitor worker."""
 from collections import deque
 from contextlib import asynccontextmanager, closing
+import copy
 import hashlib
 import hmac
 import json
@@ -22,11 +23,22 @@ from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .feishu_worker import (
+    activate_paper_lifecycle,
+    allocate_fetch_generation,
+    clear_pending_paper_delete,
     clear_silent_resync,
     connect as connect_state_db,
+    finalize_paper_delete,
+    get_paper_lifecycle_map,
+    hydrate_snapshot_timestamps,
+    load_all_snapshots,
+    load_snapshot,
+    mark_pending_paper_delete,
     paper_id,
     pending_silent_resyncs,
+    read_transaction,
     set_silent_resync,
+    tombstone_paper_generation,
 )
 from .paper_probe import metadata_from_note
 from .monitor_accounts import (
@@ -85,6 +97,13 @@ from .i18n import (
     normalize_config_language,
     normalize_locale,
     validate_locale,
+)
+from .platform_compat import (
+    OrphanCleanupResult,
+    cleanup_legacy_orphan_workers,
+    is_process_alive,
+    outbox_dispatch_lock,
+    process_start_time,
 )
 from .runtime_exec import build_subcommand, resolve_static_monitor_dir
 from .totp import normalize_totp_secret
@@ -164,6 +183,17 @@ class Store:
             if isinstance(entry, dict)
         }
 
+    def reload_unlocked(self):
+        """Hot-reload settings.enc when caller already holds settings_file_lock."""
+        live_sig = settings_file_signature(self.path)
+        if live_sig is None or live_sig == self._disk_sig:
+            return False
+        data, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
+        self.data = data
+        self._disk_sig = sig
+        self._snapshot_worker_fields()
+        return True
+
     def reload_if_changed(self):
         """Hot-reload settings.enc when another process (e.g. feishu_worker) replaced it."""
         current_sig = settings_file_signature(self.path)
@@ -172,14 +202,7 @@ class Store:
         if current_sig is None:
             return False
         with settings_file_lock(self.directory, exclusive=False):
-            live_sig = settings_file_signature(self.path)
-            if live_sig is None or live_sig == self._disk_sig:
-                return False
-            data, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
-            self.data = data
-            self._disk_sig = sig
-            self._snapshot_worker_fields()
-            return True
+            return self.reload_unlocked()
 
     def _merge_external_worker_updates(self, disk_data):
         """Preserve concurrent worker account-failover updates for untouched papers."""
@@ -217,23 +240,27 @@ class Store:
             ):
                 mem_cfg.setdefault("paper_failovers", {})[pid] = disk_fo
 
+    def save_unlocked(self):
+        """Atomically persist settings.enc when caller already holds settings_file_lock(exclusive=True)."""
+        current_sig = settings_file_signature(self.path)
+        if current_sig is not None and current_sig != self._disk_sig:
+            try:
+                disk_data, _ = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
+                self._merge_external_worker_updates(disk_data)
+            except Exception:
+                pass
+        if "config" in self.data:
+            migrate_accounts(self.data["config"])
+            normalize_paper_states(self.data["config"])
+            normalize_paper_failovers(self.data["config"])
+            normalize_config_language(self.data["config"])
+        atomic_write(self.path, self.cipher.encrypt(json.dumps(self.data).encode()))
+        self._disk_sig = settings_file_signature(self.path)
+        self._snapshot_worker_fields()
+
     def save(self):
         with settings_file_lock(self.directory, exclusive=True):
-            current_sig = settings_file_signature(self.path)
-            if current_sig is not None and current_sig != self._disk_sig:
-                try:
-                    disk_data, _ = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
-                    self._merge_external_worker_updates(disk_data)
-                except Exception:
-                    pass
-            if "config" in self.data:
-                migrate_accounts(self.data["config"])
-                normalize_paper_states(self.data["config"])
-                normalize_paper_failovers(self.data["config"])
-                normalize_config_language(self.data["config"])
-            atomic_write(self.path, self.cipher.encrypt(json.dumps(self.data).encode()))
-            self._disk_sig = settings_file_signature(self.path)
-            self._snapshot_worker_fields()
+            self.save_unlocked()
 
     def environment(self):
         cfg = self.data.get("config", {})
@@ -254,6 +281,116 @@ class Store:
         return env
 
 
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ACTIVE_SUBPROCESSES_LOCK = threading.Lock()
+_ACTIVE_SUBPROCESSES: set[subprocess.Popen] = set()
+
+
+def _run_tracked_subprocess(cmd, *, env, timeout: float, text: bool = True) -> subprocess.CompletedProcess:
+    """Run a short-lived child subprocess while tracking its Popen handle for immediate shutdown cleanup."""
+    if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+        # Preserve unit tests that patch app.monitor_web.subprocess.run directly.
+        return subprocess.run(cmd, env=env, capture_output=True, text=text, timeout=timeout)
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+    )
+    with _ACTIVE_SUBPROCESSES_LOCK:
+        _ACTIVE_SUBPROCESSES.add(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise
+    finally:
+        with _ACTIVE_SUBPROCESSES_LOCK:
+            _ACTIVE_SUBPROCESSES.discard(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+def terminate_active_subprocesses(*, grace: float = 1.5) -> int:
+    """Terminate and reap all tracked short-lived child subprocesses (check-paper, probes, test sends)."""
+    with _ACTIVE_SUBPROCESSES_LOCK:
+        procs = [p for p in _ACTIVE_SUBPROCESSES if p.poll() is None]
+    if not procs:
+        return 0
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.05, float(grace))
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc in procs):
+            break
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    return len(procs)
+
+
+def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
+    """Recover any crash-interrupted 2-phase permanent delete while caller holds settings_file_lock(exclusive=True).
+
+    - If paper is STILL in settings.enc (crashed before os.replace): clear pending delete intent (0 history lost).
+    - If paper is ABSENT from settings.enc (crashed after os.replace): finalize purge + active=0 + tombstone (0 zombies).
+    - Also ensures every currently monitored paper has an active=1 paper_sync_meta row.
+    """
+    store.reload_unlocked()
+    summary: dict[str, list[str]] = {"rolled_back": [], "rolled_forward": []}
+    dbfile = store.directory / "monitor.sqlite3"
+    if not dbfile.exists():
+        return summary
+    monitored = set(store.data.get("config", {}).get("papers", []))
+    with closing(connect_state_db(str(dbfile))) as db:
+        try:
+            rows = db.execute("SELECT paper, purge_snapshot FROM pending_paper_deletes").fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for pid, purge_flag in rows:
+            if pid in monitored:
+                clear_pending_paper_delete(db, pid)
+                summary["rolled_back"].append(pid)
+            else:
+                # Level 1 (settings.lock) -> Level 2 (outbox_dispatch_lock) -> Level 3 (SQLite Tx2)
+                with outbox_dispatch_lock(dbfile):
+                    finalize_paper_delete(db, pid, purge_snapshot=bool(purge_flag))
+                summary["rolled_forward"].append(pid)
+        for pid in sorted(monitored):
+            activate_paper_lifecycle(db, pid)
+    return summary
+
+
+def reconcile_pending_deletes(store: Store) -> dict[str, list[str]]:
+    """Acquire Level 1 settings.lock and reconcile any crash-interrupted delete intent."""
+    with settings_file_lock(store.directory, exclusive=True):
+        return reconcile_pending_deletes_unlocked(store)
+
+
 class Supervisor:
     def __init__(self, store, *, defer_start_seconds: float = 0.0):
         self.store = store
@@ -262,6 +399,8 @@ class Supervisor:
         self.log_lock = threading.Lock()
         self.halt = threading.Event()
         self._defer_start_seconds = max(0.0, float(defer_start_seconds))
+        self._deferred_for_legacy_orphan = False
+        self._pending_orphan_survivors: dict[int, str | None] = {}
         self.thread = threading.Thread(target=self.watch, daemon=True)
 
     def record(self, message):
@@ -273,21 +412,102 @@ class Supervisor:
             self.record(line.rstrip()[:1000])
 
     def start(self):
+        state_db_path = (self.store.directory / "monitor.sqlite3").resolve()
+        if is_desktop_mode() and getattr(sys, "frozen", False):
+            cleanup = cleanup_legacy_orphan_workers(
+                target_data_dir=self.store.directory,
+                target_state_db=state_db_path,
+                exclude_pids=(self.process.pid,) if self.process and self.process.pid else (),
+                expected_exe=sys.executable,
+                known_survivors=dict(self._pending_orphan_survivors),
+            )
+            if isinstance(cleanup, OrphanCleanupResult):
+                reaped = list(cleanup.terminated_pids)
+                survivors = list(cleanup.still_alive_pids)
+                survivor_tokens = dict(cleanup.still_alive_tokens)
+                proven_other_db = dict(cleanup.proven_other_db_pids)
+                scan_incomplete = bool(cleanup.scan_incomplete)
+                scan_error = cleanup.scan_error
+            else:
+                reaped = list(cleanup or ())
+                survivors = []
+                survivor_tokens = {}
+                proven_other_db = {}
+                scan_incomplete = False
+                scan_error = None
+
+            for pid in reaped:
+                self._pending_orphan_survivors.pop(pid, None)
+            for pid in proven_other_db:
+                # Explicitly proven to belong to another SQLite DB -> immediately unblock!
+                self._pending_orphan_survivors.pop(pid, None)
+            for pid in survivors:
+                token = survivor_tokens.get(pid)
+                if token is None:
+                    token = self._pending_orphan_survivors.get(pid)
+                self._pending_orphan_survivors[pid] = token
+
+            # Cross-round safety net: even if a scan returned empty/timed out, keep blocking for
+            # any previously confirmed same-DB survivor that is still alive with the same identity.
+            for prev_pid, prev_token in list(self._pending_orphan_survivors.items()):
+                if prev_pid in survivors:
+                    continue
+                if is_process_alive(prev_pid, expected_start_time=prev_token):
+                    survivors.append(prev_pid)
+                else:
+                    self._pending_orphan_survivors.pop(prev_pid, None)
+
+            if reaped:
+                self.record(f"已清理 {len(reaped)} 个历史遗留后台监控进程。")
+            if survivors or scan_incomplete:
+                self._deferred_for_legacy_orphan = True
+                if survivors:
+                    pids_text = ", ".join(str(p) for p in sorted(set(survivors)))
+                    self.record(
+                        f"检测到 {len(set(survivors))} 个同库历史监控进程尚未退出（PID: {pids_text}），"
+                        "已推迟启动新监控进程，将在下一轮检查中继续确认退出。"
+                    )
+                if scan_incomplete:
+                    detail = f"（{scan_error}）" if scan_error else ""
+                    self.record(
+                        f"历史监控进程扫描未完成{detail}，已推迟启动新监控进程，将在下一轮检查中重试。"
+                    )
+                return False
+        self._deferred_for_legacy_orphan = False
+        reconcile_pending_deletes(self.store)
+        env = self.store.environment()
+        active_pids = active_papers(self.store.data.get("config", {}))
+        if active_pids:
+            try:
+                with closing(connect_state_db(str(state_db_path))) as db:
+                    lifecycle_map = get_paper_lifecycle_map(db, active_pids)
+                env["PAPER_LIFECYCLE_MAP"] = json.dumps(lifecycle_map, separators=(",", ":"))
+            except Exception:
+                pass
+        env["MONITOR_PARENT_PID"] = str(os.getpid())
+        parent_start = process_start_time(os.getpid())
+        if parent_start:
+            env["MONITOR_PARENT_START_TIME"] = parent_start
         self.process = subprocess.Popen(
-            build_subcommand("worker", "app.feishu_worker"), env=self.store.environment(),
+            build_subcommand("worker", "app.feishu_worker", "--state-db", str(state_db_path)), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         threading.Thread(target=self.capture, args=(self.process,), daemon=True).start()
         self.record("监控进程已启动；正在读取 OpenReview。")
+        return True
 
-    def stop_process(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+    def stop_process(self, *, grace: float = 5.0):
+        proc = self.process
+        if proc and proc.poll() is None:
             try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=max(0.1, float(grace)))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            except OSError:
+                pass
         self.process = None
 
     def restart(self):
@@ -311,14 +531,19 @@ class Supervisor:
             with self.store.lock:
                 if (self.store.data.get("enabled") and active_papers(self.store.data.get("config", {}))
                         and (self.process is None or self.process.poll() is not None)):
-                    self.record("监控进程退出，正在自动恢复。")
+                    if self._deferred_for_legacy_orphan:
+                        self.record("正在复查历史遗留监控进程是否已退出…")
+                    else:
+                        self.record("监控进程退出，正在自动恢复。")
                     self.start()
 
     def close(self):
         self.halt.set()
+        terminate_active_subprocesses(grace=1.5)
         self.thread.join(timeout=6)
         with self.store.lock:
             self.stop_process()
+        terminate_active_subprocesses(grace=0.5)
 
 
 class PasswordInput(BaseModel):
@@ -681,8 +906,12 @@ def _raise_subprocess_error(body, fallback_message):
 
 def detect_paper(pid, env):
     try:
-        result = subprocess.run(build_subcommand("probe-paper", "app.paper_probe", pid), env=env,
-                                capture_output=True, text=True, timeout=90)
+        result = _run_tracked_subprocess(
+            build_subcommand("probe-paper", "app.paper_probe", pid),
+            env=env,
+            timeout=90,
+            text=True,
+        )
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "检测超时，请稍后重试。") from None
     try:
@@ -698,9 +927,15 @@ def sync_single_paper(pid, env, *, silent=False):
     args = ["--check-paper", pid]
     if silent:
         args.append("--silent")
+    raw_gen = str((env or {}).get("MONITOR_FETCH_GEN", "")).strip()
+    if raw_gen.isdigit() and int(raw_gen) > 0:
+        args.extend(["--fetch-gen", raw_gen])
+    raw_lc = str((env or {}).get("MONITOR_LIFECYCLE_ID", "")).strip()
+    if raw_lc.isdigit() and int(raw_lc) > 0:
+        args.extend(["--lifecycle-id", raw_lc])
     cmd = build_subcommand("check-paper", "app.feishu_worker", *args)
     try:
-        result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+        result = _run_tracked_subprocess(cmd, env=env, timeout=90, text=True)
     except subprocess.TimeoutExpired:
         raise HTTPException(504, "单篇同步超时，请稍后重试。") from None
     try:
@@ -716,6 +951,8 @@ def create_app(directory=None, static_dir=None):
     @asynccontextmanager
     async def lifespan(app):
         store = Store(directory or os.getenv("MONITOR_DATA_DIR", "/data"))
+        with store.lock:
+            reconcile_pending_deletes(store)
         app.state.store = store
         defer = 0.3 if is_desktop_mode() else 0.0
         app.state.supervisor = Supervisor(store, defer_start_seconds=defer)
@@ -970,20 +1207,21 @@ def create_app(directory=None, static_dir=None):
         if dbfile.exists():
             try:
                 with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)) as db:
-                    result["queued"] = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
-                    check_errors = latest_check_errors(db)
-                    silent_resyncs = pending_silent_resyncs(db)
-                    score_deltas = recent_score_delta_map(db, result["papers"])
-                    snapshots = {row[0]: json.loads(row[1]) for row in db.execute("SELECT paper,body FROM snapshots")}
-                    progress = {pid: load_progress(db, pid, snapshots.get(pid, {}), saved_metadata.get(pid, {})) for pid in result["papers"]}
-                    for pid in result["papers"]:
-                        v_id = canonical_venue(progress[pid].get("venue_id") or saved_metadata.get(pid, {}).get("venue_id"))
-                        score_schemas[pid] = load_score_schemas(db, pid, v_id)
-                    result["baselines"] = sum(pid in snapshots for pid in result["papers"])
-                    row = db.execute("SELECT value FROM meta WHERE key='heartbeat'").fetchone()
-                    result["heartbeat"] = row[0] if row else None
-                    result["checks"] = [dict(zip(("paper", "last_success", "failures"), row)) for row in
-                        db.execute("SELECT paper, last_success, failures FROM checks").fetchall()]
+                    with read_transaction(db):
+                        result["queued"] = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+                        check_errors = latest_check_errors(db)
+                        silent_resyncs = pending_silent_resyncs(db)
+                        score_deltas = recent_score_delta_map(db, result["papers"])
+                        snapshots = load_all_snapshots(db)
+                        progress = {pid: load_progress(db, pid, snapshots.get(pid, {}), saved_metadata.get(pid, {})) for pid in result["papers"]}
+                        for pid in result["papers"]:
+                            v_id = canonical_venue(progress[pid].get("venue_id") or saved_metadata.get(pid, {}).get("venue_id"))
+                            score_schemas[pid] = load_score_schemas(db, pid, v_id)
+                        result["baselines"] = sum(pid in snapshots for pid in result["papers"])
+                        row = db.execute("SELECT value FROM meta WHERE key='heartbeat'").fetchone()
+                        result["heartbeat"] = row[0] if row else None
+                        result["checks"] = [dict(zip(("paper", "last_success", "failures"), row)) for row in
+                            db.execute("SELECT paper, last_success, failures FROM checks").fetchall()]
             except sqlite3.OperationalError:
                 pass  # First startup can observe the schema being created.
         for pid in result["papers"]:
@@ -1041,16 +1279,16 @@ def create_app(directory=None, static_dir=None):
         if dbfile.exists():
             try:
                 with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)) as db:
-                    row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
-                    snapshot = json.loads(row[0]) if row else {}
-                    progress = load_progress(db, pid, snapshot, metadata)
-                    v_id = canonical_venue(progress.get("venue_id") or metadata.get("venue_id"))
-                    schemas = load_score_schemas(db, pid, v_id)
-                    last_error = latest_check_errors(db).get(pid)
-                    silent_pending = pid in pending_silent_resyncs(db)
-                    history = load_score_history(db, pid, snapshot=snapshot)
-                    row = db.execute("SELECT last_success,failures FROM checks WHERE paper=?", (pid,)).fetchone()
-                    check = {"last_success": row[0], "failures": row[1]} if row else {}
+                    with read_transaction(db):
+                        snapshot = load_snapshot(db, pid)
+                        progress = load_progress(db, pid, snapshot, metadata)
+                        v_id = canonical_venue(progress.get("venue_id") or metadata.get("venue_id"))
+                        schemas = load_score_schemas(db, pid, v_id)
+                        last_error = latest_check_errors(db).get(pid)
+                        silent_pending = pid in pending_silent_resyncs(db)
+                        history = load_score_history(db, pid, snapshot=snapshot)
+                        row = db.execute("SELECT last_success,failures FROM checks WHERE paper=?", (pid,)).fetchone()
+                        check = {"last_success": row[0], "failures": row[1]} if row else {}
             except sqlite3.OperationalError:
                 pass
         effective_progress = progress or load_progress(None, pid, snapshot, metadata)
@@ -1150,8 +1388,12 @@ def create_app(directory=None, static_dir=None):
         env.pop('FEISHU_WEBHOOK_URL',None);env.pop('FEISHU_SECRET',None)
         success=False
         try:
-            result=subprocess.run(build_subcommand('probe-schedule','app.schedule_probe',venue,pid),env=env,
-                                  capture_output=True,text=True,timeout=60)
+            result = _run_tracked_subprocess(
+                build_subcommand('probe-schedule', 'app.schedule_probe', venue, pid),
+                env=env,
+                timeout=60,
+                text=True,
+            )
             success=result.returncode==0 and json.loads(result.stdout).get('ok',False)
         except Exception: pass
         if not success:
@@ -1447,33 +1689,43 @@ def create_app(directory=None, static_dir=None):
             if not preview or time.time() - preview["created"] >= 600:
                 raise HTTPException(400, "检测结果已过期，请重新检测论文。")
             info = preview["paper"]
-            cfg = store.data.setdefault("config", {})
-            papers = list(cfg.get("papers", []))
-            if info["id"] in papers:
-                if is_archived(cfg, info["id"]):
-                    raise HTTPException(409, "这篇论文已在已归档列表中，可直接恢复监控。")
-                raise HTTPException(409, "这篇论文已经在监控列表中。")
-            if len(active_papers(cfg)) >= ACTIVE_LIMIT:
-                raise HTTPException(400, f"最多可同时监控 {ACTIVE_LIMIT} 篇活跃论文，请先归档已结束的论文。")
-            if len(papers) >= TOTAL_LIMIT:
-                raise HTTPException(400, f"论文总数已达上限（{TOTAL_LIMIT} 篇），请清理不需要的归档记录。")
-            migrate_accounts(cfg)
-            selected_id = preview.get("account_id")
-            if selected_id:
-                saved = cfg["accounts"].get(selected_id)
-                version = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest() if saved else None
-                if version != preview.get("account_version"):
-                    raise HTTPException(400, "账号信息已改变，请重新检测论文。")
-            if preview["account"]:
-                selected_id = save_account(cfg, **preview["account"])
-                if not cfg.get("default_account_id"):
-                    cfg["default_account_id"] = selected_id
-                    sync_default_account(cfg)
-            cfg["papers"] = papers + [info["id"]]
-            cfg.setdefault("paper_metadata", {})[info["id"]] = info
-            cfg.setdefault("paper_accounts", {})[info["id"]] = selected_id
-            store.data["enabled"] = True
-            store.save()
+            with settings_file_lock(store.directory, exclusive=True):
+                reconcile_pending_deletes_unlocked(store)
+                cfg = store.data.setdefault("config", {})
+                papers = list(cfg.get("papers", []))
+                if info["id"] in papers:
+                    if is_archived(cfg, info["id"]):
+                        raise HTTPException(409, "这篇论文已在已归档列表中，可直接恢复监控。")
+                    raise HTTPException(409, "这篇论文已经在监控列表中。")
+                if len(active_papers(cfg)) >= ACTIVE_LIMIT:
+                    raise HTTPException(400, f"最多可同时监控 {ACTIVE_LIMIT} 篇活跃论文，请先归档已结束的论文。")
+                if len(papers) >= TOTAL_LIMIT:
+                    raise HTTPException(400, f"论文总数已达上限（{TOTAL_LIMIT} 篇），请清理不需要的归档记录。")
+                backup_data = copy.deepcopy(store.data)
+                try:
+                    migrate_accounts(cfg)
+                    selected_id = preview.get("account_id")
+                    if selected_id:
+                        saved = cfg["accounts"].get(selected_id)
+                        version = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest() if saved else None
+                        if version != preview.get("account_version"):
+                            raise HTTPException(400, "账号信息已改变，请重新检测论文。")
+                    if preview["account"]:
+                        selected_id = save_account(cfg, **preview["account"])
+                        if not cfg.get("default_account_id"):
+                            cfg["default_account_id"] = selected_id
+                            sync_default_account(cfg)
+                    cfg["papers"] = papers + [info["id"]]
+                    cfg.setdefault("paper_metadata", {})[info["id"]] = info
+                    cfg.setdefault("paper_accounts", {})[info["id"]] = selected_id
+                    store.data["enabled"] = True
+                    store.save_unlocked()
+                except Exception:
+                    store.data = backup_data
+                    store._snapshot_worker_fields()
+                    raise
+                with closing(connect_state_db(str(store.directory / "monitor.sqlite3"))) as db:
+                    activate_paper_lifecycle(db, info["id"])
             app.state.previews.pop(data.preview_token, None)
             app.state.supervisor.restart()
         return {"message": "已添加监控，正在建立首次基线。"}
@@ -1497,17 +1749,18 @@ def create_app(directory=None, static_dir=None):
             if dbfile.exists():
                 db = connect_state_db(str(dbfile))
                 try:
-                    row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
-                    if row:
-                        snap = json.loads(row[0])
-                        prog = load_progress(db, pid, snap, metadata)
-                        v_id = canonical_venue(prog.get("venue_id") or metadata.get("venue_id"))
-                        schemas = load_score_schemas(db, pid, v_id)
-                        summary = summarize_snapshot_scores(
-                            snap, schemas=schemas, venue_prefs=venue_prefs_map.get(v_id), pid=pid,
-                        )
-                        snapshot_summary = build_snapshot_summary(summary, len(snap))
-                    cancelled_reminders = cancel_paper_reminders(db, pid, now=now)
+                    with read_transaction(db):
+                        snap = load_snapshot(db, pid)
+                        if snap:
+                            prog = load_progress(db, pid, snap, metadata)
+                            v_id = canonical_venue(prog.get("venue_id") or metadata.get("venue_id"))
+                            schemas = load_score_schemas(db, pid, v_id)
+                            summary = summarize_snapshot_scores(
+                                snap, schemas=schemas, venue_prefs=venue_prefs_map.get(v_id), pid=pid,
+                            )
+                            snapshot_summary = build_snapshot_summary(summary, len(snap))
+                    with outbox_dispatch_lock(dbfile):
+                        cancelled_reminders = cancel_paper_reminders(db, pid, now=now)
                     clear_silent_resync(db, pid)
                 finally:
                     db.close()
@@ -1596,20 +1849,23 @@ def create_app(directory=None, static_dir=None):
                 raise HTTPException(409, "访问账号在操作期间发生变化，请重试。")
             if len(active_papers(cfg)) >= ACTIVE_LIMIT:
                 raise HTTPException(400, f"最多可同时监控 {ACTIVE_LIMIT} 篇活跃论文，请先归档其他论文。")
-            db = connect_state_db(str(store.directory / "monitor.sqlite3"))
-            try:
-                if payload.silent_resync:
-                    set_silent_resync(db, pid)
-                else:
-                    clear_silent_resync(db, pid)
-            finally:
-                db.close()
-            cfg.setdefault("paper_accounts", {})[pid] = target_id
-            if detected_info:
-                cfg.setdefault("paper_metadata", {})[pid] = detected_info
-            cfg.get("paper_states", {}).pop(pid, None)
-            cfg.get("paper_failovers", {}).pop(pid, None)
-            store.save()
+            with settings_file_lock(store.directory, exclusive=True):
+                reconcile_pending_deletes_unlocked(store)
+                cfg = store.data.get("config", {})
+                if pid not in cfg.get("papers", []) or not is_archived(cfg, pid):
+                    raise HTTPException(409, "论文状态在操作期间发生变化，请重试。")
+                cfg.setdefault("paper_accounts", {})[pid] = target_id
+                if detected_info:
+                    cfg.setdefault("paper_metadata", {})[pid] = detected_info
+                cfg.get("paper_states", {}).pop(pid, None)
+                cfg.get("paper_failovers", {}).pop(pid, None)
+                store.save_unlocked()
+                with closing(connect_state_db(str(store.directory / "monitor.sqlite3"))) as db:
+                    activate_paper_lifecycle(db, pid)
+                    if payload.silent_resync:
+                        set_silent_resync(db, pid)
+                    else:
+                        clear_silent_resync(db, pid)
             app.state.supervisor.restart()
             new_state = paper_state(cfg, pid)
             act_count = len(active_papers(cfg))
@@ -1629,18 +1885,28 @@ def create_app(directory=None, static_dir=None):
     def check_single_monitor(pid: str, data: SingleCheckInput | None = None):
         payload = data or SingleCheckInput()
         store = app.state.store
-        with store.lock:
-            cfg = store.data.get("config", {})
-            if pid not in cfg.get("papers", []):
-                raise HTTPException(404, "未找到这篇监控论文。")
-            if is_archived(cfg, pid):
-                raise HTTPException(400, "已归档论文已停止监控，如需同步请先恢复监控。")
-            env = store.environment()
+        # Claim per-paper check slot FIRST so a duplicate concurrent /check returns HTTP 409
+        # immediately WITHOUT allocating a newer fetch_gen that would invalidate an active failover!
         with app.state.paper_check_lock:
             if pid in app.state.paper_checks:
                 raise HTTPException(409, "该论文正在同步中，请稍候。")
             app.state.paper_checks.add(pid)
         try:
+            with store.lock:
+                reconcile_pending_deletes(store)
+                cfg = store.data.get("config", {})
+                if pid not in cfg.get("papers", []):
+                    raise HTTPException(404, "未找到这篇监控论文。")
+                if is_archived(cfg, pid):
+                    raise HTTPException(400, "已归档论文已停止监控，如需同步请先恢复监控。")
+                env = store.environment()
+                with closing(connect_state_db(str(store.directory / "monitor.sqlite3"))) as db:
+                    lifecycle_id = activate_paper_lifecycle(db, pid)
+                    fetch_gen = allocate_fetch_generation(db, pid, expected_lifecycle_id=lifecycle_id)
+                if fetch_gen is None:
+                    raise HTTPException(404, "未找到这篇监控论文。")
+                env["MONITOR_FETCH_GEN"] = str(fetch_gen)
+                env["MONITOR_LIFECYCLE_ID"] = str(lifecycle_id)
             sync_result = sync_single_paper(pid, env, silent=payload.silent)
         finally:
             with app.state.paper_check_lock:
@@ -1666,35 +1932,43 @@ def create_app(directory=None, static_dir=None):
         payload = data or RemoveMonitorInput()
         store = app.state.store
         with store.lock:
-            cfg = store.data.get("config", {})
-            if pid not in cfg.get("papers", []):
-                raise HTTPException(404, "未找到这篇监控论文。")
-            cfg["papers"] = [p for p in cfg["papers"] if p != pid]
-            cfg.get("paper_metadata", {}).pop(pid, None)
-            cfg.get("paper_accounts", {}).pop(pid, None)
-            cfg.get("paper_states", {}).pop(pid, None)
-            cfg.get("paper_failovers", {}).pop(pid, None)
-            if not cfg["papers"]:
-                store.data["enabled"] = False
-            store.save()
-            dbfile = store.directory / "monitor.sqlite3"
-            if dbfile.exists():
-                db = connect_state_db(str(dbfile))
+            with settings_file_lock(store.directory, exclusive=True):
+                reconcile_pending_deletes_unlocked(store)
+                cfg = store.data.get("config", {})
+                if pid not in cfg.get("papers", []):
+                    raise HTTPException(404, "未找到这篇监控论文。")
+                backup_data = copy.deepcopy(store.data)
+                dbfile = store.directory / "monitor.sqlite3"
+                # Phase 1 (Tx1): persist delete intent ONLY to freeze concurrent/in-flight writes
+                # while keeping 100% of snapshots, timestamps, and score history intact.
+                with closing(connect_state_db(str(dbfile))) as db:
+                    mark_pending_paper_delete(db, pid, purge_snapshot=payload.purge_snapshot)
                 try:
-                    cancel_paper_reminders(db, pid)
-                    clear_silent_resync(db, pid)
-                    if payload.purge_snapshot:
-                        with db:
-                            db.execute("DELETE FROM snapshots WHERE paper=?", (pid,))
-                            db.execute("DELETE FROM checks WHERE paper=?", (pid,))
-                            db.execute("DELETE FROM check_errors WHERE paper=?", (pid,))
-                            db.execute("DELETE FROM milestone_reminders WHERE paper=?", (pid,))
-                            db.execute("DELETE FROM score_history WHERE paper=?", (pid,))
-                            clear_failover_cooldown(db, pid)
-                            db.execute("DELETE FROM progress_cache WHERE kind='paper' AND key=?", (pid,))
-                            db.execute("DELETE FROM progress_cache WHERE kind='paper_schema' AND key LIKE ?", (f"{pid}:%",))
-                finally:
-                    db.close()
+                    cfg["papers"] = [p for p in cfg["papers"] if p != pid]
+                    cfg.get("paper_metadata", {}).pop(pid, None)
+                    cfg.get("paper_accounts", {}).pop(pid, None)
+                    cfg.get("paper_states", {}).pop(pid, None)
+                    cfg.get("paper_failovers", {}).pop(pid, None)
+                    if not cfg["papers"]:
+                        store.data["enabled"] = False
+                    # Atomic settings.enc replace while holding settings.lock (Level 1).
+                    store.save_unlocked()
+                except Exception:
+                    # Roll back in-memory state and clear Tx1 delete intent: 0 history lost!
+                    store.data = backup_data
+                    store._snapshot_worker_fields()
+                    try:
+                        with closing(connect_state_db(str(dbfile))) as db:
+                            clear_pending_paper_delete(db, pid)
+                    except Exception:
+                        pass
+                    raise
+                # Phase 2 (Tx2): settings.enc is durably updated; acquire Level 2
+                # outbox_dispatch_lock BEFORE Tx2 so any worker past pre-transport verification
+                # finishes its in-flight transport call before Tx2 commits and HTTP 200 returns.
+                with outbox_dispatch_lock(dbfile):
+                    with closing(connect_state_db(str(dbfile))) as db:
+                        finalize_paper_delete(db, pid, purge_snapshot=payload.purge_snapshot)
             app.state.supervisor.restart()
         msg = "已永久移除论文及本地快照。" if payload.purge_snapshot else "已移除监控，本地历史记录仍保留。"
         return {"message": msg}
@@ -1999,8 +2273,12 @@ def create_app(directory=None, static_dir=None):
             # An explicit test uses the saved source even while automatic notifications are paused.
             env["FEISHU_WEBHOOK_URL"] = app.state.store.data["config"]["webhook"]
         try:
-            result = subprocess.run(build_subcommand("worker", "app.feishu_worker", "--test-notification"),
-                                    env=env, capture_output=True, timeout=30)
+            result = _run_tracked_subprocess(
+                build_subcommand("worker", "app.feishu_worker", "--test-notification"),
+                env=env,
+                timeout=30,
+                text=False,
+            )
         except subprocess.TimeoutExpired:
             raise HTTPException(502, "飞书请求超时，请检查服务器网络") from None
         if result.returncode:

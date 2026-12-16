@@ -197,18 +197,37 @@ def score_change_blocks(before, after, *, schemas=None, venue_prefs=None, lang=N
     return blocks
 
 
-_BACKFILL_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "tmdate"))
+VOLATILE_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "mdate", "tmdate"))
+EXTRA_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "tmdate"))
+_BACKFILL_TIMESTAMP_KEYS = VOLATILE_TIMESTAMP_KEYS
 
 
-def _note_unchanged(old, new):
+def _semantic_note(note):
+    if not isinstance(note, dict):
+        return note
+    return {k: v for k, v in note.items() if k not in VOLATILE_TIMESTAMP_KEYS}
+
+
+def notes_semantically_equal(old, new):
+    """Return True if two note dicts are identical ignoring volatile timestamp metadata."""
     if old == new:
         return True
     if not isinstance(old, dict) or not isinstance(new, dict):
         return False
-    extra_keys = set(new) - set(old)
-    if not extra_keys or not extra_keys.issubset(_BACKFILL_TIMESTAMP_KEYS):
+    return _semantic_note(old) == _semantic_note(new)
+
+
+def snapshots_semantically_equal(before, after):
+    """Return True if two snapshots have the same note IDs and semantically equal notes."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
         return False
-    return set(old).issubset(set(new)) and all(new.get(k) == v for k, v in old.items())
+    if set(before) != set(after):
+        return False
+    return all(notes_semantically_equal(before[nid], after[nid]) for nid in after)
+
+
+def _note_unchanged(old, new):
+    return notes_semantically_equal(old, new)
 
 
 def content_change_blocks(pid, before, after, *, schemas=None, venue_prefs=None, lang=None):
@@ -216,7 +235,7 @@ def content_change_blocks(pid, before, after, *, schemas=None, venue_prefs=None,
     type_labels = t["type_labels"]
     blocks = []
     old_parsed, new_parsed = _parse_review_pair(before, after, schemas=schemas, venue_prefs=venue_prefs)
-    changed = [(nid, before.get(nid), after[nid]) for nid in sorted(after) if not _note_unchanged(before.get(nid), after[nid])]
+    changed = [(nid, before.get(nid), after[nid]) for nid in sorted(after) if not notes_semantically_equal(before.get(nid), after[nid])]
     for nid, old, note in changed:
         kind = t["paper_info"] if nid == pid else type_labels.get(note_kind(note), type_labels["other"])
         who = reviewer_name(note, "")
@@ -250,7 +269,7 @@ def content_change_blocks(pid, before, after, *, schemas=None, venue_prefs=None,
             lines.append(t["removed_fields"] + markdown(", ".join(removed), 100))
         if lines:
             blocks.append(md("**" + markdown(heading, 100) + "**\n" + "\n".join(lines)))
-        elif not skipped and old != note:
+        elif not skipped and not notes_semantically_equal(old, note):
             blocks.append(md("**" + markdown(heading, 100) + f"**\n{t['metadata_updated']}"))
     for nid in sorted(set(before) - set(after)):
         blocks.append(

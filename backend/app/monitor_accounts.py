@@ -149,11 +149,14 @@ def persist_paper_failover(
     to_account_id,
     reason,
     switched_at=None,
+    before_commit_check=None,
+    commit_lock=None,
 ):
     """Atomically switch config.paper_accounts[pid] and record non-sensitive failover metadata.
 
-    Uses cross-process settings.lock and optimistic CAS on expected_from_account_id so a
-    concurrent manual account switch or paper removal in the web console is never clobbered.
+    Obeys the universal lock order (Level 1: settings.lock -> Level 2: optional SQLite
+    BEGIN IMMEDIATE commit_lock) so no concurrent higher fetch_gen or permanent delete can
+    commit between validation and os.replace(tmp, settings.enc).
     """
     from .paper_lifecycle import is_archived
 
@@ -163,7 +166,10 @@ def persist_paper_failover(
     if not key_path.exists() or not enc_path.exists():
         return None
     ts = time.time() if switched_at is None else float(switched_at)
-    with settings_file_lock(root, exclusive=True):
+
+    def _apply_unlocked():
+        if before_commit_check is not None and not before_commit_check():
+            return None
         if not enc_path.exists():
             return None
         cipher = Fernet(key_path.read_bytes())
@@ -196,6 +202,14 @@ def persist_paper_failover(
         normalize_paper_failovers(cfg)
         atomic_write_bytes(enc_path, cipher.encrypt(json.dumps(data).encode()))
         return entry
+
+    with settings_file_lock(root, exclusive=True):
+        if commit_lock is not None:
+            with commit_lock() as allowed:
+                if not allowed:
+                    return None
+                return _apply_unlocked()
+        return _apply_unlocked()
 
 
 def save_account(config, username, password, totp_secret=None):

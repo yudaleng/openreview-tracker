@@ -1,6 +1,6 @@
 [project]
 name = "openreview-tracker"
-version = "0.1.4"
+version = "0.1.5"
 description = "Local-first & self-hosted OpenReview paper monitor and tracking workbench with multi-channel notifications, multi-dimensional score tracking, and 2FA session management"
 requires-python = ">=3.10"
 dependencies = [

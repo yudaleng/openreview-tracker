@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-DEFAULT_APP_VERSION = "0.1.4"
+DEFAULT_APP_VERSION = "0.1.5"
 DEFAULT_GITHUB_REPO = "yudaleng/openreview-tracker"
 
 _PYPROJECT_VERSION_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
