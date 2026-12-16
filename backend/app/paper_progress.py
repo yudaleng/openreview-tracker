@@ -56,25 +56,25 @@ def cached(db, kind, key):
         return None
 
 
-def _is_paper_gen_current(db, pid, fetch_gen) -> bool:
-    if fetch_gen is None or db is None:
+def _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id=None) -> bool:
+    if pid is None or db is None:
         return True
     from .feishu_worker import is_fetch_generation_current
-    return is_fetch_generation_current(db, pid, fetch_gen)
+    return is_fetch_generation_current(db, pid, fetch_gen, expected_lifecycle_id=lifecycle_id)
 
 
-def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None):
+def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None):
     row = cached(db, kind, key)
     if row and row['next_try'] > now:
         return False
     # Persist the cooldown before network access, including when the worker times out.
-    if fetch_gen is not None and paper_pid is not None:
+    if paper_pid is not None:
         started_tx = False
         if not db.in_transaction:
             db.execute('BEGIN IMMEDIATE')
             started_tx = True
         try:
-            if not _is_paper_gen_current(db, paper_pid, fetch_gen):
+            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
                 if started_tx:
                     db.commit()
                 return False
@@ -93,14 +93,16 @@ def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None):
     return True
 
 
-def _save(db, kind, key, data, now, ttl, *, paper_pid=None, fetch_gen=None):
-    if fetch_gen is not None and paper_pid is not None:
+def _save(db, kind, key, data, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None):
+    if paper_pid is not None:
         started_tx = False
         if not db.in_transaction:
             db.execute('BEGIN IMMEDIATE')
             started_tx = True
         try:
-            if not _is_paper_gen_current(db, paper_pid, fetch_gen):
+            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+                if kind == 'venue':
+                    db.execute("DELETE FROM progress_cache WHERE kind='venue' AND key=? AND checked_at=0", (key,))
                 if started_tx:
                     db.commit()
                 return False
@@ -119,14 +121,16 @@ def _save(db, kind, key, data, now, ttl, *, paper_pid=None, fetch_gen=None):
     return True
 
 
-def _failed(db, kind, key, now, *, paper_pid=None, fetch_gen=None):
-    if fetch_gen is not None and paper_pid is not None:
+def _failed(db, kind, key, now, *, paper_pid=None, fetch_gen=None, lifecycle_id=None):
+    if paper_pid is not None:
         started_tx = False
         if not db.in_transaction:
             db.execute('BEGIN IMMEDIATE')
             started_tx = True
         try:
-            if not _is_paper_gen_current(db, paper_pid, fetch_gen):
+            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+                if kind == 'venue':
+                    db.execute("DELETE FROM progress_cache WHERE kind='venue' AND key=? AND checked_at=0", (key,))
                 if started_tx:
                     db.commit()
                 return
@@ -290,16 +294,16 @@ def load_score_schemas(db, pid, venue_id=None):
     return merged
 
 
-def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None):
+def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None, lifecycle_id=None):
     """Optional metadata fetch; failures never invalidate a successful paper read."""
     if client is None or root is None: return
-    if not _is_paper_gen_current(db, pid, fetch_gen):
+    if not _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id):
         return
     now = time.time() if now is None else now
-    raw = root.to_json()
-    raw['domain'] = getattr(root, 'domain', None)
+    raw = root.to_json() if hasattr(root, 'to_json') else dict(root)
+    raw['domain'] = getattr(root, 'domain', None) or raw.get('domain')
     venue = canonical_venue(raw['domain'] or metadata_from_note(raw)['venue_id'])
-    if _attempt(db, 'paper', pid, now, 3600, paper_pid=pid, fetch_gen=fetch_gen):
+    if _attempt(db, 'paper', pid, now, 3600, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id):
         try:
             with open(os.devnull, 'w') as quiet, redirect_stdout(quiet):
                 invitations = client.get_all_invitations(replyForum=pid)
@@ -311,7 +315,10 @@ def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None):
             windows = [w for i in invitations if (w := invitation_window(i))]
             paper_kinds = {w['kind'] for w in windows}
             windows += [w for i in venue_invitations if (w := invitation_window(i)) and w['kind'] not in paper_kinds]
-            if not _save(db, 'paper', pid, {'venue_id': venue, 'windows': windows}, now, 3600, paper_pid=pid, fetch_gen=fetch_gen):
+            if not _save(
+                db, 'paper', pid, {'venue_id': venue, 'windows': windows}, now, 3600,
+                paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id,
+            ):
                 return
             try:
                 from .score_parser import extract_schemas_from_invitations
@@ -319,18 +326,32 @@ def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None):
                 paper_schemas = extract_schemas_from_invitations(invitations, [])
                 if venue:
                     for note_kind_key, fields in venue_schemas.items():
-                        _save(db, 'schema', f'{venue}:{note_kind_key}', {'venue_id': venue, 'fields': fields}, now, 86400)
+                        _save(
+                            db, 'schema', f'{venue}:{note_kind_key}', {'venue_id': venue, 'fields': fields},
+                            now, 86400, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id,
+                        )
                 for note_kind_key, fields in paper_schemas.items():
-                    _save(db, 'paper_schema', f'{pid}:{note_kind_key}', {'venue_id': venue, 'fields': fields}, now, 86400, paper_pid=pid, fetch_gen=fetch_gen)
+                    _save(
+                        db, 'paper_schema', f'{pid}:{note_kind_key}', {'venue_id': venue, 'fields': fields},
+                        now, 86400, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id,
+                    )
             except Exception:
                 pass  # Schema caching is optional and must never fail progress refresh.
         except Exception:
-            _failed(db, 'paper', pid, now, paper_pid=pid, fetch_gen=fetch_gen)
-    if not _is_paper_gen_current(db, pid, fetch_gen):
+            _failed(db, 'paper', pid, now, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id)
+    if not _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id):
         return
     try:
         from .conference_schedules import refresh_shared
-        refresh_shared(db, venue, client, now=now)
+        refresh_shared(
+            db,
+            venue,
+            client,
+            now=now,
+            paper_pid=pid,
+            fetch_gen=fetch_gen,
+            lifecycle_id=lifecycle_id,
+        )
     except Exception:
         pass  # A shared-calendar error must never invalidate a successful paper read.
 

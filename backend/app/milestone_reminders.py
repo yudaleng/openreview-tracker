@@ -212,7 +212,8 @@ def cancel_paper_reminders(db, pid, now=None):
     """Immediately skip pending/queued reminders for an archived/removed paper and retract outbox rows."""
     import time as _time
     now = _time.time() if now is None else now
-    with db:
+
+    def _apply():
         rows = db.execute(
             "SELECT id, outbox_id FROM milestone_reminders WHERE paper=? AND status IN ('pending','queued')",
             (pid,),
@@ -226,4 +227,9 @@ def cancel_paper_reminders(db, pid, now=None):
                 "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
                 (now, key),
             )
-    return len(rows)
+        return len(rows)
+
+    if db.in_transaction:
+        return _apply()
+    with db:
+        return _apply()

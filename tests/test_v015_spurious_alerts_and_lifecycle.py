@@ -15,15 +15,18 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 import openreview
 
+from app import account_failover as af
+from app import conference_schedules as cs
 from app import desktop_entry
 from app import feishu_cards as fc
 from app import feishu_worker as w
 from app import milestone_reminders as mr
+from app import monitor_accounts as ma
 from app import paper_progress as pp
 from app import platform_compat as pc
 from app import score_history as sh
 from app.check_diagnostics import RequestFailure
-from app.monitor_web import Store, Supervisor, create_app
+from app.monitor_web import Store, Supervisor, create_app, reconcile_pending_deletes
 
 HEADERS = {"X-Monitor-Request": "1"}
 
@@ -2758,19 +2761,15 @@ time.sleep(30)
             failover_fetch_calls = []
             c_result = {}
 
-            def _blocking_primary_403(pid, with_context=False, username="", password="", **kw):
+            def _blocking_primary_403(pid, with_context=False, credentials=None, allow_login=True, **kw):
+                username = credentials[0] if isinstance(credentials, tuple) and credentials else ""
                 if username == "u2@example.com":
                     failover_fetch_calls.append(username)
                     snap = _make_snap(pid, 8, 1700000008000)
                     return (snap, None, snap[pid]) if with_context else snap
                 c_in_primary.set()
                 self.assertTrue(c_release_primary.wait(timeout=5.0))
-                raise RequestFailure(
-                    "HTTP 403 Forbidden",
-                    category="permission",
-                    endpoint="/notes",
-                    http_status=403,
-                )
+                raise RequestFailure("permission", "/notes", 403)
 
             with (
                 patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": app_dir, "STATE_DB": db_path}, clear=False),
@@ -2794,34 +2793,70 @@ time.sleep(30)
                 t_c.start()
                 self.assertTrue(c_in_primary.wait(timeout=5.0))
 
-                # While old gen=2 is blocked inside primary fetch_snapshot: purge P53C (tombstone -> 3),
-                # re-add bound to acct1, and commit score 9 (gen=4).
+                # While old gen=2 is blocked inside primary fetch_snapshot: purge P53C (tombstone -> 3, active=0),
+                # re-add bound to acct1 (activate_paper_lifecycle -> active=1, lifecycle_id=3), and commit score 9 (gen=4).
                 with closing(w.connect(db_path)) as conn_live:
-                    with conn_live:
-                        w.tombstone_paper_generation(conn_live, "P53C")
-                        conn_live.execute("DELETE FROM snapshots WHERE paper='P53C'")
-                        conn_live.execute("DELETE FROM note_timestamps WHERE paper='P53C'")
-                        conn_live.execute("DELETE FROM score_history WHERE paper='P53C'")
-                        conn_live.execute("DELETE FROM checks WHERE paper='P53C'")
-                        conn_live.execute("DELETE FROM check_errors WHERE paper='P53C'")
-                        conn_live.execute("DELETE FROM progress_cache WHERE key='P53C' OR key LIKE 'P53C:%'")
-                    gen_4 = w.allocate_fetch_generation(conn_live, "P53C")
+                    w.finalize_paper_delete(conn_live, "P53C", purge_snapshot=True)
+                    new_lc = w.activate_paper_lifecycle(conn_live, "P53C")
+                    self.assertEqual(new_lc, 3)
+                    gen_4 = w.allocate_fetch_generation(conn_live, "P53C", expected_lifecycle_id=new_lc)
                     self.assertEqual(gen_4, 4)
-                    w.observe(conn_live, "P53C", _make_snap("P53C", 9, 1700000009000), silent=True, fetch_gen=gen_4)
+                    w.observe(
+                        conn_live,
+                        "P53C",
+                        _make_snap("P53C", 9, 1700000009000),
+                        silent=True,
+                        fetch_gen=gen_4,
+                        expected_lifecycle_id=new_lc,
+                    )
 
-                # Unblock primary fetch -> raises 403 -> triggers attempt_account_failover with SAME stale_gen=2!
+                # Unblock primary fetch -> raises real 403 -> triggers attempt_account_failover with SAME stale_gen=2!
                 c_release_primary.set()
                 t_c.join(timeout=5.0)
                 self.assertFalse(c_result["res"]["changed"])
                 self.assertFalse(c_result["res"]["notified"])
 
-                # Also directly verify stale refresh_progress (Round 5 P2) writes 0 progress_cache rows!
-                with closing(w.connect(db_path)) as conn_stale:
-                    fake_root = _make_snap("P53C", 8, 1700000008000)["P53C"]
-                    pp.refresh_progress(conn_stale, "P53C", None, fake_root, now=time.time(), fetch_gen=stale_gen)
+                # Also directly verify stale refresh_progress with a REAL stub client writes 0 paper/venue rows!
+                class _StubRoot:
+                    domain = "ICLR.cc/2026/Conference"
+
+                    def __init__(self, payload):
+                        self._payload = payload
+
+                    def to_json(self):
+                        return dict(self._payload)
+
+                class _StubClient:
+                    def get_all_invitations(self, replyForum=None):
+                        return [{
+                            "id": "ICLR.cc/2026/Conference/Submission1/-/Official_Review",
+                            "cdate": 1700000000000,
+                            "duedate": 1701000000000,
+                        }]
+
+                    def get_invitations(self, prefix=None, limit=1000):
+                        return []
+
+                with (
+                    closing(w.connect(db_path)) as conn_stale,
+                    patch.object(
+                        cs,
+                        "automatic_schedule",
+                        return_value={"venue_id": "ICLR.cc/2026/Conference", "events": [], "method": "automatic"},
+                    ),
+                ):
+                    fake_root = _StubRoot(_make_snap("P53C", 8, 1700000008000)["P53C"])
+                    pp.refresh_progress(
+                        conn_stale,
+                        "P53C",
+                        _StubClient(),
+                        fake_root,
+                        now=time.time(),
+                        fetch_gen=stale_gen,
+                    )
 
             # Verify backup account was NEVER probed, settings.enc STILL maps P53C -> acct1, gen stayed (4, 4),
-            # score 9 intact, 0 progress_cache pollution, 0 outbox alerts!
+            # score 9 intact, 0 progress_cache pollution (paper OR venue!), 0 outbox alerts!
             self.assertEqual(failover_fetch_calls, [])
             reloaded = Store(app_dir)
             self.assertEqual(reloaded.data["config"]["paper_accounts"].get("P53C"), "acct1")
@@ -2834,8 +2869,915 @@ time.sleep(30)
                 snap_c = w.load_snapshot(db, "P53C")
                 self.assertEqual(snap_c["P53C_R1"]["content"]["rating"]["value"], "9: score 9")
                 self.assertEqual(db.execute("SELECT count(*) FROM progress_cache WHERE key='P53C'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM progress_cache WHERE kind='venue'").fetchone()[0], 0)
                 self.assertEqual(db.execute("SELECT count(*) FROM check_errors WHERE paper='P53C'").fetchone()[0], 0)
                 self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_r6_p1_1_windows_cim_timeout_parent_pid_reuse_and_other_db_unblock(self):
+        """R6-P1-1: Windows first-scan CIM timeout defers launch; parent PID reuse is detected via CreationDate; proven other-DB unblocks."""
+        win_exe = r"C:\Program Files\OpenReview Tracker\sidecar\openreview-tracker-server.exe"
+        win_dir = r"C:\Users\alice\AppData\Roaming\OpenReviewTracker"
+        win_db = win_dir + r"\monitor.sqlite3"
+        foreign_db = r"C:\Users\alice\AppData\Roaming\OtherInstance\monitor.sqlite3"
+
+        # --- Subtest A: First-scan CIM timeout (4s) returns scan_incomplete=True -> Supervisor defers launch (0 spawns) ---
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            with store.lock:
+                store.data["enabled"] = True
+                store.data["config"] = {"papers": ["P61"], "accounts": {}}
+                store.save()
+            sup = Supervisor(store)
+
+            cim_calls = {"n": 0}
+
+            def _cim_timeout_then_ok(cmd, **kw):
+                cim_calls["n"] += 1
+                if cim_calls["n"] == 1:
+                    raise subprocess.TimeoutExpired(cmd, 4)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": "tok-61"}, clear=False),
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "executable", win_exe),
+                patch.object(pc.sys, "platform", "win32"),
+                patch.object(pc.subprocess, "run", side_effect=_cim_timeout_then_ok),
+                patch("app.monitor_web.process_start_time", return_value="134103620967890000"),
+                patch("app.monitor_web.subprocess.Popen") as popen_mock,
+            ):
+                # Round 1: CIM times out on very first scan (still_alive_pids is empty!) -> MUST defer!
+                self.assertFalse(sup.start())
+                popen_mock.assert_not_called()
+                self.assertTrue(sup._deferred_for_legacy_orphan)
+                self.assertTrue(any("扫描未完成" in line for line in sup.logs))
+
+                # Round 2: CIM succeeds with clean empty result -> unblocks and launches worker!
+                fake_proc = popen_mock.return_value
+                fake_proc.stdout = iter([])
+                fake_proc.poll.return_value = None
+                self.assertTrue(sup.start())
+                popen_mock.assert_called_once()
+                self.assertFalse(sup._deferred_for_legacy_orphan)
+
+        # --- Subtest B: Windows parent PID reuse detected via CreationDate/CreationFileTime in BOTH filters ---
+        t_child = 134103620967890000
+        raw_reuse_parent = json.dumps([
+            # Worker 7101 whose original parent exited; Windows reused PID 9101 5s LATER (null exe/cmdline like system proc)
+            {
+                "ProcessId": 7101,
+                "ParentProcessId": 9101,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "/Date(1797424496789)/",
+                "CreationFileTime": t_child,
+            },
+            {
+                "ProcessId": 9101,
+                "ParentProcessId": 4,
+                "ExecutablePath": None,
+                "CommandLine": None,
+                "CreationDate": "/Date(1797424501789)/",
+                "CreationFileTime": t_child + 50_000_000,
+            },
+            # Worker 7102 whose genuine parent 9102 started 5s EARLIER -> NOT an orphan!
+            {
+                "ProcessId": 7102,
+                "ParentProcessId": 9102,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker --state-db "{win_db}"',
+                "CreationDate": "/Date(1797424496789)/",
+                "CreationFileTime": t_child,
+            },
+            {
+                "ProcessId": 9102,
+                "ParentProcessId": 4,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --desktop-mode',
+                "CreationDate": "/Date(1797424491789)/",
+                "CreationFileTime": t_child - 50_000_000,
+            },
+        ])
+        parsed_parent_reuse = pc._parse_windows_cim_processes(raw_reuse_parent)
+        self.assertEqual([e["pid"] for e in parsed_parent_reuse], [7101, 9101, 7102, 9102])
+
+        # Structural filter MUST include 7101 (reused parent) and EXCLUDE 7102 (genuine older parent).
+        structural = pc._find_structural_windows_orphan_candidates(
+            parsed_parent_reuse,
+            current_pid=9999,
+            expected_exe=win_exe,
+            pid_alive_fn=lambda p: p in {7101, 9101, 7102, 9102},
+        )
+        self.assertEqual([e["pid"] for e in structural], [7101])
+
+        # Full cleanup MUST open 7101, verify CreationFileTime, read same-DB PEB, and terminate 7101 (never 7102).
+        alive_b = {7101, 9101, 7102, 9102}
+        terminated_b = []
+
+        class _Kernel32B:
+            def OpenProcess(self, access, inherit, pid):
+                return 301 if int(pid) == 7101 else 0
+
+            def TerminateProcess(self, handle, code):
+                terminated_b.append(handle)
+                alive_b.discard(7101)
+                return 1
+
+            def WaitForSingleObject(self, handle, timeout_ms):
+                return 0
+
+            def CloseHandle(self, handle):
+                return 1
+
+        with (
+            patch.object(pc.sys, "platform", "win32"),
+            patch.object(pc, "_list_process_entries", return_value=parsed_parent_reuse),
+            patch.object(pc, "read_worker_owner_record", return_value=None),
+            patch.object(pc, "_get_win32_kernel32", return_value=(_Kernel32B(), object, object)),
+            patch.object(pc, "_windows_handle_creation_time", return_value=str(t_child + 100)),
+            patch.object(pc, "_read_windows_process_env", return_value={"STATE_DB": win_db}),
+            patch.object(pc, "is_process_alive", side_effect=lambda p, **kw: int(p) in alive_b),
+        ):
+            res_b = pc.cleanup_legacy_orphan_workers(
+                target_data_dir=win_dir,
+                target_state_db=win_db,
+                expected_exe=win_exe,
+            )
+        self.assertEqual(terminated_b, [301])
+        self.assertEqual(res_b.terminated_pids, [7101])
+        self.assertEqual(res_b.still_alive_pids, [])
+
+        # --- Subtest C: Survivor blocked in Round 1 (PEB unreadable) -> proven foreign DB in Round 2 -> unblocks! ---
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            with store.lock:
+                store.data["enabled"] = True
+                store.data["config"] = {"papers": ["P61C"], "accounts": {}}
+                store.save()
+            sup = Supervisor(store)
+
+            t_7103 = 134103620969890000
+            entries_c = pc._parse_windows_cim_processes(json.dumps([{
+                "ProcessId": 7103,
+                "ParentProcessId": 9903,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "/Date(1797424496989)/",
+                "CreationFileTime": t_7103,
+            }]))
+            peb_rounds = iter([None, {"STATE_DB": foreign_db}])
+            terminated_c = []
+
+            class _Kernel32C:
+                def OpenProcess(self, access, inherit, pid):
+                    return 401 if int(pid) == 7103 else 0
+
+                def TerminateProcess(self, handle, code):
+                    terminated_c.append(handle)
+                    return 1
+
+                def WaitForSingleObject(self, handle, timeout_ms):
+                    return 0
+
+                def CloseHandle(self, handle):
+                    return 1
+
+            with (
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": "tok-61c"}, clear=False),
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "executable", win_exe),
+                patch.object(pc.sys, "platform", "win32"),
+                patch.object(pc, "_list_process_entries", return_value=entries_c),
+                patch.object(pc, "read_worker_owner_record", return_value=None),
+                patch.object(pc, "_get_win32_kernel32", return_value=(_Kernel32C(), object, object)),
+                patch.object(pc, "_windows_handle_creation_time", return_value=str(t_7103)),
+                patch.object(pc, "_read_windows_process_env", side_effect=lambda *a, **kw: next(peb_rounds)),
+                patch.object(pc, "is_process_alive", side_effect=lambda p, **kw: int(p) == 7103),
+                patch("app.monitor_web.is_process_alive", side_effect=lambda p, **kw: int(p) == 7103),
+                patch("app.monitor_web.process_start_time", return_value=str(t_7103)),
+                patch("app.monitor_web.subprocess.Popen") as popen_mock,
+            ):
+                # Round 1: PEB unreadable -> fail-closed defer, 7103 recorded in _pending_orphan_survivors.
+                self.assertFalse(sup.start())
+                popen_mock.assert_not_called()
+                self.assertEqual(sup._pending_orphan_survivors, {7103: str(t_7103)})
+
+                # Round 2: 7103 STILL alive, PEB proves foreign DB -> proven_other_db_pids unblocks immediately!
+                fake_proc = popen_mock.return_value
+                fake_proc.stdout = iter([])
+                fake_proc.poll.return_value = None
+                self.assertTrue(sup.start())
+                self.assertEqual(terminated_c, [])
+                self.assertEqual(sup._pending_orphan_survivors, {})
+                popen_mock.assert_called_once()
+
+    def test_r6_p1_2_windows_peb_settings_dir_only_and_truncated_buffer_fail_closed(self):
+        """R6-P1-2: Windows PEB with ONLY MONITOR_SETTINGS_DIR or truncated STATE_DB NEVER terminates and stays deferred."""
+        win_exe = r"C:\Program Files\OpenReview Tracker\sidecar\openreview-tracker-server.exe"
+        win_dir = r"C:\Users\alice\AppData\Roaming\OpenReviewTracker"
+        win_db = win_dir + r"\monitor.sqlite3"
+
+        # 1) Truncated UTF-16LE PEB buffer without trailing NUL MUST drop incomplete trailing STATE_DB entry!
+        trunc_only_state = f"Path=C:\\Windows\x00STATE_DB={win_db}".encode("utf-16-le")
+        self.assertEqual(pc._parse_windows_env_block_utf16(trunc_only_state), {})
+
+        # Complete MONITOR_SETTINGS_DIR followed by truncated STATE_DB -> STATE_DB dropped, only MONITOR_SETTINGS_DIR left.
+        trunc_after_dir = (
+            f"MONITOR_SETTINGS_DIR={win_dir}\x00STATE_DB={win_db}"
+        ).encode("utf-16-le")
+        parsed_trunc = pc._parse_windows_env_block_utf16(trunc_after_dir)
+        self.assertEqual(parsed_trunc, {"MONITOR_SETTINGS_DIR": win_dir})
+        self.assertNotIn("STATE_DB", parsed_trunc)
+
+        # 2) Real cleanup on two Windows orphans:
+        #    - 7201: PEB has ONLY complete MONITOR_SETTINGS_DIR (no STATE_DB) -> MUST NOT terminate, stays in still_alive_pids!
+        #    - 7202: PEB was truncated mid-STATE_DB (parsed via _parse_windows_env_block_utf16) -> MUST NOT terminate, stays in still_alive_pids!
+        ft_7201 = 134103620967890000
+        ft_7202 = 134103620968890000
+        entries = pc._parse_windows_cim_processes(json.dumps([
+            {
+                "ProcessId": 7201,
+                "ParentProcessId": 9901,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "/Date(1797424496789)/",
+                "CreationFileTime": ft_7201,
+            },
+            {
+                "ProcessId": 7202,
+                "ParentProcessId": 9902,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker',
+                "CreationDate": "/Date(1797424496889)/",
+                "CreationFileTime": ft_7202,
+            },
+        ]))
+        raw_settings_only = f"MONITOR_SETTINGS_DIR={win_dir}\x00\x00".encode("utf-16-le")
+        peb_by_pid = {
+            7201: pc._parse_windows_env_block_utf16(raw_settings_only),
+            7202: pc._parse_windows_env_block_utf16(trunc_after_dir),
+        }
+        terminated = []
+
+        class _GuardKernel32:
+            def OpenProcess(self, access, inherit, pid):
+                return 501 if int(pid) == 7201 else 502
+
+            def TerminateProcess(self, handle, code):
+                terminated.append(handle)
+                return 1
+
+            def WaitForSingleObject(self, handle, timeout_ms):
+                return 0
+
+            def CloseHandle(self, handle):
+                return 1
+
+        with (
+            patch.object(pc.sys, "platform", "win32"),
+            patch.object(pc, "_list_process_entries", return_value=entries),
+            patch.object(pc, "read_worker_owner_record", return_value=None),
+            patch.object(pc, "_get_win32_kernel32", return_value=(_GuardKernel32(), object, object)),
+            patch.object(
+                pc,
+                "_windows_handle_creation_time",
+                side_effect=lambda k32, ft, h: str(ft_7201 if h == 501 else ft_7202),
+            ),
+            patch.object(pc, "_read_windows_process_env", side_effect=lambda pid, **kw: peb_by_pid[pid]),
+            patch.object(pc, "is_process_alive", side_effect=lambda p, **kw: int(p) in {7201, 7202}),
+        ):
+            res = pc.cleanup_legacy_orphan_workers(
+                target_data_dir=win_dir,
+                target_state_db=win_db,
+                expected_exe=win_exe,
+            )
+
+        self.assertEqual(terminated, [])
+        self.assertEqual(res.terminated_pids, [])
+        self.assertEqual(res.proven_other_db_pids, {})
+        self.assertEqual(res.still_alive_pids, [7201, 7202])
+
+        # Also verify find_legacy_orphan_worker_entries itself rejects MONITOR_SETTINGS_DIR-only on win32!
+        self.assertEqual(
+            pc.find_legacy_orphan_worker_pids(
+                [{**entries[0], "env": {"MONITOR_SETTINGS_DIR": win_dir}}],
+                current_pid=9999,
+                target_data_dir=win_dir,
+                target_state_db=win_db,
+                expected_exe=win_exe,
+                platform_name="win32",
+                pid_alive_fn=lambda p: False,
+            ),
+            [],
+        )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX real subprocess SIGTERM lifecycle test")
+    def test_r6_p1_3_scheduled_worker_sigterm_before_alloc_and_lifecycle_mismatch_cannot_resurrect(self):
+        """R6-P1-3: Real feishu_worker.main() paused before allocate_fetch_generation + FastAPI delete + SIGTERM writes 0 rows."""
+        repo_backend = str(Path(__file__).resolve().parent.parent / "backend")
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            ready_file = Path(app_dir) / "worker.ready"
+            release_file = Path(app_dir) / "worker.release"
+
+            # Seed P63 and P63B as active papers with lifecycle_id=1.
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(w.activate_paper_lifecycle(db, "P63"), 1)
+                self.assertEqual(w.activate_paper_lifecycle(db, "P63B"), 1)
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P63", "P63B"],
+                    "paper_accounts": {"P63": None, "P63B": None},
+                    "paper_metadata": {
+                        "P63": {"title": "Resurrection Guard P63", "venue": "ICLR 2026", "venue_id": "ICLR.cc/2026/Conference"},
+                        "P63B": {"title": "Resurrection Guard P63B", "venue": "ICLR 2026", "venue_id": "ICLR.cc/2026/Conference"},
+                    },
+                    "accounts": {},
+                }
+                store.save()
+
+            # Spawn a REAL POSIX subprocess running real app.feishu_worker.main() paused right BEFORE
+            # allocate_fetch_generation() (after passing the loop stop check!).
+            child_code = f"""
+import json, os, sys, time
+from pathlib import Path
+from app import feishu_worker as w
+
+ready = Path({str(ready_file)!r})
+release = Path({str(release_file)!r})
+orig_alloc = w.allocate_fetch_generation
+
+def pausing_alloc(db, pid, *args, **kwargs):
+    if pid == "P63" and not ready.exists():
+        ready.write_text(str(os.getpid()), encoding="utf-8")
+        deadline = time.monotonic() + 10.0
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    return orig_alloc(db, pid, *args, **kwargs)
+
+def fake_fetch(pid, with_context=False, **kw):
+    snap = {{
+        pid: {{"id": pid, "content": {{"title": {{"value": "Should Never Save"}}, "venue": {{"value": "ICLR 2026"}}}}}},
+        pid + "_R1": {{
+            "id": pid + "_R1", "replyto": pid, "tcdate": 1700000001000, "tmdate": 1700000008000,
+            "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+            "signatures": ["ICLR.cc/2026/Conference/Reviewer_Z"],
+            "content": {{"rating": {{"value": "8: score 8"}}, "summary": {{"value": "zombie"}}}},
+        }},
+    }}
+    return (snap, None, None) if with_context else snap
+
+w.allocate_fetch_generation = pausing_alloc
+w.fetch_snapshot = fake_fetch
+w.deliver = lambda *a, **kw: 0
+sys.argv = ["app.feishu_worker", "--state-db", {db_path!r}]
+w.main()
+"""
+            env = os.environ.copy()
+            env.update({
+                "PYTHONPATH": repo_backend,
+                "PAPER_IDS": "P63",
+                "PAPER_LIFECYCLE_MAP": json.dumps({"P63": 1}),
+                "STATE_DB": db_path,
+                "MONITOR_SETTINGS_DIR": app_dir,
+                "POLL_INTERVAL_SECONDS": "60",
+            })
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 8.0
+                while not ready_file.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(proc.poll(), "Worker exited prematurely before reaching allocate barrier")
+                    time.sleep(0.02)
+                self.assertTrue(ready_file.exists(), "Worker did not reach allocate_fetch_generation barrier")
+
+                token = "test-desktop-token-0123456789abcdef"
+                hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+                with (
+                    patch("app.monitor_web.Supervisor.start"),
+                    patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+                ):
+                    with TestClient(create_app(app_dir)) as client:
+                        # Attach the real subprocess to Supervisor so permanent delete sends real SIGTERM!
+                        client.app.state.supervisor.process = proc
+
+                        def _release_soon():
+                            time.sleep(0.15)
+                            release_file.write_text("go", encoding="utf-8")
+
+                        t_rel = threading.Thread(target=_release_soon)
+                        t_rel.start()
+                        rm = client.post("/api/monitors/P63/remove", json={"purge_snapshot": True}, headers=hdr)
+                        t_rel.join(timeout=5.0)
+                        self.assertEqual(rm.status_code, 200, rm.text)
+
+                rc = proc.wait(timeout=8.0)
+                self.assertEqual(rc, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+            # Verify ZERO resurrected rows across ALL SQLite tables and active == 0!
+            with closing(w.connect(db_path)) as db:
+                self.assertIsNone(db.execute("SELECT body FROM snapshots WHERE paper='P63'").fetchone())
+                self.assertEqual(db.execute("SELECT count(*) FROM note_timestamps WHERE paper='P63'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM score_history WHERE paper='P63'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM checks WHERE paper='P63'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM check_errors WHERE paper='P63'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM desktop_events WHERE paper_id='P63'").fetchone()[0], 0)
+                meta = db.execute(
+                    "SELECT active, lifecycle_id FROM paper_sync_meta WHERE paper='P63'"
+                ).fetchone()
+                self.assertEqual(meta, (0, 2))
+
+            # --- Part B: Delete -> immediate re-add bumps lifecycle_id (1 -> 2 -> 3); old worker (lifecycle_id=1) blocked even without SIGTERM ---
+            with closing(w.connect(db_path)) as db:
+                w.finalize_paper_delete(db, "P63B", purge_snapshot=True)
+                new_lc = w.activate_paper_lifecycle(db, "P63B")
+                self.assertEqual(new_lc, 3)
+                # Old worker bound to lifecycle_id=1 MUST be rejected by allocate_fetch_generation AND observe!
+                self.assertIsNone(w.allocate_fetch_generation(db, "P63B", expected_lifecycle_id=1))
+                new_gen = w.allocate_fetch_generation(db, "P63B", expected_lifecycle_id=3)
+                self.assertIsNotNone(new_gen)
+                snap_9 = {
+                    "P63B": {"id": "P63B", "content": {"title": {"value": "New Life"}, "venue": {"value": "ICLR 2026"}}},
+                    "P63B_R1": {
+                        "id": "P63B_R1", "replyto": "P63B", "tcdate": 1700000001000, "tmdate": 1700000009000,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                        "signatures": ["ICLR.cc/2026/Conference/Reviewer_1"],
+                        "content": {"rating": {"value": "9: score 9"}},
+                    },
+                }
+                w.observe(db, "P63B", snap_9, silent=True, fetch_gen=new_gen, expected_lifecycle_id=3)
+                # Even if an old worker held a matching numeric gen, mismatched expected_lifecycle_id=1 MUST be rejected!
+                snap_8 = {
+                    **snap_9,
+                    "P63B_R1": {**snap_9["P63B_R1"], "tmdate": 1700000008000, "content": {"rating": {"value": "8: score 8"}}},
+                }
+                res_old = w.observe(db, "P63B", snap_8, fetch_gen=new_gen, expected_lifecycle_id=1)
+                self.assertFalse(res_old["changed"])
+                self.assertFalse(res_old["notified"])
+                self.assertEqual(w.load_snapshot(db, "P63B")["P63B_R1"]["content"]["rating"]["value"], "9: score 9")
+
+    def test_r6_p1_4_failover_commit_lock_blocks_interleaved_gen_and_delete_before_os_replace(self):
+        """R6-P1-4: Real 403 failover holds SQLite BEGIN IMMEDIATE across os.replace; stale gen or delete before lock aborts."""
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+
+            def _make_snap(pid: str, score: int, tmdate_ms: int):
+                return {
+                    pid: {
+                        "id": pid,
+                        "content": {
+                            "title": {"value": f"Failover Lock Paper {pid}"},
+                            "venue": {"value": "ICLR 2026"},
+                            "venueid": {"value": "ICLR.cc/2026/Conference"},
+                        },
+                    },
+                    f"{pid}_R1": {
+                        "id": f"{pid}_R1",
+                        "replyto": pid,
+                        "tcdate": 1700000001000,
+                        "tmdate": tmdate_ms,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                        "signatures": ["ICLR.cc/2026/Conference/Reviewer_F1"],
+                        "content": {"rating": {"value": f"{score}: score {score}"}},
+                    },
+                }
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P64A", "P64B", "P64C"],
+                    "paper_accounts": {"P64A": "acct1", "P64B": "acct1", "P64C": "acct1"},
+                    "paper_metadata": {
+                        "P64A": {"title": "Paper A"},
+                        "P64B": {"title": "Paper B"},
+                        "P64C": {"title": "Paper C"},
+                    },
+                    "accounts": {
+                        "acct1": {"label": "Primary", "username": "u1@example.com", "password": "pw1"},
+                        "acct2": {"label": "Backup", "username": "u2@example.com", "password": "pw2"},
+                    },
+                }
+                store.save()
+
+            with closing(w.connect(db_path)) as db:
+                for p in ("P64A", "P64B", "P64C"):
+                    lc = w.activate_paper_lifecycle(db, p)
+                    g = w.allocate_fetch_generation(db, p, expected_lifecycle_id=lc)
+                    w.observe(db, p, _make_snap(p, 8, 1700000008000), silent=True, fetch_gen=g, expected_lifecycle_id=lc)
+
+            real_403 = RequestFailure("permission", "/notes", 403).as_dict()
+
+            # --- Case 1: Pause right before os.replace -> Connection 2 MUST block on BEGIN IMMEDIATE until os.replace completes ---
+            at_replace = threading.Event()
+            release_replace = threading.Event()
+            conn2_entered = threading.Event()
+            conn2_committed = threading.Event()
+            orig_replace = ma.os.replace
+
+            def _pausing_replace(src, dst):
+                if str(dst).endswith("settings.enc"):
+                    at_replace.set()
+                    self.assertTrue(release_replace.wait(timeout=5.0))
+                return orig_replace(src, dst)
+
+            with closing(w.connect(db_path)) as conn_alloc:
+                gen_a = w.allocate_fetch_generation(conn_alloc, "P64A", expected_lifecycle_id=1)
+                self.assertEqual(gen_a, 2)
+            fo_out = {}
+
+            def _run_failover_a():
+                with closing(w.connect(db_path)) as conn1:
+                    fo_out["res"] = af.attempt_account_failover(
+                        conn1,
+                        "P64A",
+                        real_403,
+                        fetcher=lambda p, creds, allow_login: (_make_snap(p, 8, 1700000008000), None, None),
+                        directory=app_dir,
+                        fetch_gen=gen_a,
+                        lifecycle_id=1,
+                    )
+
+            def _run_conn2_higher_gen():
+                self.assertTrue(at_replace.wait(timeout=5.0))
+                conn2_entered.set()
+                with closing(w.connect(db_path)) as conn2:
+                    g_new = w.allocate_fetch_generation(conn2, "P64A", expected_lifecycle_id=1)
+                    w.observe(conn2, "P64A", _make_snap("P64A", 9, 1700000009000), silent=True, fetch_gen=g_new, expected_lifecycle_id=1)
+                conn2_committed.set()
+
+            with patch.object(ma.os, "replace", side_effect=_pausing_replace):
+                t1 = threading.Thread(target=_run_failover_a)
+                t2 = threading.Thread(target=_run_conn2_higher_gen)
+                t1.start()
+                t2.start()
+                self.assertTrue(conn2_entered.wait(timeout=5.0))
+                # Connection 2 MUST NOT commit while Connection 1 holds BEGIN IMMEDIATE across os.replace!
+                self.assertFalse(conn2_committed.wait(timeout=0.25))
+                release_replace.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+            self.assertIsNotNone(fo_out["res"])
+            self.assertTrue(conn2_committed.is_set())
+
+            # --- Case 2: Connection 2 commits higher fetch_gen + score 9 BEFORE Connection 1 enters commit_lock -> aborts! ---
+            probe_done = threading.Event()
+            allow_commit = threading.Event()
+
+            def _fetcher_p64b(p, creds, allow_login):
+                probe_done.set()
+                self.assertTrue(allow_commit.wait(timeout=5.0))
+                return (_make_snap(p, 8, 1700000008000), None, None)
+
+            with closing(w.connect(db_path)) as conn_alloc:
+                gen_b = w.allocate_fetch_generation(conn_alloc, "P64B", expected_lifecycle_id=1)
+                self.assertEqual(gen_b, 2)
+            res_b = {}
+
+            def _run_failover_b():
+                with closing(w.connect(db_path)) as conn1:
+                    res_b["val"] = af.attempt_account_failover(
+                        conn1,
+                        "P64B",
+                        real_403,
+                        fetcher=_fetcher_p64b,
+                        directory=app_dir,
+                        fetch_gen=gen_b,
+                        lifecycle_id=1,
+                    )
+
+            t_b = threading.Thread(target=_run_failover_b)
+            t_b.start()
+            self.assertTrue(probe_done.wait(timeout=5.0))
+
+            # Connection 2 allocates higher gen=3 and commits score 9 before Connection 1 enters commit_lock!
+            with closing(w.connect(db_path)) as conn2:
+                gen_b3 = w.allocate_fetch_generation(conn2, "P64B", expected_lifecycle_id=1)
+                self.assertEqual(gen_b3, 3)
+                w.observe(conn2, "P64B", _make_snap("P64B", 9, 1700000009000), silent=True, fetch_gen=gen_b3, expected_lifecycle_id=1)
+
+            allow_commit.set()
+            t_b.join(timeout=5.0)
+            self.assertIsNone(res_b["val"])
+
+            reloaded_b = Store(app_dir)
+            self.assertEqual(reloaded_b.data["config"]["paper_accounts"]["P64B"], "acct1")
+            self.assertNotIn("P64B", reloaded_b.data["config"].get("paper_failovers", {}))
+
+            # --- Case 3: Connection 2 permanently deletes P64C before Connection 1 enters commit_lock -> aborts! ---
+            probe_c_done = threading.Event()
+            allow_c_commit = threading.Event()
+
+            def _fetcher_p64c(p, creds, allow_login):
+                probe_c_done.set()
+                self.assertTrue(allow_c_commit.wait(timeout=5.0))
+                return (_make_snap(p, 8, 1700000008000), None, None)
+
+            with closing(w.connect(db_path)) as conn_alloc:
+                gen_c = w.allocate_fetch_generation(conn_alloc, "P64C", expected_lifecycle_id=1)
+                self.assertEqual(gen_c, 2)
+            res_c = {}
+
+            def _run_failover_c():
+                with closing(w.connect(db_path)) as conn1:
+                    res_c["val"] = af.attempt_account_failover(
+                        conn1,
+                        "P64C",
+                        real_403,
+                        fetcher=_fetcher_p64c,
+                        directory=app_dir,
+                        fetch_gen=gen_c,
+                        lifecycle_id=1,
+                    )
+
+            t_c = threading.Thread(target=_run_failover_c)
+            t_c.start()
+            self.assertTrue(probe_c_done.wait(timeout=5.0))
+
+            with closing(w.connect(db_path)) as conn2:
+                w.finalize_paper_delete(conn2, "P64C", purge_snapshot=True)
+
+            allow_c_commit.set()
+            t_c.join(timeout=5.0)
+            self.assertIsNone(res_c["val"])
+
+            reloaded_c = Store(app_dir)
+            self.assertEqual(reloaded_c.data["config"]["paper_accounts"]["P64C"], "acct1")
+            self.assertNotIn("P64C", reloaded_c.data["config"].get("paper_failovers", {}))
+
+    def test_r6_p1_5_permanent_delete_oserror_preserves_history_and_crash_recovery_reconciles(self):
+        """R6-P1-5: os.replace OSError preserves 100% of settings & SQLite history; crash recovery rolls back/forward cleanly."""
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+
+            def _make_snap(pid: str, score: int):
+                return {
+                    pid: {
+                        "id": pid,
+                        "content": {
+                            "title": {"value": f"Protocol Z Paper {pid}"},
+                            "venue": {"value": "ICLR 2026"},
+                            "venueid": {"value": "ICLR.cc/2026/Conference"},
+                        },
+                    },
+                    f"{pid}_R1": {
+                        "id": f"{pid}_R1",
+                        "replyto": pid,
+                        "tcdate": 1700000001000,
+                        "tmdate": 1700000008000,
+                        "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                        "signatures": ["ICLR.cc/2026/Conference/Reviewer_Z1"],
+                        "content": {"rating": {"value": f"{score}: score {score}"}},
+                    },
+                }
+
+            with closing(w.connect(db_path)) as db:
+                for p in ("P65A", "P65B", "P65C"):
+                    lc = w.activate_paper_lifecycle(db, p)
+                    g = w.allocate_fetch_generation(db, p, expected_lifecycle_id=lc)
+                    w.observe(db, p, _make_snap(p, 8), silent=True, fetch_gen=g, expected_lifecycle_id=lc)
+                    with db:
+                        db.execute("INSERT OR REPLACE INTO checks VALUES (?, ?, 0)", (p, time.time()))
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P65A", "P65B", "P65C"],
+                    "paper_accounts": {"P65A": None, "P65B": None, "P65C": None},
+                    "paper_metadata": {
+                        "P65A": {"title": "Protocol Z Paper P65A"},
+                        "P65B": {"title": "Protocol Z Paper P65B"},
+                        "P65C": {"title": "Protocol Z Paper P65C"},
+                    },
+                    "accounts": {},
+                }
+                store.save()
+
+            token = "test-desktop-token-0123456789abcdef"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+
+            # --- Case 1: Inject OSError at os.replace during FastAPI permanent delete -> HTTP 500, 0 history lost! ---
+            orig_replace = ma.os.replace
+
+            def _failing_replace(src, dst):
+                if str(dst).endswith("settings.enc"):
+                    raise OSError("Simulated ENOSPC on settings.enc replace")
+                return orig_replace(src, dst)
+
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir), raise_server_exceptions=False) as client:
+                    with patch.object(ma.os, "replace", side_effect=_failing_replace):
+                        rm = client.post("/api/monitors/P65A/remove", json={"purge_snapshot": True}, headers=hdr)
+                    self.assertEqual(rm.status_code, 500)
+                    # In-memory store MUST also have been rolled back so details still returns 200!
+                    det = client.get("/api/monitors/P65A/details", headers=hdr)
+                    self.assertEqual(det.status_code, 200, det.text)
+
+            # Re-decrypt settings.enc from disk -> P65A is STILL monitored!
+            disk_store = Store(app_dir)
+            self.assertIn("P65A", disk_store.data["config"]["papers"])
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(w.load_snapshot(db, "P65A")["P65A_R1"]["content"]["rating"]["value"], "8: score 8")
+                self.assertGreater(db.execute("SELECT count(*) FROM note_timestamps WHERE paper='P65A'").fetchone()[0], 0)
+                self.assertGreater(db.execute("SELECT count(*) FROM score_history WHERE paper='P65A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT active FROM paper_sync_meta WHERE paper='P65A'").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT count(*) FROM pending_paper_deletes WHERE paper='P65A'").fetchone()[0], 0)
+
+            # --- Case 2: Crash BEFORE os.replace (pending_paper_deletes row exists, P65B STILL in settings.enc) ---
+            with closing(w.connect(db_path)) as db:
+                w.mark_pending_paper_delete(db, "P65B", purge_snapshot=True)
+                # While delete intent is pending, concurrent allocation & observe MUST be frozen!
+                self.assertIsNone(w.allocate_fetch_generation(db, "P65B", expected_lifecycle_id=1))
+                frozen_obs = w.observe(db, "P65B", _make_snap("P65B", 9), fetch_gen=1, expected_lifecycle_id=1)
+                self.assertFalse(frozen_obs["changed"])
+
+            rec_b = reconcile_pending_deletes(Store(app_dir))
+            self.assertEqual(rec_b["rolled_back"], ["P65B"])
+            self.assertEqual(rec_b["rolled_forward"], [])
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM pending_paper_deletes WHERE paper='P65B'").fetchone()[0], 0)
+                self.assertEqual(w.load_snapshot(db, "P65B")["P65B_R1"]["content"]["rating"]["value"], "8: score 8")
+                self.assertGreater(db.execute("SELECT count(*) FROM note_timestamps WHERE paper='P65B'").fetchone()[0], 0)
+                self.assertGreater(db.execute("SELECT count(*) FROM score_history WHERE paper='P65B'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT active FROM paper_sync_meta WHERE paper='P65B'").fetchone()[0], 1)
+
+            # --- Case 3: Crash AFTER os.replace, BEFORE Tx2 (pending_paper_deletes row exists, P65C ABSENT from settings.enc) ---
+            with closing(w.connect(db_path)) as db:
+                w.mark_pending_paper_delete(db, "P65C", purge_snapshot=True)
+            st3 = Store(app_dir)
+            with st3.lock:
+                st3.data["config"]["papers"] = [p for p in st3.data["config"]["papers"] if p != "P65C"]
+                st3.save()
+
+            rec_c = reconcile_pending_deletes(Store(app_dir))
+            self.assertEqual(rec_c["rolled_forward"], ["P65C"])
+            self.assertEqual(rec_c["rolled_back"], [])
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM pending_paper_deletes WHERE paper='P65C'").fetchone()[0], 0)
+                self.assertIsNone(db.execute("SELECT body FROM snapshots WHERE paper='P65C'").fetchone())
+                self.assertEqual(db.execute("SELECT count(*) FROM note_timestamps WHERE paper='P65C'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM score_history WHERE paper='P65C'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM checks WHERE paper='P65C'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT active FROM paper_sync_meta WHERE paper='P65C'").fetchone()[0], 0)
+
+    def test_r6_p2_1_progress_refresh_blocks_both_paper_and_venue_cache_on_concurrent_delete(self):
+        """R6-P2-1 + P2-2: Real stub client hitting paper AND venue cache paths writes 0 rows when deleted mid-flight."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "progress_race.sqlite3")
+            venue_id = "ICLR.cc/2026/Conference"
+
+            class _RealRoot:
+                domain = venue_id
+
+                def __init__(self, pid):
+                    self._pid = pid
+
+                def to_json(self):
+                    return {
+                        "id": self._pid,
+                        "content": {"venue": {"value": "ICLR 2026"}, "venueid": {"value": venue_id}},
+                    }
+
+            # --- Subtest A: Permanent delete while client.get_all_invitations is blocked -> 0 paper, schema, venue rows ---
+            with closing(w.connect(db_path)) as db:
+                lc_a = w.activate_paper_lifecycle(db, "P66A")
+                gen_a = w.allocate_fetch_generation(db, "P66A", expected_lifecycle_id=lc_a)
+
+            in_paper_fetch = threading.Event()
+            release_paper_fetch = threading.Event()
+            testcase = self
+
+            class _BlockingPaperClient:
+                def get_all_invitations(self, replyForum=None):
+                    in_paper_fetch.set()
+                    testcase.assertTrue(release_paper_fetch.wait(timeout=5.0))
+                    return [{
+                        "id": f"{venue_id}/Submission1/-/Official_Review",
+                        "cdate": 1700000000000,
+                        "duedate": 1701000000000,
+                    }]
+
+                def get_invitations(self, prefix=None, limit=1000):
+                    return []
+
+            def _run_prog_a():
+                with closing(w.connect(db_path)) as conn:
+                    pp.refresh_progress(
+                        conn,
+                        "P66A",
+                        _BlockingPaperClient(),
+                        _RealRoot("P66A"),
+                        now=1700000100.0,
+                        fetch_gen=gen_a,
+                        lifecycle_id=lc_a,
+                    )
+
+            with patch.object(
+                cs,
+                "automatic_schedule",
+                return_value={"venue_id": venue_id, "events": [], "method": "automatic"},
+            ):
+                ta = threading.Thread(target=_run_prog_a)
+                ta.start()
+                self.assertTrue(in_paper_fetch.wait(timeout=5.0))
+                with closing(w.connect(db_path)) as conn_del:
+                    w.finalize_paper_delete(conn_del, "P66A", purge_snapshot=True)
+                release_paper_fetch.set()
+                ta.join(timeout=5.0)
+
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM progress_cache WHERE key='P66A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM progress_cache WHERE kind='venue'").fetchone()[0], 0)
+
+            # --- Subtest B: Permanent delete while conference_schedules.automatic_schedule is blocked -> 0 venue rows! ---
+            with closing(w.connect(db_path)) as db:
+                lc_b = w.activate_paper_lifecycle(db, "P66B")
+                gen_b = w.allocate_fetch_generation(db, "P66B", expected_lifecycle_id=lc_b)
+
+            in_venue_fetch = threading.Event()
+            release_venue_fetch = threading.Event()
+
+            class _FastPaperClient:
+                def get_all_invitations(self, replyForum=None):
+                    return [{
+                        "id": f"{venue_id}/Submission2/-/Official_Review",
+                        "cdate": 1700000000000,
+                        "duedate": 1701000000000,
+                    }]
+
+                def get_invitations(self, prefix=None, limit=1000):
+                    return []
+
+            def _blocking_auto_schedule(venue, client, source_url=""):
+                in_venue_fetch.set()
+                self.assertTrue(release_venue_fetch.wait(timeout=5.0))
+                return {
+                    "venue_id": venue,
+                    "events": [{"key": "decision", "label": "Decision", "date": "2026-01-25", "precision": "date"}],
+                    "method": "automatic",
+                }
+
+            def _run_prog_b():
+                with closing(w.connect(db_path)) as conn:
+                    pp.refresh_progress(
+                        conn,
+                        "P66B",
+                        _FastPaperClient(),
+                        _RealRoot("P66B"),
+                        now=1700000200.0,
+                        fetch_gen=gen_b,
+                        lifecycle_id=lc_b,
+                    )
+
+            with patch.object(cs, "automatic_schedule", side_effect=_blocking_auto_schedule):
+                tb = threading.Thread(target=_run_prog_b)
+                tb.start()
+                self.assertTrue(in_venue_fetch.wait(timeout=5.0))
+                with closing(w.connect(db_path)) as conn_del:
+                    w.finalize_paper_delete(conn_del, "P66B", purge_snapshot=True)
+                release_venue_fetch.set()
+                tb.join(timeout=5.0)
+
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM progress_cache WHERE key='P66B'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM progress_cache WHERE kind='venue'").fetchone()[0], 0)
+
+                # Standalone manual venue refresh (paper_pid=None) STILL works normally!
+                with patch.object(
+                    cs,
+                    "automatic_schedule",
+                    return_value={
+                        "venue_id": venue_id,
+                        "events": [{"key": "decision", "label": "Decision", "date": "2026-01-25", "precision": "date"}],
+                        "method": "automatic",
+                    },
+                ):
+                    saved = cs.refresh_shared(db, venue_id, _FastPaperClient(), force=True, now=1700000300.0)
+                self.assertIsNotNone(saved)
+                self.assertEqual(db.execute("SELECT count(*) FROM progress_cache WHERE kind='venue'").fetchone()[0], 1)
 
 
 if __name__ == "__main__":

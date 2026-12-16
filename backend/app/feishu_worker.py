@@ -195,8 +195,229 @@ def _is_stale_observation(previous_hydrated: dict, incoming: dict) -> bool:
     return True
 
 
-def allocate_fetch_generation(db, pid: str) -> int:
-    """Atomically allocate a strictly monotonic per-paper fetch generation before reading OpenReview."""
+def _ensure_paper_sync_meta_schema(db) -> None:
+    """Idempotently create and migrate paper_sync_meta and pending_paper_deletes tables."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS paper_sync_meta (
+               paper TEXT PRIMARY KEY,
+               next_fetch_gen INTEGER NOT NULL DEFAULT 0,
+               committed_fetch_gen INTEGER NOT NULL DEFAULT 0,
+               active INTEGER NOT NULL DEFAULT 1,
+               lifecycle_id INTEGER NOT NULL DEFAULT 1
+           )"""
+    )
+    cols = {row[1] for row in db.execute("PRAGMA table_info(paper_sync_meta)").fetchall()}
+    for col, ddl in (
+        ("active", "ALTER TABLE paper_sync_meta ADD COLUMN active INTEGER NOT NULL DEFAULT 1"),
+        ("lifecycle_id", "ALTER TABLE paper_sync_meta ADD COLUMN lifecycle_id INTEGER NOT NULL DEFAULT 1"),
+    ):
+        if col not in cols:
+            try:
+                db.execute(ddl)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS pending_paper_deletes (
+               paper TEXT PRIMARY KEY,
+               purge_snapshot INTEGER NOT NULL DEFAULT 1,
+               requested_at REAL NOT NULL DEFAULT 0
+           )"""
+    )
+
+
+def _has_pending_paper_delete(db, pid: str) -> bool:
+    if db is None:
+        return False
+    try:
+        row = db.execute("SELECT 1 FROM pending_paper_deletes WHERE paper=?", (pid,)).fetchone()
+        return row is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _read_paper_sync_meta(db, pid: str) -> tuple[int, int, int, int] | None:
+    """Return (next_fetch_gen, committed_fetch_gen, active, lifecycle_id) or None if absent."""
+    if db is None:
+        return None
+    try:
+        row = db.execute(
+            "SELECT next_fetch_gen, committed_fetch_gen, active, lifecycle_id FROM paper_sync_meta WHERE paper=?",
+            (pid,),
+        ).fetchone()
+        if row is None:
+            return None
+        return (
+            int(row[0] or 0),
+            int(row[1] or 0),
+            int(row[2] if row[2] is not None else 1),
+            int(row[3] if row[3] is not None else 1),
+        )
+    except sqlite3.OperationalError:
+        try:
+            row = db.execute(
+                "SELECT next_fetch_gen, committed_fetch_gen FROM paper_sync_meta WHERE paper=?",
+                (pid,),
+            ).fetchone()
+            if row is None:
+                return None
+            return (int(row[0] or 0), int(row[1] or 0), 1, 1)
+        except sqlite3.OperationalError:
+            return None
+
+
+def activate_paper_lifecycle(db, pid: str) -> int:
+    """Ensure paper_sync_meta marks pid active=1, bumping lifecycle_id only on 0->1 transitions."""
+    if db is None:
+        return 1
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        _ensure_paper_sync_meta_schema(db)
+        meta = _read_paper_sync_meta(db, pid)
+        if meta is None:
+            db.execute(
+                "INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen, active, lifecycle_id) "
+                "VALUES (?, 0, 0, 1, 1)",
+                (pid,),
+            )
+            lifecycle_id = 1
+        else:
+            _next_gen, _committed_gen, active, cur_lc = meta
+            if active == 0:
+                lifecycle_id = cur_lc + 1
+                db.execute(
+                    "UPDATE paper_sync_meta SET active = 1, lifecycle_id = ? WHERE paper = ?",
+                    (lifecycle_id, pid),
+                )
+            else:
+                lifecycle_id = cur_lc
+        if started_tx:
+            db.commit()
+        return lifecycle_id
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def get_paper_lifecycle_map(db, pids) -> dict[str, int]:
+    """Return {pid: lifecycle_id} for all monitored papers, ensuring each has an active row."""
+    if db is None:
+        return {pid: 1 for pid in pids}
+    result: dict[str, int] = {}
+    for pid in pids:
+        result[pid] = activate_paper_lifecycle(db, pid)
+    return result
+
+
+def mark_pending_paper_delete(db, pid: str, *, purge_snapshot: bool = True, requested_at: float | None = None) -> None:
+    """Phase 1 (Tx1) of crash-recoverable delete: freeze writes via pending_paper_deletes without losing history."""
+    if db is None:
+        return
+    ts = time.time() if requested_at is None else float(requested_at)
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        _ensure_paper_sync_meta_schema(db)
+        db.execute(
+            """INSERT INTO pending_paper_deletes(paper, purge_snapshot, requested_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(paper) DO UPDATE SET
+                   purge_snapshot = MAX(purge_snapshot, excluded.purge_snapshot),
+                   requested_at = excluded.requested_at""",
+            (pid, 1 if purge_snapshot else 0, ts),
+        )
+        if started_tx:
+            db.commit()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def clear_pending_paper_delete(db, pid: str) -> None:
+    """Compensating Tx / rollback when settings.enc still monitors pid (preserves 100% of history)."""
+    if db is None:
+        return
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        try:
+            db.execute("DELETE FROM pending_paper_deletes WHERE paper=?", (pid,))
+        except sqlite3.OperationalError:
+            pass
+        if started_tx:
+            db.commit()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def finalize_paper_delete(db, pid: str, *, purge_snapshot: bool = True) -> int:
+    """Phase 2 (Tx2) of crash-recoverable delete: deactivate, tombstone, purge, and clear delete intent atomically."""
+    if db is None:
+        return 0
+    from .account_failover import clear_failover_cooldown
+    from .milestone_reminders import cancel_paper_reminders
+
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        _ensure_paper_sync_meta_schema(db)
+        gen = tombstone_paper_generation(db, pid)
+        try:
+            cancel_paper_reminders(db, pid)
+        except sqlite3.OperationalError:
+            pass
+        try:
+            db.execute("DELETE FROM resync_flags WHERE paper=?", (pid,))
+        except sqlite3.OperationalError:
+            pass
+        if purge_snapshot:
+            for sql, params in (
+                ("DELETE FROM snapshots WHERE paper=?", (pid,)),
+                ("DELETE FROM note_timestamps WHERE paper=?", (pid,)),
+                ("DELETE FROM checks WHERE paper=?", (pid,)),
+                ("DELETE FROM check_errors WHERE paper=?", (pid,)),
+                ("DELETE FROM milestone_reminders WHERE paper=?", (pid,)),
+                ("DELETE FROM score_history WHERE paper=?", (pid,)),
+                ("DELETE FROM progress_cache WHERE kind='paper' AND key=?", (pid,)),
+                ("DELETE FROM progress_cache WHERE kind='paper_schema' AND key LIKE ?", (f"{pid}:%",)),
+            ):
+                try:
+                    db.execute(sql, params)
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                clear_failover_cooldown(db, pid)
+            except sqlite3.OperationalError:
+                pass
+        db.execute("DELETE FROM pending_paper_deletes WHERE paper=?", (pid,))
+        if started_tx:
+            db.commit()
+        return gen
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def allocate_fetch_generation(db, pid: str, *, expected_lifecycle_id: int | None = None) -> int | None:
+    """Atomically allocate a strictly monotonic per-paper fetch generation before reading OpenReview.
+
+    Returns None (rejecting allocation) if the paper has a pending delete, is deactivated
+    (active == 0), or does not match expected_lifecycle_id.
+    """
     if db is None:
         return 0
     started_tx = False
@@ -204,25 +425,34 @@ def allocate_fetch_generation(db, pid: str) -> int:
         db.execute("BEGIN IMMEDIATE")
         started_tx = True
     try:
-        try:
+        _ensure_paper_sync_meta_schema(db)
+        if _has_pending_paper_delete(db, pid):
+            if started_tx:
+                db.commit()
+            return None
+        meta = _read_paper_sync_meta(db, pid)
+        if meta is not None:
+            _next_gen, _committed_gen, active, lifecycle_id = meta
+            if active == 0:
+                if started_tx:
+                    db.commit()
+                return None
+            if expected_lifecycle_id is not None and int(lifecycle_id) != int(expected_lifecycle_id):
+                if started_tx:
+                    db.commit()
+                return None
             db.execute(
-                """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
-                   VALUES (?, 1, 0)
-                   ON CONFLICT(paper) DO UPDATE SET next_fetch_gen = next_fetch_gen + 1""",
+                "UPDATE paper_sync_meta SET next_fetch_gen = next_fetch_gen + 1 WHERE paper=?",
                 (pid,),
             )
-        except sqlite3.OperationalError:
+        else:
+            if expected_lifecycle_id is not None and int(expected_lifecycle_id) != 1:
+                if started_tx:
+                    db.commit()
+                return None
             db.execute(
-                """CREATE TABLE IF NOT EXISTS paper_sync_meta (
-                       paper TEXT PRIMARY KEY,
-                       next_fetch_gen INTEGER NOT NULL DEFAULT 0,
-                       committed_fetch_gen INTEGER NOT NULL DEFAULT 0
-                   )"""
-            )
-            db.execute(
-                """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
-                   VALUES (?, 1, 0)
-                   ON CONFLICT(paper) DO UPDATE SET next_fetch_gen = next_fetch_gen + 1""",
+                "INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen, active, lifecycle_id) "
+                "VALUES (?, 1, 0, 1, 1)",
                 (pid,),
             )
         row = db.execute(
@@ -240,21 +470,81 @@ def allocate_fetch_generation(db, pid: str) -> int:
 
 
 def _read_committed_fetch_gen(db, pid: str) -> int:
-    try:
-        row = db.execute(
-            "SELECT committed_fetch_gen FROM paper_sync_meta WHERE paper=?",
-            (pid,),
-        ).fetchone()
-        return int(row[0]) if row and row[0] is not None else 0
-    except sqlite3.OperationalError:
-        return 0
+    meta = _read_paper_sync_meta(db, pid)
+    return meta[1] if meta is not None else 0
 
 
-def is_fetch_generation_current(db, pid: str, fetch_gen: int | None) -> bool:
-    """Return True iff fetch_gen has not been superseded by a newer commit or removal tombstone."""
-    if fetch_gen is None or db is None:
+def is_fetch_generation_current(
+    db,
+    pid: str,
+    fetch_gen: int | None,
+    *,
+    expected_lifecycle_id: int | None = None,
+    require_latest_gen: bool = False,
+) -> bool:
+    """Return True iff pid is active, has no pending delete, matches lifecycle_id, and fetch_gen is current."""
+    if db is None:
         return True
-    return int(fetch_gen) >= _read_committed_fetch_gen(db, pid)
+    if _has_pending_paper_delete(db, pid):
+        return False
+    meta = _read_paper_sync_meta(db, pid)
+    if meta is not None:
+        next_gen, committed_gen, active, lifecycle_id = meta
+        if active == 0:
+            return False
+        if expected_lifecycle_id is not None and int(lifecycle_id) != int(expected_lifecycle_id):
+            return False
+        if fetch_gen is not None:
+            g = int(fetch_gen)
+            if g < committed_gen:
+                return False
+            if require_latest_gen and g < next_gen:
+                return False
+    else:
+        if expected_lifecycle_id is not None and int(expected_lifecycle_id) != 1:
+            return False
+    return True
+
+
+@contextmanager
+def hold_paper_commit_lock(
+    db,
+    pid: str,
+    fetch_gen: int | None,
+    *,
+    expected_lifecycle_id: int | None = None,
+):
+    """Hold SQLite BEGIN IMMEDIATE write exclusion across a coordinated settings.enc commit.
+
+    Callers MUST obey the universal lock order: acquire settings.lock (Level 1) BEFORE entering
+    hold_paper_commit_lock (Level 2) so cross-process deadlocks are impossible.
+    """
+    if db is None:
+        yield True
+        return
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    allowed = False
+    try:
+        allowed = is_fetch_generation_current(
+            db,
+            pid,
+            fetch_gen,
+            expected_lifecycle_id=expected_lifecycle_id,
+            require_latest_gen=True,
+        )
+        yield allowed
+        if started_tx and db.in_transaction:
+            if allowed:
+                db.commit()
+            else:
+                db.rollback()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def _advance_committed_fetch_gen(db, pid: str, fetch_gen: int | None) -> None:
@@ -263,23 +553,33 @@ def _advance_committed_fetch_gen(db, pid: str, fetch_gen: int | None) -> None:
     gen = int(fetch_gen)
     try:
         db.execute(
-            """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
-               VALUES (?, ?, ?)
+            """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen, active, lifecycle_id)
+               VALUES (?, ?, ?, 1, 1)
                ON CONFLICT(paper) DO UPDATE SET
                    next_fetch_gen = MAX(next_fetch_gen, excluded.next_fetch_gen),
                    committed_fetch_gen = MAX(committed_fetch_gen, excluded.committed_fetch_gen)""",
             (pid, gen, gen),
         )
     except sqlite3.OperationalError:
-        pass
+        try:
+            db.execute(
+                """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(paper) DO UPDATE SET
+                       next_fetch_gen = MAX(next_fetch_gen, excluded.next_fetch_gen),
+                       committed_fetch_gen = MAX(committed_fetch_gen, excluded.committed_fetch_gen)""",
+                (pid, gen, gen),
+            )
+        except sqlite3.OperationalError:
+            pass
 
 
 def tombstone_paper_generation(db, pid: str) -> int:
-    """Monotonically advance both next_fetch_gen and committed_fetch_gen when removing/purging a paper.
+    """Monotonically advance tombstone, set active=0, and bump lifecycle_id when removing/purging a paper.
 
     Caller owns transaction boundaries when already inside BEGIN IMMEDIATE; otherwise acquires
-    BEGIN IMMEDIATE. Never deletes the paper_sync_meta row, so any pre-removal in-flight fetch
-    (with an older fetch_gen) is rejected whether the paper stays removed or is re-added later.
+    BEGIN IMMEDIATE. Never deletes the paper_sync_meta row, so any pre-removal worker or in-flight
+    request is rejected whether the paper stays removed or is re-added later.
     """
     if db is None:
         return 0
@@ -288,31 +588,17 @@ def tombstone_paper_generation(db, pid: str) -> int:
         db.execute("BEGIN IMMEDIATE")
         started_tx = True
     try:
-        try:
-            db.execute(
-                """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
-                   VALUES (?, 1, 1)
-                   ON CONFLICT(paper) DO UPDATE SET
-                       next_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1,
-                       committed_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1""",
-                (pid,),
-            )
-        except sqlite3.OperationalError:
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS paper_sync_meta (
-                       paper TEXT PRIMARY KEY,
-                       next_fetch_gen INTEGER NOT NULL DEFAULT 0,
-                       committed_fetch_gen INTEGER NOT NULL DEFAULT 0
-                   )"""
-            )
-            db.execute(
-                """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen)
-                   VALUES (?, 1, 1)
-                   ON CONFLICT(paper) DO UPDATE SET
-                       next_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1,
-                       committed_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1""",
-                (pid,),
-            )
+        _ensure_paper_sync_meta_schema(db)
+        db.execute(
+            """INSERT INTO paper_sync_meta(paper, next_fetch_gen, committed_fetch_gen, active, lifecycle_id)
+               VALUES (?, 1, 1, 0, 2)
+               ON CONFLICT(paper) DO UPDATE SET
+                   next_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1,
+                   committed_fetch_gen = MAX(next_fetch_gen, committed_fetch_gen) + 1,
+                   active = 0,
+                   lifecycle_id = lifecycle_id + 1""",
+            (pid,),
+        )
         row = db.execute(
             "SELECT committed_fetch_gen FROM paper_sync_meta WHERE paper=?",
             (pid,),
@@ -804,8 +1090,9 @@ def _ensure_outbox_columns(db):
 
 def connect(path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=10.0)
+    db = sqlite3.connect(path, timeout=15.0)
     try:
+        db.execute("PRAGMA busy_timeout=15000")
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS snapshots (paper TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -822,7 +1109,14 @@ def connect(path):
             CREATE TABLE IF NOT EXISTS paper_sync_meta (
                 paper TEXT PRIMARY KEY,
                 next_fetch_gen INTEGER NOT NULL DEFAULT 0,
-                committed_fetch_gen INTEGER NOT NULL DEFAULT 0
+                committed_fetch_gen INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                lifecycle_id INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS pending_paper_deletes (
+                paper TEXT PRIMARY KEY,
+                purge_snapshot INTEGER NOT NULL DEFAULT 1,
+                requested_at REAL NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS outbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -839,6 +1133,7 @@ def connect(path):
                 paper TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'silent', created_at REAL NOT NULL DEFAULT 0
             );
         """)
+        _ensure_paper_sync_meta_schema(db)
         _ensure_note_timestamps_columns(db)
         _ensure_outbox_columns(db)
         migrate_snapshot_timestamps(db)
@@ -991,7 +1286,17 @@ def enqueue_messages(
     return first_oid
 
 
-def observe(db, pid, snapshot, *, silent=False, lang=None, fetch_gen=None, allow_baseline_reset=False):
+def observe(
+    db,
+    pid,
+    snapshot,
+    *,
+    silent=False,
+    lang=None,
+    fetch_gen=None,
+    expected_lifecycle_id=None,
+    allow_baseline_reset=False,
+):
     if pid not in snapshot or not all(isinstance(n, dict) and n.get("id") == k
                                      for k, n in snapshot.items()):
         raise ValueError("Incomplete or invalid snapshot")
@@ -1007,10 +1312,14 @@ def observe(db, pid, snapshot, *, silent=False, lang=None, fetch_gen=None, allow
         started_tx = True
     notified = False
     try:
-        committed_gen = _read_committed_fetch_gen(db, pid)
-        if fetch_gen is not None and int(fetch_gen) < committed_gen:
-            # Strictly older fetch generation arrived after a newer fetch already committed
-            # (covers deleted comments and silent=True delayed fetches alike).
+        if not is_fetch_generation_current(
+            db,
+            pid,
+            fetch_gen,
+            expected_lifecycle_id=expected_lifecycle_id,
+        ):
+            # Strictly older fetch generation, pending delete, inactive paper, or stale lifecycle_id
+            # (covers deleted comments, scheduled worker post-delete races, and silent=True delayed fetches).
             result = {"changed": False, "notified": False, "silent_resync": False}
             if started_tx:
                 db.commit()
@@ -1107,14 +1416,28 @@ def observe(db, pid, snapshot, *, silent=False, lang=None, fetch_gen=None, allow
     return result
 
 
-def _record_check_success_if_current(db, pid: str, checked_at: float, *, fetch_gen: int | None, resolved_fn, clear_cooldown_fn) -> bool:
-    """Atomically persist check success only if fetch_gen has not been tombstoned/superseded."""
+def _record_check_success_if_current(
+    db,
+    pid: str,
+    checked_at: float,
+    *,
+    fetch_gen: int | None,
+    expected_lifecycle_id: int | None = None,
+    resolved_fn,
+    clear_cooldown_fn,
+) -> bool:
+    """Atomically persist check success only if paper is active and fetch_gen/lifecycle_id remain current."""
     started_tx = False
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
         started_tx = True
     try:
-        if fetch_gen is not None and int(fetch_gen) < _read_committed_fetch_gen(db, pid):
+        if not is_fetch_generation_current(
+            db,
+            pid,
+            fetch_gen,
+            expected_lifecycle_id=expected_lifecycle_id,
+        ):
             if started_tx:
                 db.commit()
             return False
@@ -1130,14 +1453,28 @@ def _record_check_success_if_current(db, pid: str, checked_at: float, *, fetch_g
         raise
 
 
-def _record_check_failure_if_current(db, pid: str, error: dict, now: float, *, fetch_gen: int | None, record_fn) -> int | None:
-    """Atomically persist check failure diagnostics only if fetch_gen has not been tombstoned/superseded."""
+def _record_check_failure_if_current(
+    db,
+    pid: str,
+    error: dict,
+    now: float,
+    *,
+    fetch_gen: int | None,
+    expected_lifecycle_id: int | None = None,
+    record_fn,
+) -> int | None:
+    """Atomically persist check failure diagnostics only if paper is active and fetch_gen/lifecycle_id remain current."""
     started_tx = False
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
         started_tx = True
     try:
-        if fetch_gen is not None and int(fetch_gen) < _read_committed_fetch_gen(db, pid):
+        if not is_fetch_generation_current(
+            db,
+            pid,
+            fetch_gen,
+            expected_lifecycle_id=expected_lifecycle_id,
+        ):
             if started_tx:
                 db.commit()
             return None
@@ -1158,7 +1495,15 @@ def _record_check_failure_if_current(db, pid: str, error: dict, now: float, *, f
         raise
 
 
-def check_paper_once(db, pid, *, silent=False, refresh_calendar=True, fetch_gen=None):
+def check_paper_once(
+    db,
+    pid,
+    *,
+    silent=False,
+    refresh_calendar=True,
+    fetch_gen=None,
+    lifecycle_id=None,
+):
     """Fetch a single paper, update snapshot/checks/progress in SQLite, and return sync metadata."""
     from .account_failover import (
         attempt_account_failover,
@@ -1169,10 +1514,20 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True, fetch_gen=
     now = time.time()
     failover_meta = None
     bound_gen = int(fetch_gen) if fetch_gen is not None else None
+    bound_lc = int(lifecycle_id) if lifecycle_id is not None else None
     try:
         if bound_gen is None:
-            bound_gen = allocate_fetch_generation(db, pid)
-        elif not is_fetch_generation_current(db, pid, bound_gen):
+            bound_gen = allocate_fetch_generation(db, pid, expected_lifecycle_id=bound_lc)
+            if bound_gen is None:
+                return {
+                    "paper_id": pid,
+                    "checked_at": time.time(),
+                    "visible_notes": 0,
+                    "changed": False,
+                    "notified": False,
+                    "silent_resync": False,
+                }
+        elif not is_fetch_generation_current(db, pid, bound_gen, expected_lifecycle_id=bound_lc):
             return {
                 "paper_id": pid,
                 "checked_at": time.time(),
@@ -1187,8 +1542,8 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True, fetch_gen=
             primary_error = details(primary_exc)
             failover_result = None
             if is_failover_eligible_error(primary_error) and _supports_credential_fetch():
-                # Keep the original bound_gen across failover retries so a pre-removal request
-                # can NEVER mint a newer generation above a deletion tombstone!
+                # Keep the original bound_gen and bound_lc across failover retries so a pre-removal
+                # request can NEVER mint a newer generation above a deletion tombstone!
                 failover_result = attempt_account_failover(
                     db,
                     pid,
@@ -1196,9 +1551,16 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True, fetch_gen=
                     fetcher=_fetch_for_failover,
                     now=now,
                     fetch_gen=bound_gen,
+                    lifecycle_id=bound_lc,
                 )
             if failover_result is None:
-                if not is_fetch_generation_current(db, pid, bound_gen):
+                if not is_fetch_generation_current(
+                    db,
+                    pid,
+                    bound_gen,
+                    expected_lifecycle_id=bound_lc,
+                    require_latest_gen=True,
+                ):
                     return {
                         "paper_id": pid,
                         "checked_at": time.time(),
@@ -1212,20 +1574,36 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True, fetch_gen=
             client = failover_result["client"]
             root = failover_result["root"]
             failover_meta = failover_result["failover"]
-        outcome = observe(db, pid, snapshot, silent=silent, fetch_gen=bound_gen)
+        outcome = observe(
+            db,
+            pid,
+            snapshot,
+            silent=silent,
+            fetch_gen=bound_gen,
+            expected_lifecycle_id=bound_lc,
+        )
         checked_at = time.time()
         still_current = _record_check_success_if_current(
             db,
             pid,
             checked_at,
             fetch_gen=bound_gen,
+            expected_lifecycle_id=bound_lc,
             resolved_fn=resolved,
             clear_cooldown_fn=clear_failover_cooldown,
         )
         if refresh_calendar and still_current:
             try:
                 from .paper_progress import refresh_progress
-                refresh_progress(db, pid, client, root, now=checked_at, fetch_gen=bound_gen)
+                refresh_progress(
+                    db,
+                    pid,
+                    client,
+                    root,
+                    now=checked_at,
+                    fetch_gen=bound_gen,
+                    lifecycle_id=bound_lc,
+                )
             except Exception:
                 log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
         summary = {
@@ -1239,7 +1617,15 @@ def check_paper_once(db, pid, *, silent=False, refresh_calendar=True, fetch_gen=
         return summary
     except Exception as exc:
         error = details(exc)
-        _record_check_failure_if_current(db, pid, error, now, fetch_gen=bound_gen, record_fn=record)
+        _record_check_failure_if_current(
+            db,
+            pid,
+            error,
+            now,
+            fetch_gen=bound_gen,
+            expected_lifecycle_id=bound_lc,
+            record_fn=record,
+        )
         raise
 
 
@@ -1694,7 +2080,35 @@ def healthcheck():
         db.close()
 
 
-def _run_single_paper_cli(pid, *, silent=False, fetch_gen=None):
+def _parse_paper_lifecycle_map(db, ids: list[str]) -> dict[str, int]:
+    """Bind each monitored paper to its persistent lifecycle_id from env or SQLite startup state."""
+    env_map: dict[str, int] = {}
+    raw = os.getenv("PAPER_LIFECYCLE_MAP", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if not isinstance(v, bool) and isinstance(v, int) and v > 0:
+                        env_map[str(k)] = int(v)
+        except (TypeError, ValueError):
+            pass
+    bound: dict[str, int] = {}
+    for pid in ids:
+        if pid in env_map:
+            bound[pid] = env_map[pid]
+            continue
+        meta = _read_paper_sync_meta(db, pid)
+        if meta is not None:
+            _next_g, _comm_g, active, lc = meta
+            # If already inactive at startup, bind an impossible token (-1) so it is always skipped.
+            bound[pid] = lc if active == 1 else -1
+        else:
+            bound[pid] = 1
+    return bound
+
+
+def _run_single_paper_cli(pid, *, silent=False, fetch_gen=None, lifecycle_id=None):
     """Bounded subprocess entrypoint for single-paper sync; outputs structured JSON only."""
     logging.disable(logging.CRITICAL)
     eff_gen = fetch_gen
@@ -1702,10 +2116,22 @@ def _run_single_paper_cli(pid, *, silent=False, fetch_gen=None):
         raw_env_gen = os.getenv("MONITOR_FETCH_GEN", "").strip()
         if raw_env_gen.isdigit() and int(raw_env_gen) > 0:
             eff_gen = int(raw_env_gen)
+    eff_lc = lifecycle_id
+    if eff_lc is None:
+        raw_env_lc = os.getenv("MONITOR_LIFECYCLE_ID", "").strip()
+        if raw_env_lc.isdigit() and int(raw_env_lc) > 0:
+            eff_lc = int(raw_env_lc)
     db = connect(os.getenv("STATE_DB", "/data/monitor.sqlite3"))
     try:
         with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
-            summary = check_paper_once(db, pid, silent=silent, refresh_calendar=True, fetch_gen=eff_gen)
+            summary = check_paper_once(
+                db,
+                pid,
+                silent=silent,
+                refresh_calendar=True,
+                fetch_gen=eff_gen,
+                lifecycle_id=eff_lc,
+            )
         result = {"ok": True, **summary}
     except Exception as exc:
         from .openreview_sessions import RequestFailure
@@ -1742,13 +2168,19 @@ def main():
     parser.add_argument("--silent", action="store_true")
     parser.add_argument("--state-db", default="")
     parser.add_argument("--fetch-gen", type=int, default=None)
+    parser.add_argument("--lifecycle-id", type=int, default=None)
     args = parser.parse_args()
     if args.state_db:
         os.environ["STATE_DB"] = args.state_db
     if args.healthcheck:
         raise SystemExit(healthcheck())
     if args.check_paper:
-        _run_single_paper_cli(paper_id(args.check_paper), silent=args.silent, fetch_gen=args.fetch_gen)
+        _run_single_paper_cli(
+            paper_id(args.check_paper),
+            silent=args.silent,
+            fetch_gen=args.fetch_gen,
+            lifecycle_id=args.lifecycle_id,
+        )
         return
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("openreview").setLevel(logging.CRITICAL)
@@ -1788,6 +2220,7 @@ def main():
         last_mono = time.monotonic()
         failures = {pid: count for pid,count in db.execute('SELECT paper,failures FROM checks') if count}
         next_checks = {}
+        lifecycle_map = _parse_paper_lifecycle_map(db, ids)
         from .account_failover import (
             attempt_account_failover,
             clear_failover_cooldown,
@@ -1815,6 +2248,9 @@ def main():
                     for pid in ids:
                         if stop.is_set() or not _check_parent_alive(expected_ppid, expected_start_time):
                             break
+                        paper_lc = lifecycle_map.get(pid)
+                        if paper_lc is not None and paper_lc <= 0:
+                            continue
                         if time.monotonic() < next_checks.get(pid,0):
                             continue
                         acct_key = account_key_for_paper(pid)
@@ -1823,9 +2259,16 @@ def main():
                             if info["category"] == "mfa_required" and _supports_credential_fetch():
                                 context = None
                                 switched = False
+                                fetch_gen = None
                                 with alarm_guard(120):
                                     try:
-                                        fetch_gen = allocate_fetch_generation(db, pid)
+                                        if stop.is_set() or not _check_parent_alive(expected_ppid, expected_start_time):
+                                            break
+                                        fetch_gen = allocate_fetch_generation(
+                                            db, pid, expected_lifecycle_id=paper_lc
+                                        )
+                                        if fetch_gen is None:
+                                            continue
                                         failover_result = attempt_account_failover(
                                             db,
                                             pid,
@@ -1833,18 +2276,26 @@ def main():
                                             fetcher=_fetch_for_failover,
                                             now=time.time(),
                                             fetch_gen=fetch_gen,
+                                            lifecycle_id=paper_lc,
                                         )
                                         if failover_result is not None:
                                             snapshot = failover_result["snapshot"]
                                             client = failover_result["client"]
                                             root = failover_result["root"]
-                                            observe(db, pid, snapshot, fetch_gen=fetch_gen)
+                                            observe(
+                                                db,
+                                                pid,
+                                                snapshot,
+                                                fetch_gen=fetch_gen,
+                                                expected_lifecycle_id=paper_lc,
+                                            )
                                             now_ok = time.time()
                                             still_current = _record_check_success_if_current(
                                                 db,
                                                 pid,
                                                 now_ok,
                                                 fetch_gen=fetch_gen,
+                                                expected_lifecycle_id=paper_lc,
                                                 resolved_fn=resolved,
                                                 clear_cooldown_fn=clear_failover_cooldown,
                                             )
@@ -1868,7 +2319,13 @@ def main():
                                         with alarm_guard(45):
                                             try:
                                                 from .paper_progress import refresh_progress
-                                                refresh_progress(db, pid, *context, fetch_gen=fetch_gen)
+                                                refresh_progress(
+                                                    db,
+                                                    pid,
+                                                    *context,
+                                                    fetch_gen=fetch_gen,
+                                                    lifecycle_id=paper_lc,
+                                                )
                                             except Exception:
                                                 log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
                                     stop.wait(1)
@@ -1880,8 +2337,16 @@ def main():
                         with alarm_guard(120):
                             fetch_gen = None
                             try:
+                                if stop.is_set() or not _check_parent_alive(expected_ppid, expected_start_time):
+                                    break
                                 failover_result = None
-                                fetch_gen = allocate_fetch_generation(db, pid)
+                                fetch_gen = allocate_fetch_generation(
+                                    db, pid, expected_lifecycle_id=paper_lc
+                                )
+                                if fetch_gen is None:
+                                    continue
+                                if stop.is_set() or not _check_parent_alive(expected_ppid, expected_start_time):
+                                    break
                                 try:
                                     snapshot, client, root = fetch_snapshot(pid, with_context=True)
                                 except Exception as primary_exc:
@@ -1897,8 +2362,8 @@ def main():
                                             "error": primary_error,
                                         }
                                     if is_failover_eligible_error(primary_error) and _supports_credential_fetch():
-                                        # Reuse the original fetch_gen across failover so tombstoned papers
-                                        # cannot be overwritten or switched by a stale round.
+                                        # Reuse the original fetch_gen & lifecycle_id across failover so
+                                        # tombstoned/deleted papers cannot be overwritten or switched by a stale round.
                                         failover_result = attempt_account_failover(
                                             db,
                                             pid,
@@ -1906,19 +2371,27 @@ def main():
                                             fetcher=_fetch_for_failover,
                                             now=time.time(),
                                             fetch_gen=fetch_gen,
+                                            lifecycle_id=paper_lc,
                                         )
                                     if failover_result is None:
                                         raise
                                     snapshot = failover_result["snapshot"]
                                     client = failover_result["client"]
                                     root = failover_result["root"]
-                                observe(db, pid, snapshot, fetch_gen=fetch_gen)
+                                observe(
+                                    db,
+                                    pid,
+                                    snapshot,
+                                    fetch_gen=fetch_gen,
+                                    expected_lifecycle_id=paper_lc,
+                                )
                                 now_ok = time.time()
                                 still_current = _record_check_success_if_current(
                                     db,
                                     pid,
                                     now_ok,
                                     fetch_gen=fetch_gen,
+                                    expected_lifecycle_id=paper_lc,
                                     resolved_fn=resolved,
                                     clear_cooldown_fn=clear_failover_cooldown,
                                 )
@@ -1942,6 +2415,7 @@ def main():
                                     error,
                                     time.time(),
                                     fetch_gen=fetch_gen,
+                                    expected_lifecycle_id=paper_lc,
                                     record_fn=record,
                                 )
                                 if recorded_failures is None:
@@ -1973,22 +2447,43 @@ def main():
                                         f"{alert_t['worker_alert_detail'].format(failures=failures[pid], summary=error['summary'], endpoint=error['endpoint'], status=error['http_status'] or alert_t['worker_alert_unknown'])}"
                                         f"{tail}"
                                     )
-                                    with db:
-                                        enqueue_messages(
+                                    enqueued_alert = False
+                                    db.execute("BEGIN IMMEDIATE")
+                                    try:
+                                        if is_fetch_generation_current(
                                             db,
-                                            [alert_text],
-                                            desktop_paper_id=pid,
-                                            desktop_kind="mfa_required" if error["category"] == "mfa_required" else "check_error",
-                                            desktop_route="/settings" if error["category"] == "mfa_required" else f"/papers/{pid}",
-                                        )
-                                    notification_ready.set()
+                                            pid,
+                                            fetch_gen,
+                                            expected_lifecycle_id=paper_lc,
+                                        ):
+                                            enqueue_messages(
+                                                db,
+                                                [alert_text],
+                                                desktop_paper_id=pid,
+                                                desktop_kind="mfa_required" if error["category"] == "mfa_required" else "check_error",
+                                                desktop_route="/settings" if error["category"] == "mfa_required" else f"/papers/{pid}",
+                                            )
+                                            enqueued_alert = True
+                                        db.commit()
+                                    except Exception:
+                                        if db.in_transaction:
+                                            db.rollback()
+                                        raise
+                                    if enqueued_alert:
+                                        notification_ready.set()
                         if context and not stop.is_set():
                             # Save paper changes first. Optional calendar access has its own
                             # deadline and cooldown, so a slow source cannot lose a review alert.
                             with alarm_guard(45):
                                 try:
                                     from .paper_progress import refresh_progress
-                                    refresh_progress(db, pid, *context, fetch_gen=fetch_gen)
+                                    refresh_progress(
+                                        db,
+                                        pid,
+                                        *context,
+                                        fetch_gen=fetch_gen,
+                                        lifecycle_id=paper_lc,
+                                    )
                                 except Exception:
                                     log.warning("Progress metadata refresh failed for %s; retaining previous calendar", pid)
                         stop.wait(1)

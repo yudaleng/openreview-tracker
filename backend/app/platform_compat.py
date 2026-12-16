@@ -248,13 +248,21 @@ def _get_win32_kernel32():
 
 
 def _parse_windows_env_block_utf16(raw_bytes: bytes) -> dict[str, str]:
-    """Extract STATE_DB and MONITOR_SETTINGS_DIR from a UTF-16LE Windows PEB environment block."""
+    """Extract complete NUL-terminated STATE_DB and MONITOR_SETTINGS_DIR entries from a UTF-16LE PEB env block."""
     if not raw_bytes:
         return {}
     # Truncate to even byte length for UTF-16LE decoding.
-    text = raw_bytes[: len(raw_bytes) - (len(raw_bytes) % 2)].decode("utf-16-le", errors="ignore")
+    usable = raw_bytes[: len(raw_bytes) - (len(raw_bytes) % 2)]
+    if not usable:
+        return {}
+    text = usable.decode("utf-16-le", errors="ignore")
+    parts = text.split("\x00")
+    # If ReadProcessMemory returned a truncated buffer that did not end on a NUL boundary,
+    # discard the incomplete trailing element so a cut-off STATE_DB=... is never trusted.
+    if not text.endswith("\x00") and parts:
+        parts = parts[:-1]
     env: dict[str, str] = {}
-    for item in text.split("\x00"):
+    for item in parts:
         if not item:
             break
         if "=" in item:
@@ -731,6 +739,51 @@ def clear_worker_owner_record(state_db_path, *, expected_pid: int | None = None)
         pass
 
 
+class ProcessScanList(list):
+    """List of process metadata entries carrying explicit scan completeness status."""
+
+    def __init__(self, items=(), *, scan_ok: bool = True, error: str | None = None):
+        super().__init__(items)
+        self.scan_ok = bool(scan_ok)
+        self.error = error
+
+
+def _is_parent_alive_for_child(
+    child_rec: dict,
+    pid_map: dict[int, dict],
+    *,
+    pid_alive_fn=None,
+    pid_start_time_fn=None,
+) -> bool:
+    """Return True only when child_rec's original Windows parent is proven still alive (not PID-reused).
+
+    Compares parent creation time against child creation time:
+    - If parent is absent or ppid == child.pid -> False (dead / orphan).
+    - If parent creation time > child creation time -> False (PID reused by a newer process -> orphan).
+    - If parent creation time is unparseable while child creation time exists -> False (conservative:
+      never silently skip ownership verification).
+    """
+    pid = child_rec.get("pid")
+    ppid = child_rec.get("ppid")
+    if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid <= 0 or ppid == pid:
+        return False
+    child_ticks = _cim_creation_date_to_filetime_ticks(child_rec.get("start_time"))
+    parent_rec = pid_map.get(ppid)
+    if parent_rec is not None:
+        parent_ticks = _cim_creation_date_to_filetime_ticks(parent_rec.get("start_time"))
+        if parent_ticks is not None and child_ticks is not None:
+            return parent_ticks <= child_ticks
+        return False
+    alive_checker = pid_alive_fn or is_process_alive
+    if not alive_checker(ppid):
+        return False
+    start_checker = pid_start_time_fn or process_start_time
+    parent_ticks = _cim_creation_date_to_filetime_ticks(start_checker(ppid))
+    if parent_ticks is not None and child_ticks is not None:
+        return parent_ticks <= child_ticks
+    return False
+
+
 def find_legacy_orphan_worker_entries(
     entries: list[dict],
     *,
@@ -741,6 +794,7 @@ def find_legacy_orphan_worker_entries(
     expected_exe: str | Path | None = None,
     platform_name: str | None = None,
     pid_alive_fn=None,
+    pid_start_time_fn=None,
     owner_record: dict | None = None,
 ) -> list[dict]:
     """Identify orphaned legacy desktop worker entries with mandatory OS exe, exact argv, and DB ownership proof."""
@@ -751,7 +805,12 @@ def find_legacy_orphan_worker_entries(
     if not norm_dir and not norm_db:
         # Fail-closed: never match processes without explicit target coordinates.
         return []
-    alive_checker = pid_alive_fn or is_process_alive
+    pid_map: dict[int, dict] = {}
+    for item in entries:
+        if isinstance(item, dict):
+            ipid = item.get("pid")
+            if not isinstance(ipid, bool) and isinstance(ipid, int) and ipid > 0:
+                pid_map[ipid] = item
 
     matched: list[dict] = []
     seen_pids: set[int] = set()
@@ -772,7 +831,12 @@ def find_legacy_orphan_worker_entries(
         ):
             continue
         if plat.startswith("win"):
-            if ppid > 0 and alive_checker(ppid):
+            if _is_parent_alive_for_child(
+                entry,
+                pid_map,
+                pid_alive_fn=pid_alive_fn,
+                pid_start_time_fn=pid_start_time_fn,
+            ):
                 continue
         else:
             if ppid != 1:
@@ -781,9 +845,10 @@ def find_legacy_orphan_worker_entries(
         # Fail-closed ownership proof:
         # 1) Explicit --state-db <path> in argv ALWAYS takes strict precedence over inherited env
         #    (matching feishu_worker.main() priority, so env=A + argv=--state-db B never matches A);
-        # 2) Otherwise process environment (POSIX /proc, macOS KERN_PROCARGS2, or Windows PEB) proving
-        #    STATE_DB or MONITOR_SETTINGS_DIR;
-        # 3) Otherwise on Windows, verified worker.owner.json matching PID + ExecutablePath + STATE_DB + creation time.
+        # 2) On Windows, MONITOR_SETTINGS_DIR alone NEVER proves DB path (legacy workers default
+        #    STATE_DB to /data/monitor.sqlite3 when STATE_DB is absent). Require explicit --state-db,
+        #    complete PEB STATE_DB, or verified worker.owner.json matching (pid, exe, state_db, start_time).
+        # 3) On POSIX, accept STATE_DB or MONITOR_SETTINGS_DIR from process environment.
         env = entry.get("env")
         argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name=plat)
         proc_dir = ""
@@ -791,8 +856,9 @@ def find_legacy_orphan_worker_entries(
         if argv_db:
             proc_db = argv_db
         elif isinstance(env, dict):
-            proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name=plat)
             proc_db = _normalize_compare_path(env.get("STATE_DB"), platform_name=plat)
+            if not plat.startswith("win"):
+                proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name=plat)
         if (
             not argv_db
             and not proc_db
@@ -814,14 +880,18 @@ def find_legacy_orphan_worker_entries(
             ):
                 proc_db = owner_db
 
-        if not proc_dir and not proc_db:
-            continue
-        if proc_db and norm_db and proc_db != norm_db:
-            continue
-        if proc_dir and norm_dir and proc_dir != norm_dir:
-            continue
-        if not ((proc_db and norm_db and proc_db == norm_db) or (proc_dir and norm_dir and proc_dir == norm_dir)):
-            continue
+        if plat.startswith("win"):
+            if not (proc_db and norm_db and proc_db == norm_db):
+                continue
+        else:
+            if not proc_dir and not proc_db:
+                continue
+            if proc_db and norm_db and proc_db != norm_db:
+                continue
+            if proc_dir and norm_dir and proc_dir != norm_dir:
+                continue
+            if not ((proc_db and norm_db and proc_db == norm_db) or (proc_dir and norm_dir and proc_dir == norm_dir)):
+                continue
 
         seen_pids.add(pid)
         matched.append(entry)
@@ -838,6 +908,7 @@ def find_legacy_orphan_worker_pids(
     expected_exe: str | Path | None = None,
     platform_name: str | None = None,
     pid_alive_fn=None,
+    pid_start_time_fn=None,
     owner_record: dict | None = None,
 ) -> list[int]:
     return [
@@ -851,6 +922,7 @@ def find_legacy_orphan_worker_pids(
             expected_exe=expected_exe,
             platform_name=platform_name,
             pid_alive_fn=pid_alive_fn,
+            pid_start_time_fn=pid_start_time_fn,
             owner_record=owner_record,
         )
     ]
@@ -1102,21 +1174,26 @@ def _split_windows_command_line(cmdline: str) -> list[str]:
     return args
 
 
-def _parse_windows_cim_processes(raw_json: str) -> list[dict]:
-    """Parse real 5-column Win32_Process JSON (ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate).
+def _parse_windows_cim_processes(raw_json: str) -> ProcessScanList:
+    """Parse Win32_Process JSON (ProcessId, ParentProcessId, ExecutablePath, CommandLine, CreationDate/CreationFileTime).
 
-    Uses CIM's snapshot CreationDate directly (converted to Windows FILETIME ticks when possible)
-    rather than re-querying PID creation time post-scan, so later handle validation correlates to
-    the exact CIM snapshot identity.
+    Retains parent process records even when ExecutablePath or CommandLine is null so parent PID
+    reuse can be detected accurately by comparing creation times. Returns a ProcessScanList whose
+    `scan_ok` distinguishes clean empty output from malformed/truncated JSON.
     """
     text = str(raw_json or "").strip()
     if not text:
-        return []
+        return ProcessScanList([], scan_ok=True)
     try:
         parsed = json.loads(text)
     except (TypeError, ValueError):
-        return []
-    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+        return ProcessScanList([], scan_ok=False, error="invalid_cim_json")
+    if isinstance(parsed, dict):
+        items = [parsed]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        return ProcessScanList([], scan_ok=False, error="invalid_cim_shape")
     entries: list[dict] = []
     for item in items:
         if not isinstance(item, dict):
@@ -1125,15 +1202,12 @@ def _parse_windows_cim_processes(raw_json: str) -> list[dict]:
         ppid = item.get("ParentProcessId")
         exe_path = item.get("ExecutablePath")
         cmdline = item.get("CommandLine")
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             continue
         if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid < 0:
-            continue
-        if not isinstance(exe_path, str) or not exe_path.strip():
-            continue
+            ppid = 0
+        norm_exe = exe_path.strip() if isinstance(exe_path, str) else ""
         argv = _split_windows_command_line(cmdline if isinstance(cmdline, str) else "")
-        if not argv:
-            continue
         raw_ft = item.get("CreationFileTime")
         cim_ticks: int | None = None
         if not isinstance(raw_ft, bool) and isinstance(raw_ft, int) and raw_ft > 0:
@@ -1147,18 +1221,21 @@ def _parse_windows_cim_processes(raw_json: str) -> list[dict]:
             "pid": pid,
             "ppid": ppid,
             "start_time": start_time,
-            "exe_path": exe_path.strip(),
+            "exe_path": norm_exe,
             "argv": argv,
             "env": None,
         })
-    return entries
+    return ProcessScanList(entries, scan_ok=True)
 
 
-def _list_windows_process_entries() -> list[dict]:
-    """Query exact sidecar Windows process metadata via bounded PowerShell CIM without console flash."""
+def _list_windows_process_entries() -> ProcessScanList:
+    """Query exact sidecar Windows process metadata AND their parent creation times via bounded PowerShell CIM."""
     ps_cmd = (
-        "Get-CimInstance Win32_Process -Filter \"Name='openreview-tracker-server.exe'\" "
-        "| Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate,"
+        "$all = @(Get-CimInstance Win32_Process); "
+        "$workers = @($all | Where-Object { $_.Name -ieq 'openreview-tracker-server.exe' }); "
+        "$ppids = @($workers | ForEach-Object { $_.ParentProcessId } | Sort-Object -Unique); "
+        "$needed = @($all | Where-Object { $_.Name -ieq 'openreview-tracker-server.exe' -or ($ppids -contains $_.ProcessId) }); "
+        "$needed | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate,"
         "@{Name='CreationFileTime';Expression={if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null }}} "
         "| ConvertTo-Json -Compress"
     )
@@ -1172,18 +1249,18 @@ def _list_windows_process_entries() -> list[dict]:
             creationflags=creationflags,
         )
         if proc.returncode != 0:
-            return []
+            return ProcessScanList([], scan_ok=False, error=f"cim_exit_{proc.returncode}")
         return _parse_windows_cim_processes(proc.stdout)
-    except Exception:
-        return []
+    except subprocess.TimeoutExpired:
+        return ProcessScanList([], scan_ok=False, error="cim_timeout")
+    except Exception as exc:
+        return ProcessScanList([], scan_ok=False, error=type(exc).__name__)
 
 
-def _list_process_entries() -> list[dict]:
+def _list_process_entries() -> ProcessScanList:
     entries: list[dict] = []
     if sys.platform.startswith("win"):
-        # Query exact ExecutablePath + CommandLine + PPID + CreationDate via bounded Win32 CIM.
-        # Entries without explicit target data-dir / STATE_DB ownership proof still fail-closed in
-        # find_legacy_orphan_worker_entries().
+        # Query exact ExecutablePath + CommandLine + PPID + CreationDate (and parent records) via bounded Win32 CIM.
         return _list_windows_process_entries()
 
     if sys.platform.startswith("linux"):
@@ -1194,9 +1271,9 @@ def _list_process_entries() -> list[dict]:
                 entry = _read_linux_proc_entry(int(item.name))
                 if entry is not None:
                     entries.append(entry)
-        except OSError:
-            return []
-        return entries
+        except OSError as exc:
+            return ProcessScanList([], scan_ok=False, error=type(exc).__name__)
+        return ProcessScanList(entries, scan_ok=True)
 
     if sys.platform == "darwin":
         try:
@@ -1207,7 +1284,7 @@ def _list_process_entries() -> list[dict]:
                 timeout=4,
             )
             if proc.returncode != 0:
-                return []
+                return ProcessScanList([], scan_ok=False, error=f"ps_exit_{proc.returncode}")
             for line in proc.stdout.splitlines():
                 stripped = line.strip()
                 if not stripped:
@@ -1225,24 +1302,33 @@ def _list_process_entries() -> list[dict]:
                 entry = _read_macos_proc_entry(pid)
                 if entry is not None:
                     entries.append(entry)
-        except Exception:
-            return []
-        return entries
+        except subprocess.TimeoutExpired:
+            return ProcessScanList([], scan_ok=False, error="ps_timeout")
+        except Exception as exc:
+            return ProcessScanList([], scan_ok=False, error=type(exc).__name__)
+        return ProcessScanList(entries, scan_ok=True)
 
-    return entries
+    return ProcessScanList(entries, scan_ok=True)
 
 
 @dataclass
 class OrphanCleanupResult:
-    """Structured result distinguishing reaped orphans from verified survivors still running."""
+    """Structured result distinguishing reaped orphans, live survivors, proven other-DB PIDs, and incomplete scans."""
 
     terminated_pids: list[int] = field(default_factory=list)
     still_alive_pids: list[int] = field(default_factory=list)
     still_alive_tokens: dict[int, str | None] = field(default_factory=dict)
+    proven_other_db_pids: dict[int, str | None] = field(default_factory=dict)
+    scan_incomplete: bool = False
+    scan_error: str | None = None
 
     @property
     def has_survivors(self) -> bool:
         return bool(self.still_alive_pids)
+
+    @property
+    def should_defer(self) -> bool:
+        return bool(self.still_alive_pids) or bool(self.scan_incomplete)
 
 
 def _reverify_posix_orphan(
@@ -1350,10 +1436,16 @@ def _find_structural_windows_orphan_candidates(
     exclude_pids=(),
     expected_exe: str | Path | None = None,
     pid_alive_fn=None,
+    pid_start_time_fn=None,
 ) -> list[dict]:
-    """Find Windows orphaned sidecar worker processes matching exact EXE, exact worker argv, and dead PPID."""
+    """Find Windows orphaned sidecar worker processes matching exact EXE, exact worker argv, and dead/reused PPID."""
     excluded = {int(current_pid)} | {int(p) for p in exclude_pids if p}
-    alive_checker = pid_alive_fn or is_process_alive
+    pid_map: dict[int, dict] = {}
+    for item in entries:
+        if isinstance(item, dict):
+            ipid = item.get("pid")
+            if not isinstance(ipid, bool) and isinstance(ipid, int) and ipid > 0:
+                pid_map[ipid] = item
     out: list[dict] = []
     seen: set[int] = set()
     for entry in entries:
@@ -1372,7 +1464,12 @@ def _find_structural_windows_orphan_candidates(
             platform_name="win32",
         ):
             continue
-        if ppid > 0 and alive_checker(ppid):
+        if _is_parent_alive_for_child(
+            entry,
+            pid_map,
+            pid_alive_fn=pid_alive_fn,
+            pid_start_time_fn=pid_start_time_fn,
+        ):
             continue
         seen.add(pid)
         out.append(entry)
@@ -1393,7 +1490,10 @@ def cleanup_legacy_orphan_workers(
     terminated: list[int] = []
     still_alive: list[int] = []
     still_alive_tokens: dict[int, str | None] = {}
+    proven_other_db: dict[int, str | None] = {}
     handled_pids: set[int] = set()
+    scan_incomplete = False
+    scan_error: str | None = None
 
     def _record_alive(pid: int, start_time: str | None) -> None:
         if pid not in still_alive:
@@ -1404,11 +1504,17 @@ def cleanup_legacy_orphan_workers(
         if pid not in terminated:
             terminated.append(pid)
 
+    def _record_other_db(pid: int, start_time: str | None) -> None:
+        proven_other_db[pid] = start_time
+
     entries: list[dict] = []
     orphans: list[dict] = []
     owner_record: dict | None = None
     try:
         entries = _list_process_entries()
+        if not getattr(entries, "scan_ok", True):
+            scan_incomplete = True
+            scan_error = getattr(entries, "error", None) or "scan_incomplete"
         owner_record = read_worker_owner_record(target_state_db) if sys.platform.startswith("win") else None
         orphans = find_legacy_orphan_worker_entries(
             entries,
@@ -1419,9 +1525,11 @@ def cleanup_legacy_orphan_workers(
             expected_exe=expected_exe,
             owner_record=owner_record,
         )
-    except Exception:
+    except Exception as exc:
         entries = []
         orphans = []
+        scan_incomplete = True
+        scan_error = type(exc).__name__
 
     if sys.platform.startswith("win"):
         proven_by_pid = {item["pid"]: item for item in orphans}
@@ -1441,15 +1549,16 @@ def cleanup_legacy_orphan_workers(
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         SYNCHRONIZE = 0x00100000
         WAIT_OBJECT_0 = 0
+        norm_db = _normalize_compare_path(target_state_db, platform_name="win32")
 
         for pid, entry in sorted(candidates_by_pid.items()):
             start_time = entry.get("start_time")
             handled_pids.add(pid)
             already_proven = pid in proven_by_pid
             argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name="win32")
-            norm_db = _normalize_compare_path(target_state_db, platform_name="win32")
             if argv_db and norm_db and argv_db != norm_db:
-                # Explicitly belongs to a different database -> ignore completely.
+                # Explicitly proven to belong to a different database -> ignore AND unblock if previously pending!
+                _record_other_db(pid, start_time)
                 continue
 
             if not start_time:
@@ -1488,29 +1597,24 @@ def cleanup_legacy_orphan_workers(
                     proven_same_db = already_proven
                     if not proven_same_db:
                         # Legacy Windows v0.1.3/v0.1.4 worker without --state-db / worker.owner.json:
-                        # inspect PEB environment on the exact verified handle to prove STATE_DB ownership.
+                        # inspect PEB environment on the exact verified handle for complete STATE_DB proof.
+                        # MONITOR_SETTINGS_DIR alone NEVER proves DB path on Windows!
                         proc_env = _read_windows_process_env(pid, kernel32=kernel32, handle=handle)
-                        if isinstance(proc_env, dict) and (
-                            proc_env.get("STATE_DB") or proc_env.get("MONITOR_SETTINGS_DIR")
-                        ):
-                            rechecked = find_legacy_orphan_worker_entries(
-                                [{**entry, "env": proc_env}],
-                                current_pid=os.getpid(),
-                                exclude_pids=exclude_pids,
-                                target_data_dir=target_data_dir,
-                                target_state_db=target_state_db,
-                                expected_exe=expected_exe,
-                                platform_name="win32",
-                                owner_record=owner_record,
-                            )
-                            if rechecked:
+                        peb_db = (
+                            _normalize_compare_path(proc_env.get("STATE_DB"), platform_name="win32")
+                            if isinstance(proc_env, dict)
+                            else ""
+                        )
+                        if peb_db and norm_db:
+                            if peb_db == norm_db:
                                 proven_same_db = True
                             else:
-                                # Proven foreign database -> neither terminate nor block.
+                                # Proven foreign database -> neither terminate nor block, and unblock prior survivor!
+                                _record_other_db(pid, start_time)
                                 continue
                         else:
-                            # Cannot verify ownership: fail-closed (NEVER terminate!), but retain as
-                            # survivor so Supervisor defers launching a competing same-DB writer.
+                            # Ownership unknown (PEB unreadable, truncated, or only MONITOR_SETTINGS_DIR):
+                            # fail-closed (NEVER terminate!), retain as survivor to defer launch.
                             _record_alive(pid, start_time)
                             continue
 
@@ -1587,6 +1691,9 @@ def cleanup_legacy_orphan_workers(
         terminated_pids=terminated,
         still_alive_pids=still_alive,
         still_alive_tokens=still_alive_tokens,
+        proven_other_db_pids=proven_other_db,
+        scan_incomplete=scan_incomplete,
+        scan_error=scan_error,
     )
 
 
