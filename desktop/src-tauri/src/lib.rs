@@ -418,6 +418,8 @@ struct DesktopState {
     token: String,
     data_dir: Option<PathBuf>,
     sidecar_pid: Option<u32>,
+    #[cfg(windows)]
+    sidecar_job: Option<WindowsJobHandle>,
     unread_count: usize,
     last_event_id: Option<i64>,
     active_count: usize,
@@ -433,6 +435,25 @@ struct DesktopState {
 struct SidecarHandle(AsyncMutex<Option<AsyncChild>>);
 struct PendingUpdateState(AsyncMutex<Option<Update>>);
 
+#[cfg(windows)]
+struct WindowsJobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for WindowsJobHandle {}
+
+#[cfg(windows)]
+impl Drop for WindowsJobHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Handle was created by CreateJobObjectW and owned exclusively here.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
 impl DesktopState {
     fn new(token: String, locale: AppLocale) -> Self {
         Self {
@@ -440,6 +461,8 @@ impl DesktopState {
             token,
             data_dir: None,
             sidecar_pid: None,
+            #[cfg(windows)]
+            sidecar_job: None,
             unread_count: 0,
             last_event_id: None,
             active_count: 0,
@@ -844,36 +867,184 @@ fn hide_to_tray(app: &AppHandle) {
     }
 }
 
-fn terminate_sidecar_sync(shared: &Arc<Mutex<DesktopState>>) {
-    let pid = shared.lock().ok().and_then(|mut g| g.sidecar_pid.take());
-    let Some(pid) = pid else { return };
+const SIDECAR_SHUTDOWN_GRACE: Duration = Duration::from_millis(2500);
 
+#[cfg(unix)]
+fn signal_unix_process_group(pgid: u32, sig: libc::c_int) -> bool {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: libc::kill with negative pid signals every process in process group `pgid`.
+    unsafe { libc::kill(-(pgid as libc::pid_t), sig) == 0 }
+}
+
+#[cfg(unix)]
+fn unix_process_group_alive(pgid: u32) -> bool {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: Signal 0 probes whether any process remains in process group `pgid`.
+    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn terminate_unix_process_group_sync(pgid: u32, grace: Duration) {
+    if !signal_unix_process_group(pgid, libc::SIGTERM) && !unix_process_group_alive(pgid) {
+        return;
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !unix_process_group_alive(pgid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let _ = signal_unix_process_group(pgid, libc::SIGKILL);
+}
+
+#[cfg(unix)]
+async fn terminate_unix_process_group_async(child: &mut AsyncChild, pgid: u32, grace: Duration) {
+    let _ = signal_unix_process_group(pgid, libc::SIGTERM);
+    let waited = tokio::time::timeout(grace, child.wait()).await;
+    if waited.is_err() || unix_process_group_alive(pgid) {
+        let _ = signal_unix_process_group(pgid, libc::SIGKILL);
+    }
+    if waited.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+}
+
+#[cfg(windows)]
+fn attach_child_to_kill_on_close_job(child: &AsyncChild) -> Option<WindowsJobHandle> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    let raw_proc = child.raw_handle()?;
+    let proc_handle: HANDLE = raw_proc as HANDLE;
+    if proc_handle == 0 {
+        return None;
+    }
+    // SAFETY: Win32 Job Object creation, configuration, and assignment for the owned child handle.
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job == 0 {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok_set == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let ok_assign = AssignProcessToJobObject(job, proc_handle);
+        if ok_assign == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(WindowsJobHandle(job))
+    }
+}
+
+#[cfg(windows)]
+fn taskkill_windows_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+fn terminate_sidecar_sync(shared: &Arc<Mutex<DesktopState>>) {
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+        let pid = shared.lock().ok().and_then(|mut g| g.sidecar_pid.take());
+        if let Some(pid) = pid {
+            terminate_unix_process_group_sync(pid, SIDECAR_SHUTDOWN_GRACE);
+        }
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        let (pid, job) = shared
+            .lock()
+            .ok()
+            .map(|mut g| (g.sidecar_pid.take(), g.sidecar_job.take()))
+            .unwrap_or((None, None));
+        if let Some(pid) = pid {
+            taskkill_windows_tree(pid);
+        }
+        drop(job);
     }
 }
 
 async fn kill_sidecar_async(app: &AppHandle, shared: &Arc<Mutex<DesktopState>>) {
-    if let Some(handle) = app.try_state::<SidecarHandle>() {
+    #[cfg(unix)]
+    let taken_pid = shared.lock().ok().and_then(|mut g| g.sidecar_pid.take());
+
+    #[cfg(windows)]
+    let (taken_pid, taken_job) = shared
+        .lock()
+        .ok()
+        .map(|mut g| (g.sidecar_pid.take(), g.sidecar_job.take()))
+        .unwrap_or((None, None));
+
+    let child_opt = if let Some(handle) = app.try_state::<SidecarHandle>() {
         let mut child_guard = handle.0.lock().await;
-        if let Some(mut child) = child_guard.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        child_guard.take()
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    {
+        if let Some(mut child) = child_opt {
+            let pgid = child.id().or(taken_pid);
+            if let Some(pgid) = pgid {
+                terminate_unix_process_group_async(&mut child, pgid, SIDECAR_SHUTDOWN_GRACE).await;
+            } else {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        } else if let Some(pid) = taken_pid {
+            terminate_unix_process_group_sync(pid, SIDECAR_SHUTDOWN_GRACE);
         }
     }
-    terminate_sidecar_sync(shared);
+
+    #[cfg(windows)]
+    {
+        let pid = child_opt.as_ref().and_then(|c| c.id()).or(taken_pid);
+        if let Some(pid) = pid {
+            // Kill the full process tree BEFORE waiting/reaping the parent PID so /T stays valid.
+            taskkill_windows_tree(pid);
+        }
+        drop(taken_job);
+        if let Some(mut child) = child_opt {
+            if tokio::time::timeout(SIDECAR_SHUTDOWN_GRACE, child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+        }
+    }
 }
 
 fn build_sidecar_command(
@@ -899,8 +1070,14 @@ fn build_sidecar_command(
     .env("MONITOR_PORT", "0")
     .env("MONITOR_DATA_DIR", data_dir_str)
     .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        // Isolate sidecar + child worker processes in their own process group (PGID == sidecar PID)
+        // so shutdown always cleans up the whole tree instead of SIGKILLing only the parent.
+        cmd.process_group(0);
+    }
 
     #[cfg(windows)]
     {
@@ -933,8 +1110,15 @@ async fn run_sidecar_lifecycle(
         }
     };
 
+    #[cfg(windows)]
+    let job_handle = attach_child_to_kill_on_close_job(&child);
+
     if let Ok(mut guard) = ready_shared.lock() {
         guard.sidecar_pid = child.id();
+        #[cfg(windows)]
+        {
+            guard.sidecar_job = job_handle;
+        }
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1709,7 +1893,25 @@ pub fn run() {
     let shared_exit = Arc::clone(&shared);
     let client_setup = http_client.clone();
 
-    let mut builder = tauri::Builder::default()
+    #[cfg(desktop)]
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(
+        |app, _args, _cwd| {
+            if let (Some(handles), Some(state)) = (
+                app.try_state::<TrayHandles>(),
+                app.try_state::<Arc<Mutex<DesktopState>>>(),
+            ) {
+                show_main_window(app, &state, &handles, None);
+            } else if let Some(window) = app.get_webview_window(MAIN_LABEL) {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        },
+    ));
+    #[cfg(not(desktop))]
+    let mut builder = tauri::Builder::default();
+
+    builder = builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -1878,8 +2080,12 @@ pub fn run() {
                     );
                 }
                 MENU_QUIT_ID => {
-                    terminate_sidecar_sync(&menu_shared);
-                    app.exit(0);
+                    let app_clone = app.clone();
+                    let shared_clone = Arc::clone(&menu_shared);
+                    tauri::async_runtime::spawn(async move {
+                        kill_sidecar_async(&app_clone, &shared_clone).await;
+                        app_clone.exit(0);
+                    });
                 }
                 _ => {}
             });
@@ -2487,5 +2693,101 @@ mod tests {
         assert_eq!(ufin.downloaded, 1_536_000);
         assert_eq!(ufin.total, Some(1_536_000));
         assert_eq!(ufin.percent, Some(100));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_process_group_termination_cleans_up_child_worker_without_orphans() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            // 1) Async termination: parent ignores SIGTERM so group escalation to SIGKILL is also exercised,
+            //    and child worker sleeps in the same process group.
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "trap '' TERM; sleep 30 & echo $!; wait"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let mut child = cmd.spawn().expect("spawn parent shell in process group");
+            let pgid = child.id().expect("parent pid");
+            let stdout = child.stdout.take().expect("stdout pipe");
+            let mut lines = BufReader::new(stdout).lines();
+            let child_pid: libc::pid_t = lines
+                .next_line()
+                .await
+                .expect("read child pid")
+                .expect("child pid line")
+                .trim()
+                .parse()
+                .expect("valid child pid");
+
+            // Confirm child worker is alive before termination.
+            assert_eq!(unsafe { libc::kill(child_pid, 0) }, 0);
+
+            terminate_unix_process_group_async(&mut child, pgid, Duration::from_millis(200)).await;
+
+            // Give OS a brief beat to finish reaping the SIGKILLed child worker.
+            let mut child_dead = false;
+            for _ in 0..30 {
+                if unsafe { libc::kill(child_pid, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    child_dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                child_dead,
+                "child worker PID {} must not survive process-group termination as an orphan",
+                child_pid
+            );
+            assert!(
+                !unix_process_group_alive(pgid),
+                "process group {} must be completely gone",
+                pgid
+            );
+
+            // 2) Sync termination path: parent + child respond cleanly to SIGTERM.
+            let mut cmd2 = tokio::process::Command::new("/bin/sh");
+            cmd2.args(["-c", "sleep 30 & echo $!; wait"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let mut child2 = cmd2.spawn().expect("spawn second parent shell");
+            let pgid2 = child2.id().expect("second parent pid");
+            let stdout2 = child2.stdout.take().expect("stdout2 pipe");
+            let mut lines2 = BufReader::new(stdout2).lines();
+            let child_pid2: libc::pid_t = lines2
+                .next_line()
+                .await
+                .expect("read child2 pid")
+                .expect("child2 pid line")
+                .trim()
+                .parse()
+                .expect("valid child2 pid");
+
+            terminate_unix_process_group_sync(pgid2, Duration::from_millis(800));
+            let _ = tokio::time::timeout(Duration::from_secs(2), child2.wait()).await;
+
+            let mut child2_dead = false;
+            for _ in 0..30 {
+                if unsafe { libc::kill(child_pid2, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    child2_dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                child2_dead,
+                "child worker PID {} must not survive sync process-group termination",
+                child_pid2
+            );
+        });
     }
 }
