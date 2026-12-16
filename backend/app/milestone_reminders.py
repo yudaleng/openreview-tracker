@@ -107,8 +107,9 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
     from .feishu_cards import encode_card
     from .feishu_worker import (
         _enqueue_messages_in_tx,
+        _has_pending_paper_delete,
+        _is_paper_irreversibly_inactive,
         _target_channel_ids,
-        is_fetch_generation_current,
         load_all_snapshots,
         read_transaction,
     )
@@ -158,7 +159,13 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
         started_tx = True
     try:
         # Check live lifecycle/active/pending-delete state inside BEGIN IMMEDIATE!
+        paper_pending_delete_cache: dict[str, bool] = {}
         paper_allowed_cache: dict[str, bool] = {}
+
+        def _paper_has_pending_delete(pid: str) -> bool:
+            if pid not in paper_pending_delete_cache:
+                paper_pending_delete_cache[pid] = _has_pending_paper_delete(db, pid)
+            return paper_pending_delete_cache[pid]
 
         def _paper_is_current(pid: str) -> bool:
             if pid not in paper_allowed_cache:
@@ -166,10 +173,9 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                 if expected_lc is not None and int(expected_lc) <= 0:
                     paper_allowed_cache[pid] = False
                 else:
-                    paper_allowed_cache[pid] = is_fetch_generation_current(
+                    paper_allowed_cache[pid] = not _is_paper_irreversibly_inactive(
                         db,
                         pid,
-                        None,
                         expected_lifecycle_id=expected_lc,
                     )
             return paper_allowed_cache[pid]
@@ -182,6 +188,10 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
         }
         for key, row in rows.items():
             pid, due, expires, status, oid, updated = row
+            if _paper_has_pending_delete(pid):
+                # Reversible Tx1 delete intent in progress: pause/defer without deleting outbox
+                # or marking reminders skipped so OSError rollback preserves 100% of reminders.
+                continue
             paper_ok = _paper_is_current(pid)
             if key in active and paper_ok and status in {"pending", "queued"}:
                 expires = active[key][2]
@@ -197,7 +207,7 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                 )
         for key, value in active.items():
             pid, due, expires, metadata, progress, event, target, minutes = value
-            if not _paper_is_current(pid):
+            if _paper_has_pending_delete(pid) or not _paper_is_current(pid):
                 continue
             row = rows.get(key)
             if row is None:
@@ -251,8 +261,12 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
 
 
 def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
-    """Drop reminder outbox rows that are expired, cancelled, purged, or belong to inactive/deleting papers."""
-    from .feishu_worker import is_fetch_generation_current
+    """Drop reminder outbox rows that are expired, cancelled, purged, or belong to irreversibly inactive papers.
+
+    Reversible pending_paper_deletes rows (Tx1 before settings.enc os.replace) are strictly paused
+    (returns False without deleting outbox or marking reminders skipped).
+    """
+    from .feishu_worker import _has_pending_paper_delete, _is_paper_irreversibly_inactive
 
     row = None
     if reminder_id:
@@ -260,12 +274,14 @@ def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
             "SELECT id, paper, expires, status FROM milestone_reminders WHERE id=?",
             (reminder_id,),
         ).fetchone()
+        if row is not None and _has_pending_paper_delete(db, row[1]):
+            return False
         # Defense-in-depth: outbox carries a reminder_id whose milestone_reminders row was purged
-        # (e.g. permanent delete) or is no longer queued, or whose paper is inactive/pending delete.
+        # (e.g. permanent delete) or is no longer queued, or whose paper is irreversibly inactive.
         should_drop = (
             row is None
             or row[3] != "queued"
-            or not is_fetch_generation_current(db, row[1], None)
+            or _is_paper_irreversibly_inactive(db, row[1])
             or now >= row[2]
         )
         if should_drop:
@@ -289,7 +305,9 @@ def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
         "SELECT id, paper, expires, status FROM milestone_reminders WHERE outbox_id=? AND status='queued'",
         (oid,),
     ).fetchone()
-    if row and (not is_fetch_generation_current(db, row[1], None) or now >= row[2]):
+    if row is not None and _has_pending_paper_delete(db, row[1]):
+        return False
+    if row and (_is_paper_irreversibly_inactive(db, row[1]) or now >= row[2]):
         rid = row[0]
         def _drop_legacy():
             db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, rid))

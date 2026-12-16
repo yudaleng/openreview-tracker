@@ -98,7 +98,13 @@ from .i18n import (
     normalize_locale,
     validate_locale,
 )
-from .platform_compat import OrphanCleanupResult, cleanup_legacy_orphan_workers, is_process_alive, process_start_time
+from .platform_compat import (
+    OrphanCleanupResult,
+    cleanup_legacy_orphan_workers,
+    is_process_alive,
+    outbox_dispatch_lock,
+    process_start_time,
+)
 from .runtime_exec import build_subcommand, resolve_static_monitor_dir
 from .totp import normalize_totp_secret
 from .version import APP_VERSION, check_latest_release, get_github_repo
@@ -370,7 +376,9 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
                 clear_pending_paper_delete(db, pid)
                 summary["rolled_back"].append(pid)
             else:
-                finalize_paper_delete(db, pid, purge_snapshot=bool(purge_flag))
+                # Level 1 (settings.lock) -> Level 2 (outbox_dispatch_lock) -> Level 3 (SQLite Tx2)
+                with outbox_dispatch_lock(dbfile):
+                    finalize_paper_delete(db, pid, purge_snapshot=bool(purge_flag))
                 summary["rolled_forward"].append(pid)
         for pid in sorted(monitored):
             activate_paper_lifecycle(db, pid)
@@ -1751,7 +1759,8 @@ def create_app(directory=None, static_dir=None):
                                 snap, schemas=schemas, venue_prefs=venue_prefs_map.get(v_id), pid=pid,
                             )
                             snapshot_summary = build_snapshot_summary(summary, len(snap))
-                    cancelled_reminders = cancel_paper_reminders(db, pid, now=now)
+                    with outbox_dispatch_lock(dbfile):
+                        cancelled_reminders = cancel_paper_reminders(db, pid, now=now)
                     clear_silent_resync(db, pid)
                 finally:
                     db.close()
@@ -1954,10 +1963,12 @@ def create_app(directory=None, static_dir=None):
                     except Exception:
                         pass
                     raise
-                # Phase 2 (Tx2): settings.enc is durably updated; deactivate, advance tombstone +
-                # lifecycle_id, cancel reminders, purge history if requested, and clear delete intent.
-                with closing(connect_state_db(str(dbfile))) as db:
-                    finalize_paper_delete(db, pid, purge_snapshot=payload.purge_snapshot)
+                # Phase 2 (Tx2): settings.enc is durably updated; acquire Level 2
+                # outbox_dispatch_lock BEFORE Tx2 so any worker past pre-transport verification
+                # finishes its in-flight transport call before Tx2 commits and HTTP 200 returns.
+                with outbox_dispatch_lock(dbfile):
+                    with closing(connect_state_db(str(dbfile))) as db:
+                        finalize_paper_delete(db, pid, purge_snapshot=payload.purge_snapshot)
             app.state.supervisor.restart()
         msg = "已永久移除论文及本地快照。" if payload.purge_snapshot else "已移除监控，本地历史记录仍保留。"
         return {"message": msg}

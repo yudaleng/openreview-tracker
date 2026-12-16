@@ -14,7 +14,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
 from .feishu_cards import (
@@ -38,6 +38,7 @@ from .platform_compat import (
     install_signal_handlers,
     is_parent_alive,
     is_process_alive,
+    outbox_dispatch_lock,
     process_start_time,
     try_acquire_singleton_lock,
     write_worker_owner_record,
@@ -63,6 +64,79 @@ def paper_id(value):
 
 _BACKFILL_TIMESTAMP_KEYS = VOLATILE_TIMESTAMP_KEYS
 _OUTBOX_CLAIM_LEASE_SECONDS = 120.0
+_OPENREVIEW_PAPER_URL_RE = re.compile(
+    r"https?://(?:www\.)?openreview\.net/(?:forum|pdf)\?[^\"'\s<>]*?\bid=([A-Za-z0-9_%-]+)",
+    re.IGNORECASE,
+)
+_LEGACY_PAPER_LINE_RE = re.compile(
+    r"^(?:论文|論文|Paper|논문)[：:]\s*([A-Za-z0-9_-]{2,80})\s*$",
+    re.MULTILINE,
+)
+
+
+def _extract_legacy_outbox_paper_id(body, *, reminder_id=None, db=None) -> str:
+    """Extract paper_id from legacy v0.1.0-v0.1.4 outbox payloads lacking an explicit paper_id column.
+
+    Returns '' for genuine non-paper notifications (such as test_card() or system messages) or
+    ambiguous multi-paper payloads so non-paper alerts are never misattributed.
+    """
+    if reminder_id and db is not None:
+        try:
+            row = db.execute(
+                "SELECT paper FROM milestone_reminders WHERE id=?",
+                (reminder_id,),
+            ).fetchone()
+            if row and row[0]:
+                cand = str(row[0]).strip()
+                if re.fullmatch(r"[A-Za-z0-9_-]+", cand):
+                    return cand
+        except sqlite3.OperationalError:
+            pass
+
+    if not isinstance(body, str) or not body.strip():
+        return ""
+
+    found: set[str] = set()
+
+    def _add_candidate(val: str) -> None:
+        if not isinstance(val, str):
+            return
+        cand = unquote(val).strip()
+        if cand and re.fullmatch(r"[A-Za-z0-9_-]+", cand):
+            found.add(cand)
+
+    def _scan_text(text: str) -> None:
+        for match in _OPENREVIEW_PAPER_URL_RE.finditer(text):
+            _add_candidate(match.group(1))
+        for match in _LEGACY_PAPER_LINE_RE.finditer(text):
+            _add_candidate(match.group(1))
+
+    def _walk(obj) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in {"paper_id", "forum_id", "forum"} and isinstance(v, str):
+                    _add_candidate(v)
+                else:
+                    _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, str):
+            _scan_text(obj)
+
+    stripped = body.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            _walk(parsed)
+        except Exception:
+            _scan_text(body)
+    else:
+        _scan_text(body)
+
+    if len(found) == 1:
+        return next(iter(found))
+    return ""
 
 
 def normalize(note):
@@ -383,6 +457,23 @@ def finalize_paper_delete(db, pid: str, *, purge_snapshot: bool = True) -> int:
             db.execute("DELETE FROM resync_flags WHERE paper=?", (pid,))
         except sqlite3.OperationalError:
             pass
+        try:
+            db.execute("DELETE FROM outbox WHERE paper_id=?", (pid,))
+        except sqlite3.OperationalError:
+            pass
+        try:
+            legacy_rows = db.execute(
+                "SELECT id, body, reminder_id FROM outbox WHERE COALESCE(paper_id, '') = ''"
+            ).fetchall()
+            legacy_ids = [
+                oid
+                for oid, body, rid in legacy_rows
+                if _extract_legacy_outbox_paper_id(body, reminder_id=rid, db=db) == pid
+            ]
+            for oid in legacy_ids:
+                db.execute("DELETE FROM outbox WHERE id=?", (oid,))
+        except sqlite3.OperationalError:
+            pass
         if purge_snapshot:
             for sql, params in (
                 ("DELETE FROM snapshots WHERE paper=?", (pid,)),
@@ -390,7 +481,7 @@ def finalize_paper_delete(db, pid: str, *, purge_snapshot: bool = True) -> int:
                 ("DELETE FROM checks WHERE paper=?", (pid,)),
                 ("DELETE FROM check_errors WHERE paper=?", (pid,)),
                 ("DELETE FROM milestone_reminders WHERE paper=?", (pid,)),
-                ("DELETE FROM outbox WHERE paper_id=?", (pid,)),
+                ("DELETE FROM desktop_events WHERE paper_id=?", (pid,)),
                 ("DELETE FROM score_history WHERE paper=?", (pid,)),
                 ("DELETE FROM progress_cache WHERE kind='paper' AND key=?", (pid,)),
                 ("DELETE FROM progress_cache WHERE kind='paper_schema' AND key LIKE ?", (f"{pid}:%",)),
@@ -473,6 +564,32 @@ def allocate_fetch_generation(db, pid: str, *, expected_lifecycle_id: int | None
 def _read_committed_fetch_gen(db, pid: str) -> int:
     meta = _read_paper_sync_meta(db, pid)
     return meta[1] if meta is not None else 0
+
+
+def _is_paper_irreversibly_inactive(
+    db,
+    pid: str,
+    *,
+    expected_lifecycle_id: int | None = None,
+) -> bool:
+    """Return True iff paper_sync_meta proves pid was deactivated or moved to a newer lifecycle.
+
+    Deliberately ignores reversible pending_paper_deletes (Tx1 before os.replace) so callers
+    can distinguish pause/defer from irreversible deletion/revocation.
+    """
+    if db is None or not pid:
+        return False
+    meta = _read_paper_sync_meta(db, pid)
+    if meta is not None:
+        _next_gen, _committed_gen, active, lifecycle_id = meta
+        if active == 0:
+            return True
+        if expected_lifecycle_id is not None and int(lifecycle_id) != int(expected_lifecycle_id):
+            return True
+        return False
+    if expected_lifecycle_id is not None and int(expected_lifecycle_id) != 1:
+        return True
+    return False
 
 
 def is_fetch_generation_current(
@@ -1089,6 +1206,33 @@ def _ensure_outbox_columns(db):
                     "UPDATE outbox SET msg_id=? WHERE id=? AND msg_id=''",
                     (secrets.token_hex(16), oid),
                 )
+    # Backfill paper_id & lifecycle_id for legacy v0.1.0-v0.1.4 outbox rows so permanent delete,
+    # pending-delete pause, and post-delete delivery filters cover upgraded queues without
+    # affecting genuine non-paper notifications (such as test_card()).
+    untagged = db.execute(
+        "SELECT id, body, reminder_id, lifecycle_id FROM outbox WHERE COALESCE(paper_id, '') = ''"
+    ).fetchall()
+    if untagged:
+        updates = []
+        for oid, body, rid, cur_lc in untagged:
+            extracted_pid = _extract_legacy_outbox_paper_id(body, reminder_id=rid, db=db)
+            if not extracted_pid:
+                continue
+            lc = int(cur_lc or 0)
+            if lc <= 0:
+                meta = _read_paper_sync_meta(db, extracted_pid)
+                lc = int(meta[3]) if meta is not None else 1
+            updates.append((extracted_pid, lc, oid))
+        if updates:
+            with db:
+                for extracted_pid, lc, oid in updates:
+                    db.execute(
+                        """UPDATE outbox
+                           SET paper_id=?,
+                               lifecycle_id=CASE WHEN lifecycle_id <= 0 THEN ? ELSE lifecycle_id END
+                           WHERE id=? AND COALESCE(paper_id, '') = ''""",
+                        (extracted_pid, lc, oid),
+                    )
 
 
 def connect(path):
@@ -1871,18 +2015,58 @@ def _claim_next_due_outbox_row(
         db.commit()
     db.execute("BEGIN IMMEDIATE")
     try:
-        for _ in range(25):
-            row = db.execute(
-                """SELECT id, next_try, reminder_id, lease_token, lease_boot_id, lease_pid, lease_mono_until, lease_owner_start
-                   FROM outbox
-                   WHERE channel_id=? ORDER BY id LIMIT 1""",
-                (channel_id,),
-            ).fetchone()
+        after_id = 0
+        for _ in range(500):
+            try:
+                row = db.execute(
+                    """SELECT id, body, next_try, reminder_id, lease_token, lease_boot_id, lease_pid,
+                              lease_mono_until, lease_owner_start, paper_id, lifecycle_id
+                       FROM outbox
+                       WHERE channel_id=? AND id > ? ORDER BY id LIMIT 1""",
+                    (channel_id, after_id),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = db.execute(
+                    """SELECT id, body, next_try, reminder_id, lease_token, lease_boot_id, lease_pid,
+                              lease_mono_until, lease_owner_start, '', 0
+                       FROM outbox
+                       WHERE channel_id=? AND id > ? ORDER BY id LIMIT 1""",
+                    (channel_id, after_id),
+                ).fetchone()
             if row is None:
                 db.commit()
                 return None
-            oid, next_try, reminder_id, row_lease_token, row_boot_id, row_pid, row_mono_until, row_owner_start = row
+            (
+                oid,
+                row_body,
+                next_try,
+                reminder_id,
+                row_lease_token,
+                row_boot_id,
+                row_pid,
+                row_mono_until,
+                row_owner_start,
+                row_paper_id,
+                row_lifecycle_id,
+            ) = row
+            eff_paper_id = str(row_paper_id or "").strip() or _extract_legacy_outbox_paper_id(
+                row_body, reminder_id=reminder_id, db=db
+            )
+            eff_lc = int(row_lifecycle_id or 0)
+            if eff_paper_id and _has_pending_paper_delete(db, eff_paper_id):
+                # Reversible Tx1 delete intent in progress: pause/skip without deleting outbox
+                # or marking reminders skipped so OSError rollback preserves 100% of queued items.
+                after_id = oid
+                continue
             if expire_before_send(db, oid, now, reminder_id=reminder_id, commit=False):
+                continue
+            if eff_paper_id and _is_paper_irreversibly_inactive(
+                db, eff_paper_id, expected_lifecycle_id=(eff_lc if eff_lc > 0 else None)
+            ):
+                db.execute(
+                    "DELETE FROM outbox WHERE id=? AND lease_token=?",
+                    (oid, row_lease_token or ""),
+                )
                 continue
             if not _is_outbox_row_claimable(
                 next_try,
@@ -2025,20 +2209,22 @@ def _verify_outbox_ready_for_transport(
         return False, "stop"
     try:
         row = db.execute(
-            "SELECT id, reminder_id, paper_id, lifecycle_id FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
+            "SELECT id, body, reminder_id, paper_id, lifecycle_id FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
             (oid, msg_id, lease_token),
         ).fetchone()
     except sqlite3.OperationalError:
         row = db.execute(
-            "SELECT id, reminder_id, '', 0 FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
+            "SELECT id, body, reminder_id, '', 0 FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
             (oid, msg_id, lease_token),
         ).fetchone()
     if row is None:
         return False, "missing_or_revoked"
-    eff_reminder_id = reminder_id or row[1]
-    eff_paper_id = str(row[2] or "")
-    eff_lc = int(row[3] or 0)
+    row_body = row[1]
+    eff_reminder_id = reminder_id or row[2]
+    eff_paper_id = str(row[3] or "").strip()
+    eff_lc = int(row[4] or 0)
 
+    rem = None
     if eff_reminder_id:
         rem = db.execute(
             "SELECT id, paper, expires, status FROM milestone_reminders WHERE id=?",
@@ -2046,16 +2232,22 @@ def _verify_outbox_ready_for_transport(
         ).fetchone()
         if rem is None or rem[3] != "queued":
             return False, "reminder_revoked"
-        if now is not None and float(now) >= float(rem[2]):
-            return False, "reminder_revoked"
         if not eff_paper_id:
-            eff_paper_id = str(rem[1] or "")
+            eff_paper_id = str(rem[1] or "").strip()
+
+    if not eff_paper_id:
+        eff_paper_id = _extract_legacy_outbox_paper_id(row_body, reminder_id=eff_reminder_id, db=db)
+
+    if eff_paper_id and _has_pending_paper_delete(db, eff_paper_id):
+        # Reversible Tx1 delete intent: pause cleanly without deleting outbox or skipping reminder.
+        return False, "pending_delete"
+
+    if rem is not None and now is not None and float(now) >= float(rem[2]):
+        return False, "reminder_revoked"
 
     if eff_paper_id:
-        if _has_pending_paper_delete(db, eff_paper_id):
-            return False, "pending_delete"
         expected_lc = eff_lc if eff_lc > 0 else None
-        if not is_fetch_generation_current(db, eff_paper_id, None, expected_lifecycle_id=expected_lc):
+        if _is_paper_irreversibly_inactive(db, eff_paper_id, expected_lifecycle_id=expected_lc):
             return False, "paper_inactive"
 
     # Re-check SIGTERM/stop immediately after DB verification right before transport starts.
@@ -2087,6 +2279,7 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_sec
             base_now = float(now)
             base_mono = time.monotonic()
             clock = lambda _b=base_now, _m=base_mono: _b + (time.monotonic() - _m)
+        db_path = _db_file_path(db)
         cancelled_reason = ""
         try:
             with _outbox_lease_heartbeat(
@@ -2098,19 +2291,24 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_sec
                 clock=clock,
                 enforce_monotonic_lease=realtime,
             ):
-                # Linearization gate right at the transport boundary: re-verify SIGTERM/stop,
-                # live (id, msg_id, lease_token) row, reminder status, and paper active/lifecycle state.
-                gate_now = time.time() if realtime else float(now)
-                ready, cancelled_reason = _verify_outbox_ready_for_transport(
-                    db,
-                    oid,
-                    msg_id,
-                    lease_token,
-                    reminder_id=reminder_id,
-                    now=gate_now,
-                )
-                if ready:
-                    send_fn(body)
+                # Level 2 cross-process & cross-thread arbitration lock: spans pre-transport
+                # verification (short Level 3 read) AND send_fn(body) handoff so permanent delete
+                # (Level 1 -> Level 2 -> Level 3) cannot commit Tx2, purge outbox, send SIGTERM,
+                # or return HTTP 200 between verification and transport execution.
+                with outbox_dispatch_lock(db_path):
+                    gate_now = time.time() if realtime else float(now)
+                    ready, cancelled_reason = _verify_outbox_ready_for_transport(
+                        db,
+                        oid,
+                        msg_id,
+                        lease_token,
+                        reminder_id=reminder_id,
+                        now=gate_now,
+                    )
+                    if ready and not stop.is_set():
+                        send_fn(body)
+                    elif ready and stop.is_set():
+                        cancelled_reason = "stop"
         except Exception:
             settled_at = time.time() if realtime else float(now)
             retry_at = settled_at + min(3600, 30 * 2 ** min(attempts, 7))
@@ -2142,7 +2340,9 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_sec
                            WHERE id=? AND msg_id=? AND lease_token=?""",
                         (oid, msg_id, lease_token),
                     )
-                break
+                if cancelled_reason == "stop":
+                    break
+                continue
             # missing_or_revoked: row already purged/reclaimed elsewhere
             continue
         settled_at = time.time() if realtime else now

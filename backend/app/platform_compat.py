@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover - POSIX
 _FALLBACK_LOCKS_GUARD = threading.Lock()
 _FALLBACK_LOCKS: dict[str, threading.RLock] = {}
 _SINGLETON_FALLBACK_LOCKS: dict[str, threading.Lock] = {}
+_OUTBOX_DISPATCH_LOCKS: dict[str, threading.Lock] = {}
 
 
 def _fallback_lock_for(path: Path) -> threading.RLock:
@@ -38,6 +39,42 @@ def _fallback_lock_for(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _FALLBACK_LOCKS[key] = lock
         return lock
+
+
+def _outbox_thread_lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _FALLBACK_LOCKS_GUARD:
+        lock = _OUTBOX_DISPATCH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _OUTBOX_DISPATCH_LOCKS[key] = lock
+        return lock
+
+
+def outbox_dispatch_lock_path(state_db_path) -> Path:
+    """Derive the deterministic cross-process dispatch arbitration lock path from STATE_DB."""
+    resolved = Path(state_db_path).expanduser().resolve()
+    return resolved.parent / f"{resolved.name}.outbox_dispatch.lock"
+
+
+@contextmanager
+def outbox_dispatch_lock(state_db_path, *, timeout: float = 60.0):
+    """Cross-process AND cross-thread exclusive lock arbitrating outbox transport handoff vs permanent delete.
+
+    Strict global lock hierarchy (deadlock-free DAG):
+      Level 1: settings.lock
+      Level 2: outbox_dispatch.lock (THIS LOCK)
+      Level 3: SQLite BEGIN IMMEDIATE / DB queries
+    NEVER acquire settings.lock while holding outbox_dispatch.lock.
+    """
+    if not state_db_path or str(state_db_path) == ":memory:":
+        yield
+        return
+    lock_path = outbox_dispatch_lock_path(state_db_path)
+    thread_lock = _outbox_thread_lock_for(lock_path)
+    with thread_lock:
+        with advisory_file_lock(lock_path, exclusive=True, timeout=timeout):
+            yield
 
 
 def _open_lock_handle(lock_path: Path):

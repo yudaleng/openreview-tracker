@@ -4998,6 +4998,579 @@ with closing(w.connect({db_path!r})) as conn:
                 self.assertEqual(row_after_fail["checked_at"], 1100.0)
                 self.assertFalse(row_after_fail["failed"])
 
+    def test_r9_p1_1_outbox_dispatch_lock_arbitrates_post_gate_handoff_and_concurrency(self):
+        """R9-P1-1: Level 2 outbox_dispatch_lock serializes pre-transport verification + send_fn against permanent delete with 0 deadlocks."""
+        from fastapi.testclient import TestClient
+        from app.monitor_web import create_app
+
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            token = "desktop-token-r9-p1-1"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+            target_ts = 1_800_000_000.0
+            due_60 = target_ts - 3600.0
+            venue_id = "ICLR.cc/2026/Conference"
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P91A", "P91B", "P91C", "P91D"],
+                    "accounts": {
+                        "acct1": {"username": "u1@example.com", "password": "pw1"},
+                        "acct2": {"username": "u2@example.com", "password": "pw2"},
+                    },
+                    "default_account_id": "acct1",
+                    "paper_accounts": {"P91A": "acct1", "P91B": "acct1", "P91C": "acct1", "P91D": "acct1"},
+                    "paper_metadata": {
+                        p: {"title": f"Paper {p}", "venue": "ICLR 2026", "venue_id": venue_id}
+                        for p in ("P91A", "P91B", "P91C", "P91D")
+                    },
+                    "reminders": {"enabled": True, "lead_minutes": [60], "date_only_time": "09:00"},
+                    "notification_channels": [
+                        {
+                            "id": "ch-r9-p1-1",
+                            "type": "feishu",
+                            "name": "Feishu",
+                            "enabled": True,
+                            "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-r9-p1-1"},
+                        }
+                    ],
+                }
+                store.save()
+
+            with closing(w.connect(db_path)) as db:
+                lc_map = w.get_paper_lifecycle_map(db, ["P91A", "P91B", "P91C", "P91D"])
+                pp._save(
+                    db,
+                    "venue",
+                    venue_id,
+                    {
+                        "venue_id": venue_id,
+                        "events": [
+                            {
+                                "key": "decision",
+                                "label": "Decision",
+                                "precision": "timestamp",
+                                "at": target_ts,
+                                "source": "official",
+                            }
+                        ],
+                    },
+                    now=due_60 - 7200.0,
+                    ttl=86400,
+                )
+                for p in ("P91A", "P91B", "P91C", "P91D"):
+                    snap = {
+                        p: {
+                            "id": p,
+                            "content": {
+                                "title": {"value": f"Paper {p}"},
+                                "venue": {"value": "ICLR 2026"},
+                                "venueid": {"value": venue_id},
+                            },
+                        }
+                    }
+                    g = w.allocate_fetch_generation(db, p, expected_lifecycle_id=lc_map[p])
+                    w.observe(db, p, snap, silent=True, fetch_gen=g, expected_lifecycle_id=lc_map[p])
+                mr.tick(db, store.data, due_60 - 120.0, paper_lifecycle_map=lc_map)
+                mr.tick(db, store.data, due_60 + 5.0, paper_lifecycle_map=lc_map)
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 4)
+                # Keep only P91A immediately due for Subtest A; defer P91B/C/D temporarily.
+                with db:
+                    db.execute("UPDATE outbox SET next_try=? WHERE paper_id != 'P91A'", (due_60 + 9999.0,))
+
+            # --- Subtest A (In-process): pause AFTER _verify_outbox_ready_for_transport returns True and BEFORE send_fn ---
+            timeline: list[str] = []
+            gate_passed = threading.Event()
+            release_send = threading.Event()
+            delete_done = threading.Event()
+            delete_resp = {}
+            orig_verify = w._verify_outbox_ready_for_transport
+
+            def _pausing_verify(*args, **kwargs):
+                res = orig_verify(*args, **kwargs)
+                if res[0] and not gate_passed.is_set():
+                    timeline.append("gate_passed")
+                    gate_passed.set()
+                    self.assertTrue(release_send.wait(timeout=5.0))
+                return res
+
+            def _send_a(body):
+                timeline.append("send_start")
+                time.sleep(0.05)
+                timeline.append("send_done")
+
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch.object(w, "_verify_outbox_ready_for_transport", side_effect=_pausing_verify),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    def _run_deliver():
+                        with closing(w.connect(db_path)) as conn_s:
+                            w.deliver(conn_s, _send_a, now=due_60 + 10.0)
+
+                    def _run_delete():
+                        r = client.post("/api/monitors/P91A/remove", json={"purge_snapshot": True}, headers=hdr)
+                        delete_resp["status"] = r.status_code
+                        timeline.append("delete_http_200")
+                        delete_done.set()
+
+                    t_send = threading.Thread(target=_run_deliver)
+                    t_send.start()
+                    self.assertTrue(gate_passed.wait(timeout=5.0))
+
+                    t_del = threading.Thread(target=_run_delete)
+                    t_del.start()
+                    # Permanent delete MUST block on outbox_dispatch_lock (cannot commit Tx2 / return HTTP 200 before send_fn finishes!).
+                    self.assertFalse(delete_done.wait(timeout=0.35), "Delete returned HTTP 200 while worker held outbox_dispatch_lock!")
+
+                    # Release worker: send finishes and releases lock -> delete immediately commits Tx2 and returns HTTP 200.
+                    release_send.set()
+                    t_send.join(timeout=5.0)
+                    self.assertTrue(delete_done.wait(timeout=5.0))
+                    t_del.join(timeout=5.0)
+                    self.assertEqual(delete_resp.get("status"), 200)
+
+            self.assertLess(timeline.index("send_done"), timeline.index("delete_http_200"))
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox WHERE paper_id='P91A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM milestone_reminders WHERE paper='P91A'").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM desktop_events WHERE paper_id='P91A'").fetchone()[0], 0)
+
+            # --- Subtest B (Cross-process POSIX): subprocess holds outbox_dispatch_lock past gate -> FastAPI delete blocks until send finishes ---
+            if os.name == "posix":
+                with closing(w.connect(db_path)) as db:
+                    with db:
+                        db.execute("UPDATE outbox SET next_try=0 WHERE paper_id='P91B'")
+                repo_backend = str(Path(__file__).resolve().parent.parent / "backend")
+                ready_file = Path(app_dir) / "r9_post_gate.ready"
+                release_file = Path(app_dir) / "r9_post_gate.release"
+                sent_ts_file = Path(app_dir) / "r9_post_gate.sent_ts"
+                child_code = f"""
+from contextlib import closing
+import os, time
+from pathlib import Path
+from app import feishu_worker as w
+
+ready = Path({str(ready_file)!r})
+release = Path({str(release_file)!r})
+sent_ts = Path({str(sent_ts_file)!r})
+orig_verify = w._verify_outbox_ready_for_transport
+
+def pausing_verify(*args, **kwargs):
+    res = orig_verify(*args, **kwargs)
+    if res[0] and not ready.exists():
+        ready.write_text(str(os.getpid()), encoding="utf-8")
+        deadline = time.monotonic() + 10.0
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    return res
+
+w._verify_outbox_ready_for_transport = pausing_verify
+with closing(w.connect({db_path!r})) as conn:
+    w.deliver(conn, lambda body: sent_ts.write_text(str(time.monotonic()), encoding="utf-8"), now={due_60 + 15.0!r})
+"""
+                env = os.environ.copy()
+                env["PYTHONPATH"] = repo_backend
+                proc = subprocess.Popen([sys.executable, "-c", child_code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 8.0
+                    while not ready_file.exists() and time.monotonic() < deadline:
+                        self.assertIsNone(proc.poll())
+                        time.sleep(0.02)
+                    self.assertTrue(ready_file.exists())
+
+                    del_b_done = threading.Event()
+                    del_b_res = {}
+                    with (
+                        patch("app.monitor_web.Supervisor.start"),
+                        patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+                    ):
+                        with TestClient(create_app(app_dir)) as client:
+                            def _del_b():
+                                r = client.post("/api/monitors/P91B/remove", json={"purge_snapshot": True}, headers=hdr)
+                                del_b_res["status"] = r.status_code
+                                del_b_res["done_ts"] = time.monotonic()
+                                del_b_done.set()
+
+                            t_del_b = threading.Thread(target=_del_b)
+                            t_del_b.start()
+                            # Cross-process flock MUST hold FastAPI delete back until child completes send_fn!
+                            self.assertFalse(del_b_done.wait(timeout=0.35), "Cross-process delete did NOT wait for outbox_dispatch_lock!")
+                            release_file.write_text("go", encoding="utf-8")
+                            self.assertTrue(del_b_done.wait(timeout=8.0))
+                            t_del_b.join(timeout=5.0)
+                            self.assertEqual(del_b_res.get("status"), 200)
+                    self.assertEqual(proc.wait(timeout=8.0), 0)
+                    self.assertTrue(sent_ts_file.exists())
+                    self.assertLessEqual(float(sent_ts_file.read_text(encoding="utf-8")), del_b_res["done_ts"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.stderr:
+                        proc.stderr.close()
+
+            # --- Subtest C (Concurrency stress): observe + deliver + failover + permanent delete -> 0 deadlocks ---
+            from app import account_failover as af
+            with closing(w.connect(db_path)) as db:
+                with db:
+                    db.execute("UPDATE outbox SET next_try=0 WHERE paper_id='P91C'")
+            errors: list[Exception] = []
+            t0 = time.monotonic()
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token, "MONITOR_SETTINGS_DIR": app_dir}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    def _do_observe():
+                        try:
+                            with closing(w.connect(db_path)) as c:
+                                for i in range(4):
+                                    snap = {
+                                        "P91C": {"id": "P91C", "content": {"title": {"value": "Paper P91C"}}},
+                                        "R": {"id": "R", "replyto": "P91C", "content": {"rating": {"value": f"{6 + i}: ok"}}},
+                                    }
+                                    w.observe(c, "P91C", snap)
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    def _do_deliver():
+                        try:
+                            with closing(w.connect(db_path)) as c:
+                                for _ in range(4):
+                                    w.deliver(c, lambda _b: time.sleep(0.01), now=due_60 + 20.0)
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    def _do_failover():
+                        try:
+                            with closing(w.connect(db_path)) as c:
+                                lc_c = w.activate_paper_lifecycle(c, "P91C")
+                                gen_c = w.allocate_fetch_generation(c, "P91C", expected_lifecycle_id=lc_c)
+                                af.attempt_account_failover(
+                                    c,
+                                    "P91C",
+                                    RuntimeError("HTTP 403 Forbidden"),
+                                    fetcher=lambda _pid, _acct: (
+                                        {"P91C": {"id": "P91C", "content": {"title": {"value": "Paper P91C"}}}},
+                                        None,
+                                        {"id": "P91C"},
+                                    ),
+                                    directory=app_dir,
+                                    fetch_gen=gen_c,
+                                    lifecycle_id=lc_c,
+                                )
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    def _do_delete_d():
+                        try:
+                            r = client.post("/api/monitors/P91D/remove", json={"purge_snapshot": True}, headers=hdr)
+                            if r.status_code != 200:
+                                errors.append(AssertionError(f"Delete P91D returned {r.status_code}: {r.text}"))
+                        except Exception as exc:
+                            errors.append(exc)
+
+                    threads = [
+                        threading.Thread(target=_do_observe),
+                        threading.Thread(target=_do_deliver),
+                        threading.Thread(target=_do_failover),
+                        threading.Thread(target=_do_delete_d),
+                    ]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=8.0)
+                        self.assertFalse(th.is_alive(), "Concurrency stress thread deadlocked!")
+            self.assertEqual(errors, [])
+            self.assertLess(time.monotonic() - t0, 5.0)
+
+    def test_r9_p1_2_legacy_v013_v014_outbox_backfill_blocks_deleted_paper_preserves_active_and_non_paper(self):
+        """R9-P1-2: Legacy v0.1.3/v0.1.4 outbox rows are backfilled & filtered on delete while active & non-paper alerts deliver cleanly."""
+        from fastapi.testclient import TestClient
+        from app.feishu_cards import baseline_card, encode_card, test_card, update_cards
+        from app.monitor_web import create_app
+
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            token = "desktop-token-r9-p1-2"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P92A", "P92B"],
+                    "paper_accounts": {"P92A": None, "P92B": None},
+                    "notification_channels": [
+                        {
+                            "id": "ch-r9-legacy",
+                            "type": "feishu",
+                            "name": "Feishu",
+                            "enabled": True,
+                            "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-r9-legacy"},
+                        }
+                    ],
+                }
+                store.save()
+
+            # Build an authentic legacy v0.1.3/v0.1.4 SQLite DB with NO paper_id / lifecycle_id / msg_id / paper_sync_meta!
+            legacy_a_card = encode_card(
+                baseline_card("P92A", {"P92A": {"id": "P92A", "content": {"title": {"value": "Legacy Paper A"}}}})
+            )
+            legacy_a_text = "监控拉取异常\n论文: P92A\n请稍后重试"
+            legacy_b_card = encode_card(
+                update_cards(
+                    "P92B",
+                    {"P92B": {"id": "P92B", "content": {"title": {"value": "Legacy Paper B"}}}},
+                    {
+                        "P92B": {"id": "P92B", "content": {"title": {"value": "Legacy Paper B"}}},
+                        "R1": {
+                            "id": "R1",
+                            "replyto": "P92B",
+                            "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                            "signatures": ["ICLR.cc/2026/Conference/Reviewer_1"],
+                            "content": {"rating": {"value": "8: good"}},
+                        },
+                    },
+                )[0]
+            )
+            legacy_test_card = encode_card(test_card())
+            legacy_system_text = "OpenReview Monitor test message (non-paper)"
+
+            with closing(sqlite3.connect(db_path)) as raw_db:
+                raw_db.executescript(
+                    """
+                    CREATE TABLE snapshots (paper TEXT PRIMARY KEY, body TEXT NOT NULL);
+                    CREATE TABLE outbox (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        body TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_try REAL NOT NULL DEFAULT 0,
+                        channel_id TEXT NOT NULL DEFAULT '',
+                        reminder_id TEXT
+                    );
+                    """
+                )
+                with raw_db:
+                    for body in (legacy_a_card, legacy_a_text, legacy_b_card, legacy_test_card, legacy_system_text):
+                        raw_db.execute(
+                            "INSERT INTO outbox(body, attempts, next_try, channel_id, reminder_id) VALUES (?, 0, 0, 'ch-r9-legacy', NULL)",
+                            (body,),
+                        )
+
+            # Open with v0.1.5 connect(): migration backfills paper_id & lifecycle_id for paper rows only!
+            with closing(w.connect(db_path)) as db:
+                rows = db.execute("SELECT id, paper_id, lifecycle_id FROM outbox ORDER BY id").fetchall()
+                self.assertEqual([(r[1], r[2]) for r in rows], [("P92A", 1), ("P92A", 1), ("P92B", 1), ("", 0), ("", 0)])
+                # Also seed an explicitly untagged legacy row for P92A (paper_id='') AND a desktop_events row to test Tx2 fallback!
+                with db:
+                    db.execute(
+                        "INSERT INTO outbox(body, attempts, next_try, channel_id, paper_id, lifecycle_id) VALUES (?, 0, 0, 'ch-r9-legacy', '', 0)",
+                        (legacy_a_card,),
+                    )
+                    db.execute(
+                        "INSERT INTO desktop_events(created_at, paper_id, kind, title, body, route) VALUES (1000.0, 'P92A', 'paper_update', 'Old A', 'body', '/papers/P92A')"
+                    )
+
+            # Permanently delete P92A via real FastAPI route -> MUST purge all P92A outbox rows (tagged + untagged) + desktop_events!
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    rm = client.post("/api/monitors/P92A/remove", json={"purge_snapshot": True}, headers=hdr)
+                    self.assertEqual(rm.status_code, 200, rm.text)
+
+            with closing(w.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM desktop_events WHERE paper_id='P92A'").fetchone()[0], 0)
+                rem_rows = db.execute("SELECT paper_id FROM outbox ORDER BY id").fetchall()
+                self.assertEqual([r[0] for r in rem_rows], ["P92B", "", ""])
+                # Even if an untagged legacy row for already-deleted P92A existed, _claim_next_due_outbox_row MUST drop it with 0 sends!
+                with db:
+                    db.execute(
+                        "INSERT INTO outbox(body, attempts, next_try, channel_id, paper_id, lifecycle_id) VALUES (?, 0, 0, 'ch-r9-legacy', '', 0)",
+                        (legacy_a_card,),
+                    )
+
+                delivered: list[str] = []
+                w.deliver(db, lambda body: delivered.append(body), now=2000.0)
+                self.assertEqual(len(delivered), 3)
+                self.assertTrue(all("P92A" not in msg for msg in delivered), f"Deleted paper P92A leaked into deliveries: {delivered}")
+                self.assertEqual(sum(1 for msg in delivered if "P92B" in msg), 1)
+                self.assertIn(legacy_test_card, delivered)
+                self.assertIn(legacy_system_text, delivered)
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_r9_p2_reversible_pending_delete_pauses_claim_and_preserves_reminder_on_oserror_rollback(self):
+        """R9-P2: Reversible Tx1 pending_paper_deletes strictly pauses deliver() and mr.tick(); OSError rollback delivers reminder cleanly."""
+        from fastapi.testclient import TestClient
+        from app.monitor_web import create_app
+
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            token = "desktop-token-r9-p2"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+            target_ts = 1_800_000_000.0
+            due_60 = target_ts - 3600.0
+            venue_id = "ICLR.cc/2026/Conference"
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P93A", "P93B"],
+                    "paper_accounts": {"P93A": None, "P93B": None},
+                    "paper_metadata": {
+                        "P93A": {"title": "Reminder Paper A", "venue": "ICLR 2026", "venue_id": venue_id},
+                        "P93B": {"title": "Active Paper B", "venue": "ICLR 2026", "venue_id": venue_id},
+                    },
+                    "reminders": {"enabled": True, "lead_minutes": [60], "date_only_time": "09:00"},
+                    "notification_channels": [
+                        {
+                            "id": "ch-r9-p2",
+                            "type": "feishu",
+                            "name": "Feishu",
+                            "enabled": True,
+                            "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-r9-p2"},
+                        }
+                    ],
+                }
+                store.save()
+
+            with closing(w.connect(db_path)) as db:
+                lc_map = w.get_paper_lifecycle_map(db, ["P93A", "P93B"])
+                pp._save(
+                    db,
+                    "venue",
+                    venue_id,
+                    {
+                        "venue_id": venue_id,
+                        "events": [
+                            {
+                                "key": "decision",
+                                "label": "Decision",
+                                "precision": "timestamp",
+                                "at": target_ts,
+                                "source": "official",
+                            }
+                        ],
+                    },
+                    now=due_60 - 7200.0,
+                    ttl=86400,
+                )
+                g93 = w.allocate_fetch_generation(db, "P93A", expected_lifecycle_id=lc_map["P93A"])
+                w.observe(
+                    db,
+                    "P93A",
+                    {
+                        "P93A": {
+                            "id": "P93A",
+                            "content": {
+                                "title": {"value": "Reminder Paper A"},
+                                "venue": {"value": "ICLR 2026"},
+                                "venueid": {"value": venue_id},
+                            },
+                        }
+                    },
+                    silent=True,
+                    fetch_gen=g93,
+                    expected_lifecycle_id=lc_map["P93A"],
+                )
+                mr.tick(db, store.data, due_60 - 120.0, paper_lifecycle_map=lc_map)
+                mr.tick(db, store.data, due_60 + 5.0, paper_lifecycle_map=lc_map)
+                # Enqueue a normal alert for P93B after P93A's reminder to ensure P93A's pause doesn't starve P93B!
+                with db:
+                    w.enqueue_messages(
+                        db,
+                        ["Alert for P93B"],
+                        channels=[{"id": "ch-r9-p2", "enabled": True}],
+                        paper_id="P93B",
+                        lifecycle_id=lc_map["P93B"],
+                        record_desktop=False,
+                    )
+                self.assertEqual(db.execute("SELECT status FROM milestone_reminders WHERE paper='P93A'").fetchone()[0], "queued")
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox WHERE paper_id='P93A'").fetchone()[0], 1)
+
+            # Start FastAPI permanent delete for P93A and pause right before os.replace (Tx1 committed, settings.enc untouched!).
+            before_replace = threading.Event()
+            trigger_oserror = threading.Event()
+            delete_resp = {}
+
+            def _failing_atomic_write(path, data):
+                before_replace.set()
+                self.assertTrue(trigger_oserror.wait(timeout=5.0))
+                raise OSError("simulated disk full during settings.enc replace")
+
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch("app.monitor_web.atomic_write", side_effect=_failing_atomic_write),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir), raise_server_exceptions=False) as client:
+                    def _run_del():
+                        r = client.post("/api/monitors/P93A/remove", json={"purge_snapshot": True}, headers=hdr)
+                        delete_resp["status"] = r.status_code
+
+                    t_del = threading.Thread(target=_run_del)
+                    t_del.start()
+                    self.assertTrue(before_replace.wait(timeout=5.0))
+                    try:
+                        # While paused in Tx1 (pending_paper_deletes exists for P93A):
+                        with closing(w.connect(db_path)) as db2:
+                            self.assertEqual(db2.execute("SELECT count(*) FROM pending_paper_deletes WHERE paper='P93A'").fetchone()[0], 1)
+
+                            # 1) deliver() MUST NOT send P93A, MUST NOT delete P93A outbox, MUST NOT mark reminder skipped,
+                            #    AND MUST still deliver P93B cleanly!
+                            sent_during_pause: list[str] = []
+                            w.deliver(db2, lambda body: sent_during_pause.append(body), now=due_60 + 10.0)
+                            self.assertEqual(sent_during_pause, ["Alert for P93B"])
+                            self.assertEqual(db2.execute("SELECT count(*) FROM outbox WHERE paper_id='P93A'").fetchone()[0], 1)
+                            self.assertEqual(db2.execute("SELECT status FROM milestone_reminders WHERE paper='P93A'").fetchone()[0], "queued")
+
+                            # 2) mr.tick() during Tx1 pause MUST also preserve P93A's queued reminder & outbox row!
+                            mr.tick(db2, store.data, due_60 + 12.0, paper_lifecycle_map=lc_map)
+                            self.assertEqual(db2.execute("SELECT count(*) FROM outbox WHERE paper_id='P93A'").fetchone()[0], 1)
+                            self.assertEqual(db2.execute("SELECT status FROM milestone_reminders WHERE paper='P93A'").fetchone()[0], "queued")
+
+                            # 3) Pre-transport gate on an already-leased row during Tx1 pause MUST return 'pending_delete' (never revoke)!
+                            row_p93a = db2.execute("SELECT id, msg_id, reminder_id FROM outbox WHERE paper_id='P93A'").fetchone()
+                            with db2:
+                                db2.execute("UPDATE outbox SET lease_token='tok-r9-p2' WHERE id=?", (row_p93a[0],))
+                            ready_p, reason_p = w._verify_outbox_ready_for_transport(
+                                db2, row_p93a[0], row_p93a[1], "tok-r9-p2", reminder_id=row_p93a[2], now=due_60 + 15.0
+                            )
+                            self.assertFalse(ready_p)
+                            self.assertEqual(reason_p, "pending_delete")
+                            with db2:
+                                db2.execute("UPDATE outbox SET next_try=0, lease_token='' WHERE id=?", (row_p93a[0],))
+                    finally:
+                        # Now trigger OSError -> HTTP 500 + full rollback of pending_paper_deletes!
+                        trigger_oserror.set()
+                        t_del.join(timeout=5.0)
+                    self.assertEqual(delete_resp.get("status"), 500)
+
+            # After OSError rollback: P93A is still monitored, pending_paper_deletes is cleared,
+            # and deliver() delivers P93A's preserved reminder cleanly!
+            with closing(w.connect(db_path)) as db_after:
+                self.assertEqual(db_after.execute("SELECT count(*) FROM pending_paper_deletes WHERE paper='P93A'").fetchone()[0], 0)
+                self.assertEqual(db_after.execute("SELECT count(*) FROM outbox WHERE paper_id='P93A'").fetchone()[0], 1)
+                self.assertEqual(db_after.execute("SELECT status FROM milestone_reminders WHERE paper='P93A'").fetchone()[0], "queued")
+                sent_after_rollback: list[str] = []
+                w.deliver(db_after, lambda body: sent_after_rollback.append(body), now=due_60 + 20.0)
+                self.assertEqual(len(sent_after_rollback), 1)
+                self.assertIn("P93A", sent_after_rollback[0])
+                self.assertEqual(db_after.execute("SELECT status FROM milestone_reminders WHERE paper='P93A'").fetchone()[0], "sent")
+                self.assertEqual(db_after.execute("SELECT count(*) FROM outbox WHERE paper_id='P93A'").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
