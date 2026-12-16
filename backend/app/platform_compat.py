@@ -1549,7 +1549,7 @@ def _attempt_posix_orphan_termination(
         expected_exe=expected_exe,
     ):
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, getattr(signal, "SIGKILL", 9))
         except ProcessLookupError:
             return "terminated"
         except (PermissionError, OSError):

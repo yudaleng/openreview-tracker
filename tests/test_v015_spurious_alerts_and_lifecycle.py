@@ -984,7 +984,7 @@ while not Path({str(ready_file)!r}).exists() and time.monotonic() < deadline:
         self.assertEqual(res.terminated_pids, [43210])
         self.assertEqual(res.still_alive_pids, [])
         self.assertFalse(res.has_survivors)
-        self.assertEqual(signals_sent, [(43210, pc.signal.SIGTERM), (43210, pc.signal.SIGKILL)])
+        self.assertEqual(signals_sent, [(43210, pc.signal.SIGTERM), (43210, getattr(pc.signal, "SIGKILL", 9))])
         self.assertEqual(reverify.call_count, 2)
 
         # 2) If process survives both SIGTERM and SIGKILL, still_alive_pids reports it.
