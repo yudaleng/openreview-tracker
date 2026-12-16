@@ -25,8 +25,11 @@ from .feishu_worker import (
     clear_silent_resync,
     connect as connect_state_db,
     hydrate_snapshot_timestamps,
+    load_all_snapshots,
+    load_snapshot,
     paper_id,
     pending_silent_resyncs,
+    read_transaction,
     set_silent_resync,
 )
 from .paper_probe import metadata_from_note
@@ -87,7 +90,7 @@ from .i18n import (
     normalize_locale,
     validate_locale,
 )
-from .platform_compat import cleanup_legacy_orphan_workers
+from .platform_compat import cleanup_legacy_orphan_workers, process_start_time
 from .runtime_exec import build_subcommand, resolve_static_monitor_dir
 from .totp import normalize_totp_secret
 from .version import APP_VERSION, check_latest_release, get_github_repo
@@ -275,16 +278,20 @@ class Supervisor:
             self.record(line.rstrip()[:1000])
 
     def start(self):
-        if is_desktop_mode() or getattr(sys, "frozen", False):
+        if is_desktop_mode() and getattr(sys, "frozen", False):
             reaped = cleanup_legacy_orphan_workers(
                 target_data_dir=self.store.directory,
                 target_state_db=self.store.directory / "monitor.sqlite3",
                 exclude_pids=(self.process.pid,) if self.process and self.process.pid else (),
+                expected_exe=sys.executable,
             )
             if reaped:
                 self.record(f"已清理 {len(reaped)} 个历史遗留后台监控进程。")
         env = self.store.environment()
         env["MONITOR_PARENT_PID"] = str(os.getpid())
+        parent_start = process_start_time(os.getpid())
+        if parent_start:
+            env["MONITOR_PARENT_START_TIME"] = parent_start
         self.process = subprocess.Popen(
             build_subcommand("worker", "app.feishu_worker"), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -982,20 +989,21 @@ def create_app(directory=None, static_dir=None):
         if dbfile.exists():
             try:
                 with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)) as db:
-                    result["queued"] = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
-                    check_errors = latest_check_errors(db)
-                    silent_resyncs = pending_silent_resyncs(db)
-                    score_deltas = recent_score_delta_map(db, result["papers"])
-                    snapshots = {row[0]: json.loads(row[1]) for row in db.execute("SELECT paper,body FROM snapshots")}
-                    progress = {pid: load_progress(db, pid, snapshots.get(pid, {}), saved_metadata.get(pid, {})) for pid in result["papers"]}
-                    for pid in result["papers"]:
-                        v_id = canonical_venue(progress[pid].get("venue_id") or saved_metadata.get(pid, {}).get("venue_id"))
-                        score_schemas[pid] = load_score_schemas(db, pid, v_id)
-                    result["baselines"] = sum(pid in snapshots for pid in result["papers"])
-                    row = db.execute("SELECT value FROM meta WHERE key='heartbeat'").fetchone()
-                    result["heartbeat"] = row[0] if row else None
-                    result["checks"] = [dict(zip(("paper", "last_success", "failures"), row)) for row in
-                        db.execute("SELECT paper, last_success, failures FROM checks").fetchall()]
+                    with read_transaction(db):
+                        result["queued"] = db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+                        check_errors = latest_check_errors(db)
+                        silent_resyncs = pending_silent_resyncs(db)
+                        score_deltas = recent_score_delta_map(db, result["papers"])
+                        snapshots = load_all_snapshots(db)
+                        progress = {pid: load_progress(db, pid, snapshots.get(pid, {}), saved_metadata.get(pid, {})) for pid in result["papers"]}
+                        for pid in result["papers"]:
+                            v_id = canonical_venue(progress[pid].get("venue_id") or saved_metadata.get(pid, {}).get("venue_id"))
+                            score_schemas[pid] = load_score_schemas(db, pid, v_id)
+                        result["baselines"] = sum(pid in snapshots for pid in result["papers"])
+                        row = db.execute("SELECT value FROM meta WHERE key='heartbeat'").fetchone()
+                        result["heartbeat"] = row[0] if row else None
+                        result["checks"] = [dict(zip(("paper", "last_success", "failures"), row)) for row in
+                            db.execute("SELECT paper, last_success, failures FROM checks").fetchall()]
             except sqlite3.OperationalError:
                 pass  # First startup can observe the schema being created.
         for pid in result["papers"]:
@@ -1053,18 +1061,16 @@ def create_app(directory=None, static_dir=None):
         if dbfile.exists():
             try:
                 with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)) as db:
-                    row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
-                    snapshot = json.loads(row[0]) if row else {}
-                    if snapshot:
-                        snapshot = hydrate_snapshot_timestamps(db, pid, snapshot)
-                    progress = load_progress(db, pid, snapshot, metadata)
-                    v_id = canonical_venue(progress.get("venue_id") or metadata.get("venue_id"))
-                    schemas = load_score_schemas(db, pid, v_id)
-                    last_error = latest_check_errors(db).get(pid)
-                    silent_pending = pid in pending_silent_resyncs(db)
-                    history = load_score_history(db, pid, snapshot=snapshot)
-                    row = db.execute("SELECT last_success,failures FROM checks WHERE paper=?", (pid,)).fetchone()
-                    check = {"last_success": row[0], "failures": row[1]} if row else {}
+                    with read_transaction(db):
+                        snapshot = load_snapshot(db, pid)
+                        progress = load_progress(db, pid, snapshot, metadata)
+                        v_id = canonical_venue(progress.get("venue_id") or metadata.get("venue_id"))
+                        schemas = load_score_schemas(db, pid, v_id)
+                        last_error = latest_check_errors(db).get(pid)
+                        silent_pending = pid in pending_silent_resyncs(db)
+                        history = load_score_history(db, pid, snapshot=snapshot)
+                        row = db.execute("SELECT last_success,failures FROM checks WHERE paper=?", (pid,)).fetchone()
+                        check = {"last_success": row[0], "failures": row[1]} if row else {}
             except sqlite3.OperationalError:
                 pass
         effective_progress = progress or load_progress(None, pid, snapshot, metadata)
@@ -1511,16 +1517,16 @@ def create_app(directory=None, static_dir=None):
             if dbfile.exists():
                 db = connect_state_db(str(dbfile))
                 try:
-                    row = db.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()
-                    if row:
-                        snap = json.loads(row[0])
-                        prog = load_progress(db, pid, snap, metadata)
-                        v_id = canonical_venue(prog.get("venue_id") or metadata.get("venue_id"))
-                        schemas = load_score_schemas(db, pid, v_id)
-                        summary = summarize_snapshot_scores(
-                            snap, schemas=schemas, venue_prefs=venue_prefs_map.get(v_id), pid=pid,
-                        )
-                        snapshot_summary = build_snapshot_summary(summary, len(snap))
+                    with read_transaction(db):
+                        snap = load_snapshot(db, pid)
+                        if snap:
+                            prog = load_progress(db, pid, snap, metadata)
+                            v_id = canonical_venue(prog.get("venue_id") or metadata.get("venue_id"))
+                            schemas = load_score_schemas(db, pid, v_id)
+                            summary = summarize_snapshot_scores(
+                                snap, schemas=schemas, venue_prefs=venue_prefs_map.get(v_id), pid=pid,
+                            )
+                            snapshot_summary = build_snapshot_summary(summary, len(snap))
                     cancelled_reminders = cancel_paper_reminders(db, pid, now=now)
                     clear_silent_resync(db, pid)
                 finally:

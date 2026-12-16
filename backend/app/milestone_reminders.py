@@ -100,30 +100,31 @@ def tick(db, runtime, now):
     from .paper_lifecycle import active_papers
     from .paper_progress import load_progress
     from .feishu_cards import encode_card
-    from .feishu_worker import enqueue_messages
+    from .feishu_worker import enqueue_messages, load_all_snapshots, read_transaction
     from .notifiers import get_enabled_channels
     config = runtime.get("config", {})
     prefs = settings(config)
     enabled_channels = get_enabled_channels(config)
     active = {}
     if runtime.get("enabled") and prefs["enabled"] and enabled_channels:
-        snapshots = {pid: json.loads(body) for pid, body in db.execute("SELECT paper,body FROM snapshots")}
-        for pid in active_papers(config):
-            if pid not in snapshots:
-                continue
-            metadata = config.get("paper_metadata", {}).get(pid, {})
-            progress = load_progress(db, pid, snapshots[pid], metadata, now=now)
-            event = progress.get("next_event")
-            if not event:
-                continue
-            target = target_time(event, prefs)
-            for minutes in prefs["lead_minutes"]:
-                due = target - minutes * 60
-                key = identity(pid, event, target, minutes)
-                # Never deliver a reminder after the next configured threshold.
-                later = [target - m * 60 for m in prefs["lead_minutes"] if m < minutes]
-                expires = min([due + GRACE, target] + later)
-                active[key] = (pid, due, expires, metadata, progress, event, target, minutes)
+        with read_transaction(db):
+            snapshots = load_all_snapshots(db)
+            for pid in active_papers(config):
+                if pid not in snapshots:
+                    continue
+                metadata = config.get("paper_metadata", {}).get(pid, {})
+                progress = load_progress(db, pid, snapshots[pid], metadata, now=now)
+                event = progress.get("next_event")
+                if not event:
+                    continue
+                target = target_time(event, prefs)
+                for minutes in prefs["lead_minutes"]:
+                    due = target - minutes * 60
+                    key = identity(pid, event, target, minutes)
+                    # Never deliver a reminder after the next configured threshold.
+                    later = [target - m * 60 for m in prefs["lead_minutes"] if m < minutes]
+                    expires = min([due + GRACE, target] + later)
+                    active[key] = (pid, due, expires, metadata, progress, event, target, minutes)
     with db:
         rows = {row[0]: row[1:] for row in db.execute(
             "SELECT id,paper,due,expires,status,outbox_id,updated_at FROM milestone_reminders")}
@@ -165,7 +166,7 @@ def tick(db, runtime, now):
         db.execute("DELETE FROM milestone_reminders WHERE status IN ('sent','skipped') AND expires < ?", (now - 90 * 86400,))
 
 
-def expire_before_send(db, oid, now, *, reminder_id=None):
+def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
     row = None
     if reminder_id:
         row = db.execute(
@@ -179,7 +180,11 @@ def expire_before_send(db, oid, now, *, reminder_id=None):
         ).fetchone()
     if row and now >= row[1]:
         rid = row[0]
-        with db:
+        if commit:
+            with db:
+                db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, rid))
+                db.execute("UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?", (now, rid))
+        else:
             db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, rid))
             db.execute("UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?", (now, rid))
         return True
@@ -190,9 +195,17 @@ def mark_sent(db, oid, now, *, reminder_id=None):
     if reminder_id:
         remaining = db.execute("SELECT count(*) FROM outbox WHERE reminder_id=?", (reminder_id,)).fetchone()[0]
         if remaining == 0:
-            db.execute("UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? WHERE id=?", (now, reminder_id))
+            db.execute(
+                "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
+                "WHERE id=? AND status='queued'",
+                (now, reminder_id),
+            )
         return
-    db.execute("UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? WHERE outbox_id=?", (now, oid))
+    db.execute(
+        "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
+        "WHERE outbox_id=? AND status='queued'",
+        (now, oid),
+    )
 
 
 def cancel_paper_reminders(db, pid, now=None):

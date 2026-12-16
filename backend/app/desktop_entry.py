@@ -130,6 +130,34 @@ def _display_url(host: str, port: int) -> str:
     return f"http://{display_host}:{port}"
 
 
+def _start_parent_pipe_watchdog(server, *, stream=None, on_eof=None, hard_exit_seconds: float = 6.0) -> threading.Thread | None:
+    """Watch inherited desktop stdin pipe; trigger graceful shutdown immediately on EOF (desktop crash/SIGKILL)."""
+    target = stream if stream is not None else getattr(sys.stdin, "buffer", sys.stdin)
+    if target is None:
+        return None
+
+    def _watch() -> None:
+        try:
+            while True:
+                chunk = target.read(64)
+                if not chunk:
+                    break
+        except Exception:
+            pass
+        if on_eof is not None:
+            on_eof()
+            return
+        server.should_exit = True
+        if hard_exit_seconds > 0:
+            timer = threading.Timer(hard_exit_seconds, lambda: os._exit(0))
+            timer.daemon = True
+            timer.start()
+
+    thread = threading.Thread(target=_watch, name="desktop-parent-watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
 def run_server(args: argparse.Namespace) -> None:
     from uvicorn.config import Config as UvicornConfig
     from uvicorn.server import Server as UvicornServer
@@ -168,6 +196,8 @@ def run_server(args: argparse.Namespace) -> None:
         access_log=not args.desktop_mode,
     )
     server = _ReadySignalServer(config)
+    if args.desktop_mode and _env_truthy("MONITOR_DESKTOP_PARENT_PIPE"):
+        _start_parent_pipe_watchdog(server)
     try:
         server.run(sockets=[sock])
     finally:

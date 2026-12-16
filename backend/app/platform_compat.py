@@ -207,8 +207,98 @@ def try_acquire_singleton_lock(path) -> SingletonFileLock | None:
     return SingletonFileLock(lock_path, None, backend="fallback", fallback_lock=tlock)
 
 
-def is_process_alive(pid: int) -> bool:
-    """Return True if a process with the given PID is still running."""
+def _get_win32_kernel32():
+    """Return a WinDLL handle for kernel32 with explicit argtypes/restype signatures."""
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32, FILETIME, wintypes
+
+
+def _windows_handle_creation_time(kernel32, filetime_cls, handle) -> str | None:
+    creation = filetime_cls()
+    exit_t = filetime_cls()
+    kernel_t = filetime_cls()
+    user_t = filetime_cls()
+    ok = kernel32.GetProcessTimes(
+        handle,
+        ctypes.byref(creation),
+        ctypes.byref(exit_t),
+        ctypes.byref(kernel_t),
+        ctypes.byref(user_t),
+    )
+    if not ok:
+        return None
+    ticks = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+    return str(ticks) if ticks > 0 else None
+
+
+def process_start_time(pid: int) -> str | None:
+    """Return an OS-specific process creation token used to guard against PID reuse."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if sys.platform.startswith("win"):
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        try:
+            kernel32, filetime_cls, _wintypes = _get_win32_kernel32()
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return None
+            try:
+                return _windows_handle_creation_time(kernel32, filetime_cls, handle)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat.rfind(")")
+            if rparen < 0:
+                return None
+            fields = stat[rparen + 2:].split()
+            # Field 22 (1-indexed) is starttime -> index 19 after comm
+            return fields[19] if len(fields) > 19 else None
+        except OSError:
+            return None
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            return val or None
+    except Exception:
+        pass
+    return None
+
+
+def is_process_alive(pid: int, *, expected_start_time: str | None = None) -> bool:
+    """Return True if a process with the given PID (and optional creation token) is still running."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if sys.platform.startswith("win"):
@@ -216,46 +306,104 @@ def is_process_alive(pid: int) -> bool:
         STILL_ACTIVE = 259
         ERROR_ACCESS_DENIED = 5
         try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32, filetime_cls, wintypes = _get_win32_kernel32()
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 return ctypes.get_last_error() == ERROR_ACCESS_DENIED
             try:
-                exit_code = ctypes.c_ulong(0)
+                exit_code = wintypes.DWORD(0)
                 ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                return bool(ok and exit_code.value == STILL_ACTIVE)
+                if not ok or exit_code.value != STILL_ACTIVE:
+                    return False
+                if expected_start_time:
+                    actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
+                    if actual is not None and actual != expected_start_time:
+                        return False
+                return True
             finally:
                 kernel32.CloseHandle(handle)
         except Exception:
             return True
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    if expected_start_time:
+        actual = process_start_time(pid)
+        if actual is not None and actual != expected_start_time:
+            return False
+    return True
 
 
-def is_parent_alive(expected_ppid: int | None) -> bool:
+def is_parent_alive(expected_ppid: int | None, *, expected_start_time: str | None = None) -> bool:
     """Return False when the expected parent process has exited (POSIX reparenting or Windows exit)."""
     if expected_ppid is None or isinstance(expected_ppid, bool) or not isinstance(expected_ppid, int) or expected_ppid <= 0:
         return True
     if os.name == "posix":
         if os.getppid() != expected_ppid:
             return False
-    return is_process_alive(expected_ppid)
+    return is_process_alive(expected_ppid, expected_start_time=expected_start_time)
+
+
+def _normalize_compare_path(raw: str | Path | None, *, platform_name: str | None = None) -> str:
+    if not raw:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        return text.replace("/", "\\").rstrip("\\").lower()
+    try:
+        return str(Path(text).expanduser().resolve())
+    except OSError:
+        return os.path.normpath(text)
+
+
+def is_exact_sidecar_worker_argv(
+    argv: list[str] | tuple[str, ...] | None,
+    *,
+    exe_path: str | None = None,
+    expected_exe: str | Path | None = None,
+    platform_name: str | None = None,
+) -> bool:
+    """Strictly verify structured OS executable path + exact worker argv without extra flags."""
+    if not isinstance(argv, (list, tuple)) or len(argv) not in {2, 3}:
+        return False
+    if not all(isinstance(part, str) and part for part in argv):
+        return False
+    if len(argv) == 2:
+        if argv[1] != "--subcommand=worker":
+            return False
+    else:
+        if argv[1] != "--subcommand" or argv[2] != "worker":
+            return False
+
+    real_exe = str(exe_path or "").strip()
+    if not real_exe:
+        return False
+    basename = real_exe.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    if basename not in {"openreview-tracker-server", "openreview-tracker-server.exe"}:
+        return False
+    if expected_exe:
+        if _normalize_compare_path(real_exe, platform_name=platform_name) != _normalize_compare_path(
+            expected_exe, platform_name=platform_name
+        ):
+            return False
+    return True
 
 
 def is_legacy_orphan_worker_command(command: str) -> bool:
-    """Strictly match frozen `openreview-tracker-server --subcommand worker` commands only."""
+    """Compatibility helper matching exact frozen sidecar worker commands with zero extra flags."""
     text = str(command or "").strip()
     if not text:
         return False
-    match = re.search(r"(?:^|\s)--subcommand(?:=|\s+)(\S+)", text)
-    if not match or match.group(1) != "worker":
+    match = re.search(r"\s--subcommand(?:=|\s+)worker$", text)
+    if not match:
         return False
     exe_part = text[:match.start()].strip()
     if not exe_part:
@@ -274,17 +422,70 @@ def is_legacy_orphan_worker_command(command: str) -> bool:
     return True
 
 
-def _normalize_compare_path(raw: str | Path | None) -> str:
-    if not raw:
-        return ""
-    text = str(raw).strip()
-    if not text:
-        return ""
-    try:
-        norm = str(Path(text).expanduser().resolve())
-    except OSError:
-        norm = os.path.normpath(text)
-    return norm.lower() if sys.platform.startswith("win") else norm
+def find_legacy_orphan_worker_entries(
+    entries: list[dict],
+    *,
+    current_pid: int,
+    exclude_pids=(),
+    target_data_dir=None,
+    target_state_db=None,
+    expected_exe: str | Path | None = None,
+    platform_name: str | None = None,
+    pid_alive_fn=None,
+) -> list[dict]:
+    """Identify orphaned legacy desktop worker entries with mandatory OS exe, exact argv, and DB ownership proof."""
+    plat = (platform_name or sys.platform).lower()
+    excluded = {int(current_pid)} | {int(p) for p in exclude_pids if p}
+    norm_dir = _normalize_compare_path(target_data_dir, platform_name=plat)
+    norm_db = _normalize_compare_path(target_state_db, platform_name=plat)
+    if not norm_dir and not norm_db:
+        # Fail-closed: never match processes without explicit target coordinates.
+        return []
+    alive_checker = pid_alive_fn or is_process_alive
+
+    matched: list[dict] = []
+    seen_pids: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        ppid = entry.get("ppid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid in excluded or pid in seen_pids:
+            continue
+        if isinstance(ppid, bool) or not isinstance(ppid, int):
+            continue
+        if not is_exact_sidecar_worker_argv(
+            entry.get("argv"),
+            exe_path=entry.get("exe_path"),
+            expected_exe=expected_exe,
+            platform_name=plat,
+        ):
+            continue
+        if plat.startswith("win"):
+            if ppid > 0 and alive_checker(ppid):
+                continue
+        else:
+            if ppid != 1:
+                continue
+
+        # Fail-closed ownership proof: target STATE_DB or MONITOR_SETTINGS_DIR MUST be proven in process env.
+        env = entry.get("env")
+        if not isinstance(env, dict):
+            continue
+        proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name=plat)
+        proc_db = _normalize_compare_path(env.get("STATE_DB"), platform_name=plat)
+        if not proc_dir and not proc_db:
+            continue
+        if proc_db and norm_db and proc_db != norm_db:
+            continue
+        if proc_dir and norm_dir and proc_dir != norm_dir:
+            continue
+        if not ((proc_db and norm_db and proc_db == norm_db) or (proc_dir and norm_dir and proc_dir == norm_dir)):
+            continue
+
+        seen_pids.add(pid)
+        matched.append(entry)
+    return sorted(matched, key=lambda item: item["pid"])
 
 
 def find_legacy_orphan_worker_pids(
@@ -294,129 +495,204 @@ def find_legacy_orphan_worker_pids(
     exclude_pids=(),
     target_data_dir=None,
     target_state_db=None,
+    expected_exe: str | Path | None = None,
     platform_name: str | None = None,
     pid_alive_fn=None,
 ) -> list[int]:
-    """Identify orphaned legacy desktop worker PIDs safely without touching active or unrelated processes."""
-    plat = (platform_name or sys.platform).lower()
-    excluded = {int(current_pid)} | {int(p) for p in exclude_pids if p}
-    norm_dir = _normalize_compare_path(target_data_dir)
-    norm_db = _normalize_compare_path(target_state_db)
-    alive_checker = pid_alive_fn or is_process_alive
-
-    matched: list[int] = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        pid = entry.get("pid")
-        ppid = entry.get("ppid")
-        cmd = entry.get("command", "")
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid in excluded:
-            continue
-        if isinstance(ppid, bool) or not isinstance(ppid, int):
-            continue
-        if not is_legacy_orphan_worker_command(cmd):
-            continue
-        if plat.startswith("win"):
-            if ppid > 0 and alive_checker(ppid):
-                continue
-        else:
-            if ppid != 1:
-                continue
-
-        env = entry.get("env")
-        if isinstance(env, dict):
-            proc_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"))
-            proc_db = _normalize_compare_path(env.get("STATE_DB"))
-            if proc_db and norm_db and proc_db != norm_db:
-                continue
-            if proc_dir and norm_dir and proc_dir != norm_dir:
-                continue
-
-        matched.append(pid)
-    return sorted(set(matched))
+    return [
+        item["pid"]
+        for item in find_legacy_orphan_worker_entries(
+            entries,
+            current_pid=current_pid,
+            exclude_pids=exclude_pids,
+            target_data_dir=target_data_dir,
+            target_state_db=target_state_db,
+            expected_exe=expected_exe,
+            platform_name=platform_name,
+            pid_alive_fn=pid_alive_fn,
+        )
+    ]
 
 
-def _read_linux_proc_environ(pid: int) -> dict[str, str] | None:
+def _read_linux_proc_entry(pid: int) -> dict | None:
     try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes()
-    except OSError:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat[rparen + 2:].split()
+        if len(fields) <= 19:
+            return None
+        ppid = int(fields[1])
+        start_time = fields[19]
+        if ppid != 1:
+            return None
+        exe_path = os.readlink(f"/proc/{pid}/exe")
+        raw_cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        argv = [p.decode("utf-8", errors="ignore") for p in raw_cmdline.split(b"\x00") if p]
+        raw_env = Path(f"/proc/{pid}/environ").read_bytes()
+        env: dict[str, str] = {}
+        for item in raw_env.split(b"\x00"):
+            if b"=" in item:
+                k, v = item.split(b"=", 1)
+                key = k.decode("utf-8", errors="ignore")
+                if key in {"MONITOR_SETTINGS_DIR", "STATE_DB"}:
+                    env[key] = v.decode("utf-8", errors="ignore")
+        return {
+            "pid": pid,
+            "ppid": ppid,
+            "start_time": start_time,
+            "exe_path": exe_path,
+            "argv": argv,
+            "env": env,
+        }
+    except (OSError, ValueError):
         return None
-    env: dict[str, str] = {}
-    for item in raw.split(b"\x00"):
-        if b"=" in item:
-            k, v = item.split(b"=", 1)
-            key = k.decode("utf-8", errors="ignore")
-            if key in {"MONITOR_SETTINGS_DIR", "STATE_DB"}:
-                env[key] = v.decode("utf-8", errors="ignore")
-    return env
+
+
+def _read_macos_proc_details(pid: int) -> tuple[str | None, list[str] | None, dict[str, str] | None]:
+    """Read real exe path, structured argv, and env via macOS libproc + KERN_PROCARGS2 sysctl."""
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        libc.proc_pidpath.restype = ctypes.c_int
+        path_buf = ctypes.create_string_buffer(4096)
+        n = libc.proc_pidpath(int(pid), path_buf, len(path_buf))
+        exe_path = path_buf.value.decode("utf-8", errors="replace") if n > 0 else None
+
+        libc.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        libc.sysctl.restype = ctypes.c_int
+        mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN=1, KERN_PROCARGS2=49
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 8:
+            return exe_path, None, None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 8:
+            return exe_path, None, None
+        raw = buf.raw[:size.value]
+        argc = int.from_bytes(raw[:4], sys.byteorder)
+        if argc <= 0 or argc > 1024:
+            return exe_path, None, None
+        idx = raw.find(b"\x00", 4)
+        if idx < 0:
+            return exe_path, None, None
+        while idx < len(raw) and raw[idx] == 0:
+            idx += 1
+        parts = raw[idx:].split(b"\x00")
+        if len(parts) < argc:
+            return exe_path, None, None
+        argv = [p.decode("utf-8", errors="replace") for p in parts[:argc]]
+        env: dict[str, str] = {}
+        for p in parts[argc:]:
+            if not p:
+                break
+            if b"=" in p:
+                k, v = p.split(b"=", 1)
+                key = k.decode("utf-8", errors="ignore")
+                if key in {"MONITOR_SETTINGS_DIR", "STATE_DB"}:
+                    env[key] = v.decode("utf-8", errors="ignore")
+        return exe_path, argv, env
+    except Exception:
+        return None, None, None
 
 
 def _list_process_entries() -> list[dict]:
     entries: list[dict] = []
     if sys.platform.startswith("win"):
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # Windows does not expose arbitrary process environment blocks without invasive PEB reads;
+        # fail-closed rather than guessing ownership. Layer 1 Job Object + Layer 3 byte-compatible
+        # snapshots + Layer 4 outbox CAS guarantee safety on Windows.
+        return []
+
+    if sys.platform.startswith("linux"):
+        try:
+            for item in Path("/proc").iterdir():
+                if not item.name.isdigit():
+                    continue
+                entry = _read_linux_proc_entry(int(item.name))
+                if entry is not None:
+                    entries.append(entry)
+        except OSError:
+            return []
+        return entries
+
+    if sys.platform == "darwin":
         try:
             proc = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress",
-                ],
+                ["ps", "-axo", "pid=,ppid=,lstart="],
                 capture_output=True,
                 text=True,
                 timeout=4,
-                creationflags=creationflags,
             )
-            if proc.returncode != 0 or not proc.stdout.strip():
+            if proc.returncode != 0:
                 return []
-            import json as _json
-            parsed = _json.loads(proc.stdout)
-            if isinstance(parsed, dict):
-                parsed = [parsed]
-            if isinstance(parsed, list):
-                for row in parsed:
-                    if not isinstance(row, dict):
-                        continue
-                    pid = row.get("ProcessId")
-                    ppid = row.get("ParentProcessId")
-                    cmd = row.get("CommandLine") or ""
-                    if isinstance(pid, int) and isinstance(ppid, int):
-                        entries.append({"pid": pid, "ppid": ppid, "command": str(cmd), "env": None})
+            for line in proc.stdout.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parts = stripped.split(None, 2)
+                if len(parts) < 3:
+                    continue
+                try:
+                    pid = int(parts[0])
+                    ppid = int(parts[1])
+                except ValueError:
+                    continue
+                if ppid != 1 or pid <= 1:
+                    continue
+                start_time = parts[2].strip()
+                exe_path, argv, env = _read_macos_proc_details(pid)
+                if exe_path and argv and env is not None:
+                    entries.append({
+                        "pid": pid,
+                        "ppid": ppid,
+                        "start_time": start_time,
+                        "exe_path": exe_path,
+                        "argv": argv,
+                        "env": env,
+                    })
         except Exception:
             return []
         return entries
 
-    try:
-        proc = subprocess.run(
-            ["ps", "-axo", "pid=,ppid=,command="],
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-        if proc.returncode != 0:
-            return []
-        is_linux = sys.platform.startswith("linux")
-        for line in proc.stdout.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            parts = stripped.split(None, 2)
-            if len(parts) < 3:
-                continue
-            try:
-                pid = int(parts[0])
-                ppid = int(parts[1])
-            except ValueError:
-                continue
-            cmd = parts[2]
-            env = _read_linux_proc_environ(pid) if (is_linux and ppid == 1 and is_legacy_orphan_worker_command(cmd)) else None
-            entries.append({"pid": pid, "ppid": ppid, "command": cmd, "env": env})
-    except Exception:
-        return []
     return entries
+
+
+def _reverify_posix_orphan(entry: dict, *, expected_exe=None) -> bool:
+    """Re-verify PID creation token, ppid==1, and real exe path right before signaling."""
+    pid = entry["pid"]
+    expected_start = entry.get("start_time")
+    if expected_start:
+        actual_start = process_start_time(pid)
+        if actual_start is None or actual_start != expected_start:
+            return False
+    if sys.platform.startswith("linux"):
+        fresh = _read_linux_proc_entry(pid)
+        if fresh is None:
+            return False
+        return is_exact_sidecar_worker_argv(
+            fresh.get("argv"), exe_path=fresh.get("exe_path"), expected_exe=expected_exe
+        )
+    if sys.platform == "darwin":
+        exe_path, argv, _env = _read_macos_proc_details(pid)
+        return is_exact_sidecar_worker_argv(argv, exe_path=exe_path, expected_exe=expected_exe)
+    return True
+
+
+def _wait_posix_exit(pid: int, *, expected_start_time: str | None = None, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    while time.monotonic() < deadline:
+        if not is_process_alive(pid, expected_start_time=expected_start_time):
+            return True
+        time.sleep(0.05)
+    return not is_process_alive(pid, expected_start_time=expected_start_time)
 
 
 def cleanup_legacy_orphan_workers(
@@ -424,37 +700,57 @@ def cleanup_legacy_orphan_workers(
     target_data_dir,
     target_state_db,
     exclude_pids=(),
+    expected_exe: str | Path | None = None,
+    wait_timeout: float = 2.0,
 ) -> list[int]:
-    """Conservatively terminate orphaned legacy `openreview-tracker-server --subcommand worker` processes."""
+    """Conservatively terminate proven-owned orphaned legacy sidecar worker processes and wait for exit."""
     try:
         entries = _list_process_entries()
-        orphan_pids = find_legacy_orphan_worker_pids(
+        orphans = find_legacy_orphan_worker_entries(
             entries,
             current_pid=os.getpid(),
             exclude_pids=exclude_pids,
             target_data_dir=target_data_dir,
             target_state_db=target_state_db,
+            expected_exe=expected_exe,
         )
     except Exception:
         return []
 
     terminated: list[int] = []
-    for pid in orphan_pids:
+    for entry in orphans:
+        pid = entry["pid"]
+        start_time = entry.get("start_time")
         try:
             if sys.platform.startswith("win"):
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                res = subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/F"],
-                    capture_output=True,
-                    timeout=4,
-                    creationflags=creationflags,
+                PROCESS_TERMINATE = 0x0001
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                SYNCHRONIZE = 0x00100000
+                kernel32, filetime_cls, _wintypes = _get_win32_kernel32()
+                handle = kernel32.OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    False,
+                    int(pid),
                 )
-                if res.returncode == 0:
-                    terminated.append(pid)
+                if not handle:
+                    continue
+                try:
+                    if start_time:
+                        actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
+                        if actual is None or actual != start_time:
+                            continue
+                    if kernel32.TerminateProcess(handle, 1):
+                        kernel32.WaitForSingleObject(handle, int(max(100, wait_timeout * 1000)))
+                        terminated.append(pid)
+                finally:
+                    kernel32.CloseHandle(handle)
             else:
+                if not _reverify_posix_orphan(entry, expected_exe=expected_exe):
+                    continue
                 os.kill(pid, signal.SIGTERM)
-                terminated.append(pid)
-        except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
+                if _wait_posix_exit(pid, expected_start_time=start_time, timeout=wait_timeout):
+                    terminated.append(pid)
+        except (ProcessLookupError, PermissionError, OSError):
             continue
     return terminated
 
