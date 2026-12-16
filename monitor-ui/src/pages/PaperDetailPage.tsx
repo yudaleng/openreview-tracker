@@ -1233,7 +1233,14 @@ export function PaperDetailPage() {
                             </div>
                             <time
                               className="score-history-time muted-meta tabular-nums"
-                              dateTime={new Date(group.recorded_at * 1000).toISOString()}
+                              dateTime={
+                                Number.isFinite(group.recorded_at)
+                                  ? (() => {
+                                      const dt = new Date(group.recorded_at * 1000);
+                                      return Number.isFinite(dt.getTime()) ? dt.toISOString() : undefined;
+                                    })()
+                                  : undefined
+                              }
                             >
                               {formatTime(group.recorded_at, timeOpts)}
                             </time>
@@ -1242,8 +1249,12 @@ export function PaperDetailPage() {
                           <div className="score-history-chips">
                             {group.items.map((item) => {
                               const itemIsUpdated = item.change_type === 'updated';
-                              const isUp = (item.delta ?? 0) > 0;
-                              const isDown = (item.delta ?? 0) < 0;
+                              const finiteDelta =
+                                typeof item.delta === 'number' && Number.isFinite(item.delta)
+                                  ? item.delta
+                                  : null;
+                              const isUp = (finiteDelta ?? 0) > 0;
+                              const isDown = (finiteDelta ?? 0) < 0;
                               const isPrimary = item.role === 'primary';
                               const chipToneClass = itemIsUpdated
                                 ? isUp
@@ -1278,13 +1289,13 @@ export function PaperDetailPage() {
                                       {item.scale_max != null && (
                                         <span className="subscore-scale">/{item.scale_max}</span>
                                       )}
-                                      {item.delta !== null && item.delta !== 0 && (
+                                      {finiteDelta !== null && finiteDelta !== 0 && (
                                         <span
                                           className={`score-history-chip-delta ${
                                             isUp ? 'is-up' : 'is-down'
                                           }`}
                                         >
-                                          {formatScoreDelta(item.delta)}
+                                          {formatScoreDelta(finiteDelta)}
                                         </span>
                                       )}
                                     </span>

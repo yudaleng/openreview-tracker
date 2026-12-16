@@ -279,7 +279,7 @@ export const ja: LocaleDictionary = {
   'detail.downloadMarkdownSuccess': 'リバッタル Markdown をダウンロードしました',
   'detail.exportFailed': 'リバッタルパッケージの出力に失敗しました',
   'detail.scoreHistoryTitle': 'スコア推移履歴',
-  'detail.scoreHistoryCount': '変更 {updates} 回 · 計 {total} 件の更新',
+  'detail.scoreHistoryCount': '変更 {updates} 回 · 計 {total} 件',
   'detail.scoreHistoryInitialOnly': '初回評価 {total} 件',
   'detail.scoreHistoryInitialBadge': '初回',
   'detail.scoreHistoryUpdatedBadge': '変更',

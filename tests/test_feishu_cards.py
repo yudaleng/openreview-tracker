@@ -149,3 +149,34 @@ class CardTests(unittest.TestCase):
                     w.observe(db, 'paper', new)
                 self.assertEqual(db.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
                 self.assertEqual(json.loads(db.execute('SELECT body FROM snapshots').fetchone()[0]), old)
+
+    def test_decision_timestamp_backfill_does_not_mislabel_card_as_decision_update(self):
+        decision = {
+            'id': 'D1',
+            'replyto': 'paper',
+            'invitations': ['Venue/-/Decision'],
+            'signatures': ['Venue/Program_Chairs'],
+            'mdate': 1700001000000,
+            'content': {'decision': {'value': 'Accept (Poster)'}},
+        }
+        old = snapshot(decision)
+        decision_with_backfill = {
+            **decision,
+            'cdate': 1700001000000,
+            'tcdate': 1700001000000,
+            'tmdate': 1700001000000,
+        }
+        new_comment = {
+            'id': 'C1',
+            'replyto': 'paper',
+            'invitations': ['Venue/-/Official_Comment'],
+            'signatures': ['Venue/Authors'],
+            'mdate': 1700005000000,
+            'content': {'comment': {'value': 'Camera-ready updated.'}},
+        }
+        new = snapshot(decision_with_backfill, new_comment)
+        cards = c.update_cards('paper', old, new, lang='zh-CN')
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]['header']['template'], 'blue')
+        self.assertNotIn('决定', cards[0]['header']['title']['content'])
+        self.assertIn('论文动态', cards[0]['header']['title']['content'])
