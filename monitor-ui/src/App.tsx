@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { I18nProvider, useI18n } from './i18n';
@@ -9,7 +9,6 @@ import { AuthPage } from './pages/AuthPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { AddPaperPage } from './pages/AddPaperPage';
 import { TrayPopoverPage } from './pages/TrayPopoverPage';
-import { checkForUpdates, readAutoCheckUpdatesPref } from './lib/desktop';
 
 const PaperDetailPage = lazy(() =>
   import('./pages/PaperDetailPage').then((mod) => ({ default: mod.PaperDetailPage })),
@@ -36,7 +35,6 @@ function AppRoutes() {
   const { t } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
-  const autoCheckedRef = useRef(false);
   const isTrayRoute = location.pathname === '/tray';
 
   // Handle cross-window navigation requests dispatched by the Tauri Menu Bar popover.
@@ -52,19 +50,6 @@ function AppRoutes() {
     window.addEventListener('orm-navigate', onDesktopNavigate);
     return () => window.removeEventListener('orm-navigate', onDesktopNavigate);
   }, [isTrayRoute, navigate]);
-
-  // Silent startup update check when enabled (runs once per launch in the main window).
-  useEffect(() => {
-    if (isTrayRoute || !session?.authenticated || autoCheckedRef.current) return;
-    autoCheckedRef.current = true;
-    if (!readAutoCheckUpdatesPref()) return;
-    const timer = window.setTimeout(() => {
-      void checkForUpdates().catch(() => {
-        // Silent background check
-      });
-    }, 2500);
-    return () => window.clearTimeout(timer);
-  }, [isTrayRoute, session?.authenticated]);
 
   // Scroll cleanly to top on primary route navigation (ignoring query-tab changes).
   useEffect(() => {

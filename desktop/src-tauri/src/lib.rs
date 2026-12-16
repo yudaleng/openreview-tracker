@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tauri::image::Image;
+use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, PhysicalPosition, Position, Rect, RunEvent, Size, Url, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, RunEvent, Size, Url, WindowEvent, Wry};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -1455,12 +1456,115 @@ async fn check_for_updates(
     Ok(check_github_release_fallback(client.inner(), current, repo_slug).await)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgressEvent {
+    phase: String,
+    downloaded: u64,
+    total: Option<u64>,
+    percent: Option<u8>,
+}
+
+fn compute_download_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
+    let total = total.filter(|&t| t > 0)?;
+    let pct = ((downloaded as u128).saturating_mul(100)) / (total as u128);
+    Some(pct.min(100) as u8)
+}
+
+struct UpdateProgressTracker {
+    downloaded: u64,
+    total: Option<u64>,
+    last_percent: Option<u8>,
+    last_emit_at: Option<Instant>,
+    emitted_any_chunk: bool,
+    min_emit_interval: Duration,
+}
+
+impl UpdateProgressTracker {
+    fn new(min_emit_interval: Duration) -> Self {
+        Self {
+            downloaded: 0,
+            total: None,
+            last_percent: None,
+            last_emit_at: None,
+            emitted_any_chunk: false,
+            min_emit_interval,
+        }
+    }
+
+    fn connecting_event() -> UpdateProgressEvent {
+        UpdateProgressEvent {
+            phase: "connecting".into(),
+            downloaded: 0,
+            total: None,
+            percent: None,
+        }
+    }
+
+    fn record_chunk(
+        &mut self,
+        chunk_len: usize,
+        content_len: Option<u64>,
+        now: Instant,
+    ) -> Option<UpdateProgressEvent> {
+        self.downloaded = self.downloaded.saturating_add(chunk_len as u64);
+        if let Some(len) = content_len.filter(|&v| v > 0) {
+            self.total = Some(len);
+        }
+        let percent = compute_download_percent(self.downloaded, self.total);
+        let reached_end = self.total.is_some_and(|t| self.downloaded >= t);
+        let percent_changed = percent != self.last_percent;
+        let interval_elapsed = self
+            .last_emit_at
+            .map_or(true, |prev| now.duration_since(prev) >= self.min_emit_interval);
+
+        if !self.emitted_any_chunk || percent_changed || interval_elapsed || reached_end {
+            self.emitted_any_chunk = true;
+            self.last_percent = percent;
+            self.last_emit_at = Some(now);
+            Some(UpdateProgressEvent {
+                phase: "downloading".into(),
+                downloaded: self.downloaded,
+                total: self.total,
+                percent,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn finish_event(&self) -> UpdateProgressEvent {
+        let total = self
+            .total
+            .or_else(|| (self.downloaded > 0).then_some(self.downloaded));
+        UpdateProgressEvent {
+            phase: "installing".into(),
+            downloaded: self.downloaded,
+            total,
+            percent: Some(100),
+        }
+    }
+}
+
+fn dispatch_update_progress(
+    app: &AppHandle,
+    channel: &Channel<UpdateProgressEvent>,
+    event: &UpdateProgressEvent,
+) {
+    let _ = channel.send(event.clone());
+    let _ = app.emit("updater-progress", event);
+}
+
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
     shared: tauri::State<'_, Arc<Mutex<DesktopState>>>,
     pending: tauri::State<'_, PendingUpdateState>,
+    on_event: Channel<UpdateProgressEvent>,
 ) -> Result<(), String> {
+    // Emit connecting immediately so the UI shows feedback during manifest refresh & 302 redirects.
+    dispatch_update_progress(&app, &on_event, &UpdateProgressTracker::connecting_event());
+
     let mut update_opt = {
         let mut guard = pending.0.lock().await;
         guard.take()
@@ -1493,40 +1597,36 @@ async fn install_update(
 
     let progress_app = app.clone();
     let finish_app = app.clone();
-    let downloaded = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let total_size = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let dl_cb = Arc::clone(&downloaded);
-    let tot_cb = Arc::clone(&total_size);
-    let dl_fin = Arc::clone(&downloaded);
-    let tot_fin = Arc::clone(&total_size);
+    let progress_channel = on_event.clone();
+    let finish_channel = on_event;
+    let tracker = Arc::new(Mutex::new(UpdateProgressTracker::new(
+        Duration::from_millis(80),
+    )));
+    let tracker_cb = Arc::clone(&tracker);
+    let tracker_fin = Arc::clone(&tracker);
 
     update
         .download_and_install(
             move |chunk_len, content_len| {
-                let prev = dl_cb.fetch_add(chunk_len as u64, std::sync::atomic::Ordering::Relaxed);
-                let cur = prev.saturating_add(chunk_len as u64);
-                let total = content_len.unwrap_or(0);
-                if total > 0 {
-                    tot_cb.store(total, std::sync::atomic::Ordering::Relaxed);
-                }
-                if let Some(win) = progress_app.get_webview_window(MAIN_LABEL) {
-                    let js = format!(
-                        "window.dispatchEvent(new CustomEvent('orm-update-progress', {{ detail: {{ phase: 'downloading', downloaded: {}, total: {} }} }}));",
-                        cur, total
-                    );
-                    let _ = win.eval(&js);
+                let maybe_ev = tracker_cb
+                    .lock()
+                    .ok()
+                    .and_then(|mut t| t.record_chunk(chunk_len, content_len, Instant::now()));
+                if let Some(ev) = maybe_ev {
+                    dispatch_update_progress(&progress_app, &progress_channel, &ev);
                 }
             },
             move || {
-                let cur = dl_fin.load(std::sync::atomic::Ordering::Relaxed);
-                let total = tot_fin.load(std::sync::atomic::Ordering::Relaxed);
-                if let Some(win) = finish_app.get_webview_window(MAIN_LABEL) {
-                    let js = format!(
-                        "window.dispatchEvent(new CustomEvent('orm-update-progress', {{ detail: {{ phase: 'installing', downloaded: {}, total: {} }} }}));",
-                        cur, total
-                    );
-                    let _ = win.eval(&js);
-                }
+                let ev = tracker_fin
+                    .lock()
+                    .map(|t| t.finish_event())
+                    .unwrap_or(UpdateProgressEvent {
+                        phase: "installing".into(),
+                        downloaded: 0,
+                        total: None,
+                        percent: Some(100),
+                    });
+                dispatch_update_progress(&finish_app, &finish_channel, &ev);
             },
         )
         .await
@@ -1534,6 +1634,28 @@ async fn install_update(
 
     kill_sidecar_async(&app, shared.inner()).await;
     app.restart();
+}
+
+#[tauri::command]
+fn send_desktop_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    let clean_title = title.trim();
+    let clean_body = body.trim();
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return Err("Notification title and body cannot both be empty.".into());
+    }
+    let final_title = if clean_title.is_empty() {
+        "OpenReview Tracker".to_string()
+    } else {
+        truncate_chars(clean_title, 120)
+    };
+    let final_body = truncate_chars(clean_body, 240);
+    app.notification()
+        .builder()
+        .title(final_title)
+        .body(final_body)
+        .show()
+        .map_err(|e| format!("Failed to display desktop notification: {}", e))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1618,6 +1740,7 @@ pub fn run() {
             install_update,
             open_external_url,
             set_app_language,
+            send_desktop_notification,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -2166,8 +2289,13 @@ mod tests {
             "install_update",
             "open_external_url",
             "set_app_language",
+            "send_desktop_notification",
         ];
         let plugin_commands = [
+            "plugin:event|listen",
+            "plugin:event|unlisten",
+            "plugin:event|emit",
+            "plugin:event|emit_to",
             "plugin:window|show",
             "plugin:window|hide",
             "plugin:window|unminimize",
@@ -2273,5 +2401,91 @@ mod tests {
                 cmd
             );
         }
+    }
+
+    #[test]
+    fn computes_download_percent_and_clamps_boundaries() {
+        assert_eq!(compute_download_percent(0, None), None);
+        assert_eq!(compute_download_percent(1024, None), None);
+        assert_eq!(compute_download_percent(1024, Some(0)), None);
+        assert_eq!(compute_download_percent(0, Some(1000)), Some(0));
+        assert_eq!(compute_download_percent(500, Some(1000)), Some(50));
+        assert_eq!(compute_download_percent(1000, Some(1000)), Some(100));
+        assert_eq!(compute_download_percent(1500, Some(1000)), Some(100));
+        // Multi-gigabyte overflow safety
+        let two_gb = 2_000_000_000u64;
+        let four_gb = 4_000_000_000u64;
+        assert_eq!(compute_download_percent(two_gb, Some(four_gb)), Some(50));
+    }
+
+    #[test]
+    fn tracks_cumulative_progress_with_known_and_unknown_content_length() {
+        let t0 = Instant::now();
+        let connecting = UpdateProgressTracker::connecting_event();
+        assert_eq!(connecting.phase, "connecting");
+        assert_eq!(connecting.downloaded, 0);
+        assert_eq!(connecting.total, None);
+        assert_eq!(connecting.percent, None);
+
+        // 1. Known Content-Length: accumulates chunks, throttles sub-1% bursts, emits on percent change & completion
+        let mut known = UpdateProgressTracker::new(Duration::from_millis(80));
+        let e1 = known
+            .record_chunk(100, Some(10_000), t0)
+            .expect("first chunk must emit immediately");
+        assert_eq!(e1.phase, "downloading");
+        assert_eq!(e1.downloaded, 100);
+        assert_eq!(e1.total, Some(10_000));
+        assert_eq!(e1.percent, Some(1));
+
+        // Tiny burst within 80ms keeping percent at 1% is throttled
+        let throttled = known.record_chunk(10, Some(10_000), t0 + Duration::from_millis(10));
+        assert!(throttled.is_none());
+
+        // Advancing to 2% emits immediately even within 80ms
+        let e2 = known
+            .record_chunk(100, Some(10_000), t0 + Duration::from_millis(20))
+            .expect("percent change must emit");
+        assert_eq!(e2.downloaded, 210);
+        assert_eq!(e2.percent, Some(2));
+
+        // If a later chunk omits content_len, previously known total is preserved
+        let e3 = known
+            .record_chunk(9_790, None, t0 + Duration::from_millis(30))
+            .expect("reaching 100% must emit");
+        assert_eq!(e3.downloaded, 10_000);
+        assert_eq!(e3.total, Some(10_000));
+        assert_eq!(e3.percent, Some(100));
+
+        let fin = known.finish_event();
+        assert_eq!(fin.phase, "installing");
+        assert_eq!(fin.downloaded, 10_000);
+        assert_eq!(fin.total, Some(10_000));
+        assert_eq!(fin.percent, Some(100));
+
+        // 2. Unknown Content-Length (None): emits cumulative bytes with indeterminate percent=None
+        let mut unknown = UpdateProgressTracker::new(Duration::from_millis(80));
+        let u1 = unknown
+            .record_chunk(512_000, None, t0)
+            .expect("first indeterminate chunk must emit");
+        assert_eq!(u1.downloaded, 512_000);
+        assert_eq!(u1.total, None);
+        assert_eq!(u1.percent, None);
+
+        // Within 80ms: throttled
+        assert!(unknown.record_chunk(512_000, None, t0 + Duration::from_millis(20)).is_none());
+
+        // After 80ms: emits updated cumulative total (1,536,000 bytes)
+        let u2 = unknown
+            .record_chunk(512_000, None, t0 + Duration::from_millis(100))
+            .expect("elapsed interval must emit updated bytes");
+        assert_eq!(u2.downloaded, 1_536_000);
+        assert_eq!(u2.total, None);
+        assert_eq!(u2.percent, None);
+
+        let ufin = unknown.finish_event();
+        assert_eq!(ufin.phase, "installing");
+        assert_eq!(ufin.downloaded, 1_536_000);
+        assert_eq!(ufin.total, Some(1_536_000));
+        assert_eq!(ufin.percent, Some(100));
     }
 }

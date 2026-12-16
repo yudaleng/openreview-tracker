@@ -90,8 +90,37 @@ def render_github_release_notes(tag: str, repo: str, changelog_section: str | No
     return f"## Release Highlights ({display_tag})\n\n{changelog_section}\n\n---\n\n{footer}"
 
 
+_SKIP_UPDATER_SECTION_RE = re.compile(
+    r"^(?:#{1,4}\s*)?(?:"
+    r"desktop\s+installers?|"
+    r"docker\b|"
+    r"full\s+changelog|"
+    r"assets?|"
+    r"checksums?|"
+    r"sha256|"
+    r"installation|"
+    r"how\s+to\s+install|"
+    r"macos\s+first\s+launch"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_WRAPPER_HEADING_RE = re.compile(
+    r"^(?:#{1,4}\s*)?(?:"
+    r"release\s+highlights(?:\s*\([^)]*\))?|"
+    r"highlights(?:\s*/\s*核心更新)?|"
+    r"核心更新|"
+    r"what'?s\s+changed|"
+    r"changelog"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+_FULL_CHANGELOG_LINE_RE = re.compile(r"^\*{0,2}full\s+changelog\*{0,2}\s*:", re.IGNORECASE)
+
+
 def render_updater_notes(tag: str, changelog_section: str | None, max_chars: int = 2400) -> str:
-    """Render concise plain-Markdown release notes for Tauri's latest.json `notes` field."""
+    """Render concise highlight-only Markdown release notes for Tauri's latest.json `notes` field."""
     display_tag = tag.strip()
     if display_tag and not display_tag.lower().startswith("v"):
         display_tag = f"v{display_tag}"
@@ -99,21 +128,73 @@ def render_updater_notes(tag: str, changelog_section: str | None, max_chars: int
     if not changelog_section:
         return f"OpenReview Tracker {display_tag} is now available. See GitHub Releases for full details."
 
-    # Normalize Markdown headings into clean, compact lines for the in-app <pre> notes box.
     lines: list[str] = []
+    skipping_section = False
+    in_code_fence = False
+
     for raw in changelog_section.splitlines():
         stripped = raw.strip()
-        if stripped.startswith("### "):
+
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
+
+        if stripped in ("---", "***", "___"):
+            continue
+        if _FULL_CHANGELOG_LINE_RE.match(stripped):
+            continue
+
+        heading_match = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if heading_match:
+            heading_title = heading_match.group(2).strip()
+            if _SKIP_UPDATER_SECTION_RE.match(heading_title):
+                skipping_section = True
+                continue
+            skipping_section = False
+            if _WRAPPER_HEADING_RE.match(heading_title):
+                continue
             if lines and lines[-1] != "":
                 lines.append("")
-            lines.append(stripped[4:].strip())
-        else:
-            lines.append(raw.rstrip())
+            lines.append(f"### {heading_title}")
+            continue
 
-    text = "\n".join(lines).strip()
-    if len(text) > max_chars:
-        text = text[: max_chars - 1].rstrip() + "…"
-    return text
+        if skipping_section:
+            continue
+
+        if not stripped:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+
+        if _WRAPPER_HEADING_RE.match(stripped):
+            continue
+
+        lines.append(raw.rstrip())
+
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    if not lines:
+        return f"OpenReview Tracker {display_tag} is now available. See GitHub Releases for full details."
+
+    # Truncate cleanly at line boundaries so Markdown emphasis/code spans are never severed.
+    kept: list[str] = []
+    total_len = 0
+    for line in lines:
+        add_len = len(line) + (1 if kept else 0)
+        if total_len + add_len > max_chars:
+            if not kept:
+                kept.append(line[: max_chars - 1].rstrip() + "…")
+            break
+        kept.append(line)
+        total_len += add_len
+
+    while kept and not kept[-1].strip():
+        kept.pop()
+
+    return "\n".join(kept).strip()
 
 
 def main(argv: list[str] | None = None) -> int:

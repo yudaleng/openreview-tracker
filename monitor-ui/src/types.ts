@@ -352,6 +352,15 @@ export interface UpdateCheckResult {
   error: string | null;
 }
 
+export type UpdateProgressPhase = 'connecting' | 'downloading' | 'installing';
+
+export interface UpdateProgressEvent {
+  phase: UpdateProgressPhase;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+}
+
 export interface PaperNoteField {
   key: string;
   label: string;

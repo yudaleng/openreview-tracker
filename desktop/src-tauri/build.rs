@@ -14,6 +14,7 @@ fn main() {
             "install_update",
             "open_external_url",
             "set_app_language",
+            "send_desktop_notification",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

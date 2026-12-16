@@ -30,16 +30,12 @@ import { useApp } from '../context/AppContext';
 import { LOCALE_OPTIONS, useI18n, type I18nKey, type Locale } from '../i18n';
 import { apiDelete, apiGet, apiPost, apiPut } from '../lib/api';
 import {
-  checkForUpdates,
+  formatByteSize,
   formatPlatformLabel,
   getDesktopInfo,
-  installDesktopUpdate,
   isTauriRuntime,
   openExternalUrl,
-  readAutoCheckUpdatesPref,
-  readCachedUpdateResult,
   setDesktopAutostart,
-  writeAutoCheckUpdatesPref,
 } from '../lib/desktop';
 import { accountSessionBadge } from '../lib/labels';
 import {
@@ -55,10 +51,10 @@ import type {
   NotificationChannel,
   NotificationChannelsResponse,
   NotificationChannelType,
-  UpdateCheckResult,
 } from '../types';
 import { MfaVerifier } from '../components/MfaVerifier';
 import { Modal } from '../components/Modal';
+import { ReleaseNotesView } from '../components/ReleaseNotesView';
 import { Select } from '../components/Select';
 import { Switch } from '../components/Switch';
 
@@ -77,7 +73,7 @@ const CHANNEL_TYPE_LIST: Array<{ type: NotificationChannelType; labelKey: I18nKe
 ];
 
 export function SettingsPage() {
-  const { state } = useApp();
+  const { state, hasAvailableUpdate, updateResult } = useApp();
   const { t } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab');
@@ -137,6 +133,15 @@ export function SettingsPage() {
         >
           <Activity size={15} aria-hidden="true" />
           <span>{t('settings.tabRuntime')}</span>
+          {hasAvailableUpdate && updateResult?.latest_version && (
+            <span
+              className="settings-tab-update-badge tabular-nums"
+              title={t('desktop.updateAvailableTitle', { version: updateResult.latest_version })}
+            >
+              <span className="nav-update-dot" aria-hidden="true" />
+              <span>v{updateResult.latest_version}</span>
+            </span>
+          )}
         </button>
       </div>
 
@@ -1654,7 +1659,22 @@ function AccountTransferRow({
 /* ---------------- Tab 3: Display Preferences, Runtime Policy & Logs ---------------- */
 
 function RuntimeTab() {
-  const { state, now, refreshState, pushToast } = useApp();
+  const {
+    state,
+    now,
+    refreshState,
+    pushToast,
+    autoCheckUpdates,
+    setAutoCheckUpdates,
+    updateResult,
+    lastUpdateCheckedAt,
+    checkingUpdate,
+    installingUpdate,
+    downloadProgress,
+    installError,
+    runUpdateCheck,
+    startInstallUpdate,
+  } = useApp();
   const { t, locale, setLocale, timezonePref, setTimezonePref, resolvedTimezone } = useI18n();
   const timeOpts = { timeZone: resolvedTimezone, locale };
   const browserTz = getBrowserTimeZone();
@@ -1666,19 +1686,10 @@ function RuntimeTab() {
   const [logFilter, setLogFilter] = useState('');
   const [copied, setCopied] = useState(false);
 
-  // Desktop App & Auto-Update state
+  // Desktop App hardware/autostart state
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
-  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => readAutoCheckUpdatesPref());
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [installPhase, setInstallPhase] = useState<'downloading' | 'installing' | null>(null);
-  const [installError, setInstallError] = useState<string | null>(null);
-  const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number } | null>(null);
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(() =>
-    readCachedUpdateResult(state?.app_version),
-  );
 
   const langSelectId = useId();
   const tzSelectId = useId();
@@ -1688,43 +1699,14 @@ function RuntimeTab() {
   const isDesktopApp = Boolean(state?.desktop_mode || isTauriRuntime());
 
   useEffect(() => {
-    const runningVersion = desktopInfo?.version || state?.app_version;
-    if (!runningVersion || !updateResult) return;
-    const cleanRunning = runningVersion.trim().replace(/^v/i, '');
-    const cleanCachedCurrent = updateResult.current_version.trim().replace(/^v/i, '');
-    const cleanCachedLatest = (updateResult.latest_version || '').trim().replace(/^v/i, '');
-    if (cleanRunning !== cleanCachedCurrent || (updateResult.update_available && cleanCachedLatest === cleanRunning)) {
-      setUpdateResult(null);
-    }
-  }, [desktopInfo?.version, state?.app_version, updateResult]);
-
-  useEffect(() => {
     let active = true;
     void getDesktopInfo().then((info) => {
       if (!active || !info) return;
       setDesktopInfo(info);
       setAutostartEnabled(info.autostart_enabled);
     });
-    const onProgress = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{ phase?: 'downloading' | 'installing'; downloaded?: number; total?: number }>
-      ).detail;
-      if (detail?.phase === 'installing') {
-        setInstallPhase('installing');
-      } else if (detail && typeof detail.downloaded === 'number') {
-        setInstallPhase('downloading');
-      }
-      if (detail && typeof detail.downloaded === 'number') {
-        setDownloadProgress({
-          downloaded: detail.downloaded,
-          total: typeof detail.total === 'number' ? detail.total : 0,
-        });
-      }
-    };
-    window.addEventListener('orm-update-progress', onProgress);
     return () => {
       active = false;
-      window.removeEventListener('orm-update-progress', onProgress);
     };
   }, []);
 
@@ -1750,45 +1732,71 @@ function RuntimeTab() {
 
   const handleToggleAutoCheck = (next: boolean) => {
     setAutoCheckUpdates(next);
-    writeAutoCheckUpdatesPref(next);
   };
 
   const handleCheckUpdates = async () => {
-    setCheckingUpdate(true);
-    setInstallError(null);
-    try {
-      const res = await checkForUpdates();
-      setUpdateResult(res);
-      if (res.status === 'up_to_date') {
-        pushToast(t('desktop.upToDate', { version: res.current_version }), 'success');
-      } else if (res.status === 'update_available' && res.latest_version) {
-        pushToast(t('desktop.updateAvailableTitle', { version: res.latest_version }), 'default');
-      } else if (res.error) {
-        pushToast(t('desktop.checkFailed', { error: res.error }), 'error');
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      pushToast(t('desktop.checkFailed', { error: message }), 'error');
-    } finally {
-      setCheckingUpdate(false);
-    }
+    await runUpdateCheck({ silent: false });
   };
 
   const handleInstallUpdate = async () => {
-    setInstallingUpdate(true);
-    setInstallPhase('downloading');
-    setInstallError(null);
-    setDownloadProgress(null);
-    try {
-      await installDesktopUpdate();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setInstallError(message);
-      pushToast(t('desktop.installFailed', { error: message }), 'error');
-      setInstallingUpdate(false);
-      setInstallPhase(null);
-    }
+    await startInstallUpdate();
   };
+
+  const progressPhase = downloadProgress?.phase ?? (installingUpdate ? 'connecting' : null);
+  const hasDeterminateProgress =
+    progressPhase === 'installing' ||
+    (progressPhase === 'downloading' &&
+      downloadProgress !== null &&
+      downloadProgress.percent !== null &&
+      downloadProgress.total !== null &&
+      downloadProgress.total > 0);
+  const effectivePercent =
+    progressPhase === 'installing'
+      ? 100
+      : downloadProgress?.percent !== null && downloadProgress?.percent !== undefined
+        ? downloadProgress.percent
+        : undefined;
+
+  const installButtonLabel = (() => {
+    if (!installingUpdate) {
+      return installError ? t('desktop.retryInstallBtn') : t('desktop.downloadInstallBtn');
+    }
+    if (progressPhase === 'installing') {
+      return t('desktop.installingPhaseShort');
+    }
+    if (progressPhase === 'connecting') {
+      return t('desktop.connectingUpdate');
+    }
+    if (hasDeterminateProgress && effectivePercent !== undefined) {
+      return t('desktop.installingUpdate', { progress: `${effectivePercent}%` });
+    }
+    return t('desktop.downloadingUpdate');
+  })();
+
+  const progressPhaseLabel = (() => {
+    if (progressPhase === 'installing') return t('desktop.installingPhase');
+    if (progressPhase === 'connecting') return t('desktop.connectingPhase');
+    return t('desktop.downloadingPhase');
+  })();
+
+  const progressStatsText = (() => {
+    if (!downloadProgress || progressPhase === 'connecting') {
+      return t('desktop.connectingStats');
+    }
+    if (progressPhase === 'installing') {
+      if (downloadProgress.total && downloadProgress.total > 0) {
+        return `${formatByteSize(downloadProgress.total)} / ${formatByteSize(downloadProgress.total)} · 100%`;
+      }
+      return '100%';
+    }
+    if (downloadProgress.total && downloadProgress.total > 0 && effectivePercent !== undefined) {
+      return `${formatByteSize(downloadProgress.downloaded)} / ${formatByteSize(downloadProgress.total)} · ${effectivePercent}%`;
+    }
+    if (downloadProgress.downloaded > 0) {
+      return t('desktop.downloadedBytesOnly', { downloaded: formatByteSize(downloadProgress.downloaded) });
+    }
+    return t('desktop.connectingStats');
+  })();
 
   useEffect(() => {
     if (state && !intervalDirty) {
@@ -1971,6 +1979,17 @@ function RuntimeTab() {
               <span>{t('desktop.upToDate', { version: updateResult.current_version })}</span>
             </span>
           )}
+
+          {lastUpdateCheckedAt && (
+            <span
+              className="muted-meta tabular-nums"
+              title={formatTime(lastUpdateCheckedAt / 1000, timeOpts)}
+            >
+              {t('desktop.lastCheckedAt', {
+                time: timeAgo(lastUpdateCheckedAt / 1000, now, timeOpts),
+              })}
+            </span>
+          )}
         </div>
 
         {updateResult?.status === 'error' && updateResult.error && (
@@ -2004,20 +2023,7 @@ function RuntimeTab() {
                       ) : (
                         <Download size={14} aria-hidden="true" />
                       )}
-                      <span>
-                        {installingUpdate
-                          ? installPhase === 'installing'
-                            ? t('desktop.installingPhase')
-                            : t('desktop.installingUpdate', {
-                                progress:
-                                  downloadProgress && downloadProgress.total > 0
-                                    ? `${Math.min(100, Math.round((downloadProgress.downloaded / downloadProgress.total) * 100))}%`
-                                    : '…',
-                              })
-                          : installError
-                            ? t('desktop.retryInstallBtn')
-                            : t('desktop.downloadInstallBtn')}
-                      </span>
+                      <span>{installButtonLabel}</span>
                     </button>
                     <button
                       type="button"
@@ -2042,13 +2048,17 @@ function RuntimeTab() {
               </div>
             </div>
 
-            {installingUpdate && downloadProgress && downloadProgress.total > 0 && (
-              <div className="update-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, Math.round((downloadProgress.downloaded / downloadProgress.total) * 100))}>
-                <div
-                  className="update-progress-bar"
-                  style={{
-                    width: `${Math.min(100, Math.round((downloadProgress.downloaded / downloadProgress.total) * 100))}%`,
-                  }}
+            {installingUpdate && (
+              <div className="update-progress-panel">
+                <div className="update-progress-meta" role="status" aria-live="polite">
+                  <span className="update-progress-phase">{progressPhaseLabel}</span>
+                  <span className="update-progress-stats tabular-nums">{progressStatsText}</span>
+                </div>
+                <progress
+                  className="update-progress-native"
+                  max={100}
+                  value={hasDeterminateProgress ? effectivePercent : undefined}
+                  aria-label={progressPhaseLabel}
                 />
               </div>
             )}
@@ -2060,10 +2070,7 @@ function RuntimeTab() {
             )}
 
             {updateResult.release_notes && (
-              <div className="update-release-notes">
-                <span className="update-release-notes-label">{t('desktop.releaseNotesLabel')}</span>
-                <pre>{updateResult.release_notes}</pre>
-              </div>
+              <ReleaseNotesView notes={updateResult.release_notes} />
             )}
           </div>
         )}
