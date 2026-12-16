@@ -4471,6 +4471,533 @@ w.main()
                     self.assertEqual(refreshed["data"], fresh_venue_data)
                     self.assertEqual(refreshed["checked_at"], 2300.0)
 
+    def test_r8_p1_1_windows_tristate_probe_api_failure_and_missing_ppid_never_terminate(self):
+        """R8-P1-1: Win32 GetExitCodeProcess/GetProcessTimes API failure (0) and omitted ParentProcessId both stay unknown and never terminate."""
+        win_exe = r"C:\Program Files\OpenReview Tracker\sidecar\openreview-tracker-server.exe"
+        win_dir = r"C:\Users\alice\AppData\Roaming\OpenReviewTracker"
+        win_db = win_dir + r"\monitor.sqlite3"
+        t_child = 134103620967890000
+
+        # --- Subtest A: Parent PID 9001 missing CreationDate; OpenProcess succeeds, BOTH GetProcessTimes and GetExitCodeProcess return 0 ---
+        entries_api_fail = pc._parse_windows_cim_processes(json.dumps([
+            {
+                "ProcessId": 5001,
+                "ParentProcessId": 9001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker --state-db "{win_db}"',
+                "CreationDate": "/Date(1797424496789)/",
+                "CreationFileTime": t_child,
+            },
+            {
+                "ProcessId": 9001,
+                "ParentProcessId": 4,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --desktop-mode',
+                "CreationDate": None,
+                "CreationFileTime": None,
+            },
+        ]))
+
+        class _FakeFileTime:
+            def __init__(self):
+                self.dwLowDateTime = 0
+                self.dwHighDateTime = 0
+
+        class _FakeDWORD:
+            def __init__(self, value=0):
+                self.value = value
+
+        class _FakeWinTypes:
+            DWORD = _FakeDWORD
+
+        terminated_a = []
+
+        class _FailingParentKernel32:
+            def OpenProcess(self, access, inherit, pid):
+                return 901 if int(pid) == 9001 else (501 if int(pid) == 5001 else 0)
+
+            def GetExitCodeProcess(self, handle, out_ptr):
+                if handle == 901:
+                    return 0  # Win32 API failure! MUST NOT collapse to 'exited'!
+                out_ptr._obj.value = 259  # STILL_ACTIVE for 5001
+                return 1
+
+            def GetProcessTimes(self, handle, creation, exit_t, kernel_t, user_t):
+                if handle == 901:
+                    return 0  # Win32 API failure!
+                creation._obj.dwHighDateTime = (t_child >> 32) & 0xFFFFFFFF
+                creation._obj.dwLowDateTime = t_child & 0xFFFFFFFF
+                return 1
+
+            def TerminateProcess(self, handle, code):
+                terminated_a.append(handle)
+                return 1
+
+            def WaitForSingleObject(self, handle, timeout_ms):
+                return 0
+
+            def CloseHandle(self, handle):
+                return 1
+
+        with (
+            patch.object(pc.sys, "platform", "win32"),
+            patch.object(pc, "_list_process_entries", return_value=entries_api_fail),
+            patch.object(pc, "read_worker_owner_record", return_value=None),
+            patch.object(pc, "_get_win32_kernel32", return_value=(_FailingParentKernel32(), _FakeFileTime, _FakeWinTypes)),
+            patch.object(pc.ctypes, "byref", side_effect=lambda obj: type("_Ptr", (), {"_obj": obj})()),
+        ):
+            self.assertEqual(pc._probe_windows_process_state(9001), ("unknown", None))
+            res_a = pc.cleanup_legacy_orphan_workers(
+                target_data_dir=win_dir,
+                target_state_db=win_db,
+                expected_exe=win_exe,
+            )
+        self.assertEqual(terminated_a, [])
+        self.assertEqual(res_a.terminated_pids, [])
+        self.assertEqual(res_a.still_alive_pids, [5001])
+
+        # --- Subtest B: CIM omits ParentProcessId completely (and ParentProcessId=None) -> ppid is None -> unknown -> never terminate! ---
+        entries_no_ppid = pc._parse_windows_cim_processes(json.dumps([
+            {
+                "ProcessId": 5001,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker --state-db "{win_db}"',
+                "CreationDate": "/Date(1797424496789)/",
+                "CreationFileTime": t_child,
+            },
+            {
+                "ProcessId": 5002,
+                "ParentProcessId": None,
+                "ExecutablePath": win_exe,
+                "CommandLine": f'"{win_exe}" --subcommand worker --state-db "{win_db}"',
+                "CreationDate": "/Date(1797424496789)/",
+                "CreationFileTime": t_child,
+            },
+        ]))
+        self.assertIsNone(entries_no_ppid[0]["ppid"])
+        self.assertIsNone(entries_no_ppid[1]["ppid"])
+
+        terminated_b = []
+
+        class _NoPpidKernel32:
+            def OpenProcess(self, access, inherit, pid):
+                return 601 if int(pid) in {5001, 5002} else 0
+
+            def GetExitCodeProcess(self, handle, out_ptr):
+                out_ptr._obj.value = 259
+                return 1
+
+            def GetProcessTimes(self, handle, creation, exit_t, kernel_t, user_t):
+                creation._obj.dwHighDateTime = (t_child >> 32) & 0xFFFFFFFF
+                creation._obj.dwLowDateTime = t_child & 0xFFFFFFFF
+                return 1
+
+            def TerminateProcess(self, handle, code):
+                terminated_b.append(handle)
+                return 1
+
+            def WaitForSingleObject(self, handle, timeout_ms):
+                return 0
+
+            def CloseHandle(self, handle):
+                return 1
+
+        with (
+            patch.object(pc.sys, "platform", "win32"),
+            patch.object(pc, "_list_process_entries", return_value=entries_no_ppid),
+            patch.object(pc, "read_worker_owner_record", return_value=None),
+            patch.object(pc, "_get_win32_kernel32", return_value=(_NoPpidKernel32(), _FakeFileTime, _FakeWinTypes)),
+            patch.object(pc.ctypes, "byref", side_effect=lambda obj: type("_Ptr", (), {"_obj": obj})()),
+        ):
+            res_b = pc.cleanup_legacy_orphan_workers(
+                target_data_dir=win_dir,
+                target_state_db=win_db,
+                expected_exe=win_exe,
+            )
+        self.assertEqual(terminated_b, [])
+        self.assertEqual(res_b.terminated_pids, [])
+        self.assertEqual(res_b.still_alive_pids, [5001, 5002])
+
+    def test_r8_p1_2_pre_transport_linearization_gate_blocks_post_delete_reminder_inproc_and_subprocess(self):
+        """R8-P1-2: Pre-transport gate cancels claimed reminder delivery after permanent delete (in-process AND real POSIX subprocess + SIGTERM)."""
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            venue_id = "ICLR.cc/2026/Conference"
+            event_ts = 1800000000.0
+            due_60 = event_ts - 60 * 60
+
+            def _seed_paper(pid: str):
+                snap = {
+                    pid: {
+                        "id": pid,
+                        "content": {
+                            "title": {"value": f"Gate Paper {pid}"},
+                            "venue": {"value": "ICLR 2026"},
+                            "venueid": {"value": venue_id},
+                        },
+                    },
+                }
+                with closing(w.connect(db_path)) as db:
+                    lc = w.activate_paper_lifecycle(db, pid)
+                    g = w.allocate_fetch_generation(db, pid, expected_lifecycle_id=lc)
+                    w.observe(db, pid, snap, silent=True, fetch_gen=g, expected_lifecycle_id=lc)
+                    pp._save(
+                        db,
+                        "venue",
+                        venue_id,
+                        {
+                            "venue_id": venue_id,
+                            "events": [
+                                {
+                                    "key": "decision",
+                                    "label": "Decision",
+                                    "precision": "timestamp",
+                                    "at": event_ts,
+                                    "source": "official",
+                                }
+                            ],
+                        },
+                        now=due_60 - 7200.0,
+                        ttl=86400,
+                    )
+
+            _seed_paper("P82A")
+            _seed_paper("P82B")
+
+            store = Store(app_dir)
+            with store.lock:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P82A", "P82B"],
+                    "paper_accounts": {"P82A": None, "P82B": None},
+                    "paper_metadata": {
+                        "P82A": {"title": "Gate Paper P82A", "venue": "ICLR 2026", "venue_id": venue_id},
+                        "P82B": {"title": "Gate Paper P82B", "venue": "ICLR 2026", "venue_id": venue_id},
+                    },
+                    "reminders": {"enabled": True, "lead_minutes": [60], "date_only_time": "09:00"},
+                    "notification_channels": [
+                        {
+                            "id": "ch-feishu-gate",
+                            "type": "feishu",
+                            "name": "Feishu",
+                            "enabled": True,
+                            "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-r8-gate"},
+                        }
+                    ],
+                    "accounts": {},
+                }
+                store.save()
+
+            # Create pending reminders, then queue them into outbox via real mr.tick()!
+            with closing(w.connect(db_path)) as db:
+                mr.tick(db, store.data, due_60 - 600.0, paper_lifecycle_map={"P82A": 1, "P82B": 1})
+                mr.tick(db, store.data, due_60 + 10.0, paper_lifecycle_map={"P82A": 1, "P82B": 1})
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 2)
+
+            token = "test-desktop-token-0123456789abcdef"
+            hdr = {**HEADERS, "X-Monitor-Desktop-Token": token}
+
+            # --- Subtest A (In-process 2-connection): pause AFTER lease claim commits, BEFORE send_fn -> permanent delete P82A -> 0 sends! ---
+            # Keep only P82A in outbox temporarily by delivering P82A first (ordered by id, P82A is row 1).
+            claim_committed = threading.Event()
+            release_after_delete = threading.Event()
+            sent_a = []
+            orig_hb = w._outbox_lease_heartbeat
+
+            from contextlib import contextmanager as _cm
+
+            @_cm
+            def _pausing_hb(db, oid, msg_id, lease_token, **kw):
+                if not claim_committed.is_set():
+                    claim_committed.set()
+                    self.assertTrue(release_after_delete.wait(timeout=5.0))
+                with orig_hb(db, oid, msg_id, lease_token, **kw):
+                    yield
+
+            with (
+                patch("app.monitor_web.Supervisor.start"),
+                patch.object(w, "_outbox_lease_heartbeat", side_effect=_pausing_hb),
+                patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+            ):
+                with TestClient(create_app(app_dir)) as client:
+                    # Only pause on P82A (first row), stop after first item via single-channel deliver with P82A only
+                    with closing(w.connect(db_path)) as db_hold:
+                        # Temporarily defer P82B's outbox row so Subtest A tests P82A cleanly
+                        with db_hold:
+                            db_hold.execute("UPDATE outbox SET next_try=? WHERE paper_id='P82B'", (due_60 + 9999.0,))
+
+                    def _run_deliver_a():
+                        with closing(w.connect(db_path)) as conn_send:
+                            w.deliver(conn_send, lambda body: sent_a.append(body), now=due_60 + 20.0)
+
+                    ta = threading.Thread(target=_run_deliver_a)
+                    ta.start()
+                    self.assertTrue(claim_committed.wait(timeout=5.0))
+
+                    # Permanent delete P82A AFTER lease claim committed and BEFORE send_fn runs!
+                    rm_a = client.post("/api/monitors/P82A/remove", json={"purge_snapshot": True}, headers=hdr)
+                    self.assertEqual(rm_a.status_code, 200, rm_a.text)
+                    with closing(w.connect(db_path)) as db_check:
+                        self.assertEqual(db_check.execute("SELECT count(*) FROM outbox WHERE paper_id='P82A'").fetchone()[0], 0)
+                        self.assertEqual(db_check.execute("SELECT count(*) FROM milestone_reminders WHERE paper='P82A'").fetchone()[0], 0)
+
+                    release_after_delete.set()
+                    ta.join(timeout=5.0)
+            self.assertEqual(sent_a, [])
+
+            # --- Subtest B (Real POSIX subprocess): pause AFTER lease claim commits -> FastAPI delete + real Supervisor SIGTERM -> 0 sends! ---
+            if os.name == "posix":
+                with closing(w.connect(db_path)) as db_hold:
+                    with db_hold:
+                        db_hold.execute("UPDATE outbox SET next_try=0 WHERE paper_id='P82B'")
+
+                repo_backend = str(Path(__file__).resolve().parent.parent / "backend")
+                ready_file = Path(app_dir) / "deliver.ready"
+                release_file = Path(app_dir) / "deliver.release"
+                sent_log = Path(app_dir) / "deliver.sent"
+                child_code = f"""
+from contextlib import closing, contextmanager
+import os, sys, time
+from pathlib import Path
+from app import feishu_worker as w
+from app.platform_compat import install_signal_handlers
+
+ready = Path({str(ready_file)!r})
+release = Path({str(release_file)!r})
+sent_log = Path({str(sent_log)!r})
+install_signal_handlers(lambda *_: w.stop.set())
+orig_hb = w._outbox_lease_heartbeat
+
+@contextmanager
+def pausing_hb(db, oid, msg_id, lease_token, **kw):
+    ready.write_text(str(os.getpid()), encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    with orig_hb(db, oid, msg_id, lease_token, **kw):
+        yield
+
+w._outbox_lease_heartbeat = pausing_hb
+with closing(w.connect({db_path!r})) as conn:
+    w.deliver(conn, lambda body: sent_log.write_text("SENT", encoding="utf-8"), now={due_60 + 20.0!r})
+"""
+                env = os.environ.copy()
+                env["PYTHONPATH"] = repo_backend
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", child_code],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 8.0
+                    while not ready_file.exists() and time.monotonic() < deadline:
+                        self.assertIsNone(proc.poll(), "Subprocess exited before pausing after lease claim")
+                        time.sleep(0.02)
+                    self.assertTrue(ready_file.exists(), "Subprocess did not reach post-claim pause")
+
+                    with (
+                        patch("app.monitor_web.Supervisor.start"),
+                        patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": token}, clear=False),
+                    ):
+                        with TestClient(create_app(app_dir)) as client:
+                            client.app.state.supervisor.process = proc
+
+                            def _release_soon():
+                                time.sleep(0.15)
+                                release_file.write_text("go", encoding="utf-8")
+
+                            t_rel = threading.Thread(target=_release_soon)
+                            t_rel.start()
+                            rm_b = client.post("/api/monitors/P82B/remove", json={"purge_snapshot": True}, headers=hdr)
+                            t_rel.join(timeout=5.0)
+                            self.assertEqual(rm_b.status_code, 200, rm_b.text)
+
+                    self.assertEqual(proc.wait(timeout=8.0), 0)
+                    self.assertFalse(sent_log.exists(), "send_fn MUST NOT be called after permanent delete + SIGTERM")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.stderr:
+                        proc.stderr.close()
+
+    def test_r8_p2_1_observe_inside_outer_sqlite_tx_never_acquires_settings_lock(self):
+        """R8-P2-1: observe() checks db.in_transaction FIRST; refuses implicit settings.lock and succeeds cleanly with pre-resolved args."""
+        with tempfile.TemporaryDirectory() as app_dir:
+            db_path = str(Path(app_dir) / "monitor.sqlite3")
+            store = Store(app_dir)
+            with store.lock:
+                store.data["enabled"] = True
+                store.data["config"] = {
+                    "papers": ["P83"],
+                    "paper_accounts": {"P83": None},
+                    "notification_channels": [
+                        {
+                            "id": "ch-outer-tx",
+                            "type": "feishu",
+                            "name": "Feishu",
+                            "enabled": True,
+                            "config": {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-r8-outer"},
+                        }
+                    ],
+                }
+                store.save()
+
+            snap = {
+                "P83": {
+                    "id": "P83",
+                    "content": {
+                        "title": {"value": "Outer Tx Paper"},
+                        "venue": {"value": "ICLR 2026"},
+                        "venueid": {"value": "ICLR.cc/2026/Conference"},
+                    },
+                },
+                "P83_R1": {
+                    "id": "P83_R1",
+                    "replyto": "P83",
+                    "tcdate": 1700000001000,
+                    "tmdate": 1700000008000,
+                    "invitations": ["ICLR.cc/2026/Conference/-/Official_Review"],
+                    "signatures": ["ICLR.cc/2026/Conference/Reviewer_1"],
+                    "content": {"rating": {"value": "8: score 8"}},
+                },
+            }
+
+            with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": app_dir}, clear=False):
+                # Hold exclusive settings.lock in a background thread to prove observe() NEVER touches it!
+                lock_held = threading.Event()
+                release_lock = threading.Event()
+
+                def _hold_settings_lock():
+                    with ma.settings_file_lock(app_dir, exclusive=True):
+                        lock_held.set()
+                        release_lock.wait(timeout=5.0)
+
+                t_lock = threading.Thread(target=_hold_settings_lock)
+                t_lock.start()
+                self.assertTrue(lock_held.wait(timeout=5.0))
+                try:
+                    with closing(w.connect(db_path)) as db:
+                        # 1) Inside outer BEGIN IMMEDIATE without pre-resolved settings -> immediate RuntimeError (< 0.2s, NEVER blocks on settings.lock!)
+                        t0 = time.monotonic()
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            with self.assertRaises(RuntimeError):
+                                w.observe(db, "P83", snap)
+                        finally:
+                            db.rollback()
+                        self.assertLess(time.monotonic() - t0, 0.5)
+
+                        # 2) Inside outer BEGIN IMMEDIATE WITH pre-resolved lang, channels, venue_prefs -> succeeds cleanly (< 0.5s, 0 settings.lock!)
+                        t1 = time.monotonic()
+                        db.execute("BEGIN IMMEDIATE")
+                        try:
+                            res = w.observe(
+                                db,
+                                "P83",
+                                snap,
+                                lang="zh-CN",
+                                channels=[{"id": "ch-outer-tx", "enabled": True}],
+                                venue_prefs=None,
+                            )
+                            db.commit()
+                        except Exception:
+                            db.rollback()
+                            raise
+                        self.assertLess(time.monotonic() - t1, 0.5)
+                        self.assertTrue(res["changed"] and res["notified"])
+                finally:
+                    release_lock.set()
+                    t_lock.join(timeout=5.0)
+
+    def test_r8_p2_2_venue_refresh_claim_token_cas_blocks_stale_auto_overwrite_after_force_refresh(self):
+        """R8-P2-2: Manual force-refresh supersedes automatic claim_token; stale auto-refresh CAS rejects overwrite AND failure."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "venue_cas.sqlite3")
+            venue_id = "ICLR.cc/2026/Conference"
+            stale_data = {
+                "venue_id": venue_id,
+                "events": [{"key": "decision", "label": "Old Auto", "date": "2026-01-10", "precision": "date"}],
+                "method": "automatic",
+            }
+            newer_data = {
+                "venue_id": venue_id,
+                "events": [{"key": "decision", "label": "Fresh Force", "date": "2026-01-25", "precision": "date"}],
+                "method": "automatic",
+            }
+
+            with closing(w.connect(db_path)) as db:
+                lc = w.activate_paper_lifecycle(db, "P84")
+                gen = w.allocate_fetch_generation(db, "P84", expected_lifecycle_id=lc)
+
+            class _StubRoot:
+                domain = venue_id
+
+                def to_json(self):
+                    return {
+                        "id": "P84",
+                        "content": {"venue": {"value": "ICLR 2026"}, "venueid": {"value": venue_id}},
+                    }
+
+            class _StubClient:
+                def get_all_invitations(self, replyForum=None):
+                    return []
+
+                def get_invitations(self, prefix=None, limit=1000):
+                    return []
+
+            auto_in_fetch = threading.Event()
+            auto_release = threading.Event()
+            call_num = {"n": 0}
+
+            def _auto_vs_force_schedule(venue, client, source_url=""):
+                call_num["n"] += 1
+                if call_num["n"] == 1:
+                    auto_in_fetch.set()
+                    self.assertTrue(auto_release.wait(timeout=5.0))
+                    return stale_data
+                return newer_data
+
+            def _run_auto_1000():
+                with closing(w.connect(db_path)) as conn1:
+                    pp.refresh_progress(
+                        conn1, "P84", _StubClient(), _StubRoot(),
+                        now=1000.0, fetch_gen=gen, lifecycle_id=lc,
+                    )
+
+            with patch.object(cs, "automatic_schedule", side_effect=_auto_vs_force_schedule):
+                t_auto = threading.Thread(target=_run_auto_1000)
+                t_auto.start()
+                self.assertTrue(auto_in_fetch.wait(timeout=5.0))
+
+                # Second connection runs manual force-refresh at t=1100 and commits newer data!
+                with closing(w.connect(db_path)) as conn2:
+                    saved = cs.refresh_shared(conn2, venue_id, _StubClient(), force=True, now=1100.0)
+                    self.assertEqual(saved, newer_data)
+
+                # Release stale t=1000 auto-refresh (paper P84 is STILL active!): CAS MUST reject overwrite!
+                auto_release.set()
+                t_auto.join(timeout=5.0)
+
+            with closing(w.connect(db_path)) as db:
+                row = pp.cached(db, "venue", venue_id)
+                self.assertIsNotNone(row)
+                self.assertEqual(row["data"], newer_data)
+                self.assertEqual(row["checked_at"], 1100.0)
+                self.assertFalse(row["failed"])
+
+                # Also verify a superseded claim's _failed() CANNOT corrupt newer cache!
+                pp._failed(db, "venue", venue_id, now=1050.0, paper_pid="P84", fetch_gen=gen, lifecycle_id=lc, claim_token="stale-token")
+                row_after_fail = pp.cached(db, "venue", venue_id)
+                self.assertEqual(row_after_fail["data"], newer_data)
+                self.assertEqual(row_after_fail["checked_at"], 1100.0)
+                self.assertFalse(row_after_fail["failed"])
+
 
 if __name__ == "__main__":
     unittest.main()

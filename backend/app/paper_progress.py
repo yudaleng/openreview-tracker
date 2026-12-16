@@ -99,127 +99,121 @@ def _release_stale_venue_claim(db, key, claim_token):
         db.execute("DELETE FROM progress_cache WHERE kind='venue' AND key=? AND checked_at=0", (key,))
 
 
-def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None):
-    row = cached(db, kind, key)
-    if row and row['next_try'] > now:
-        return ''
-    # Persist the cooldown before network access, including when the worker times out.
-    if paper_pid is not None:
-        started_tx = False
-        if not db.in_transaction:
-            db.execute('BEGIN IMMEDIATE')
-            started_tx = True
-        try:
-            _ensure_progress_cache_columns(db)
-            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
-                if started_tx:
-                    db.commit()
-                return ''
-            existing = db.execute(
-                'SELECT next_try FROM progress_cache WHERE kind=? AND key=?',
-                (kind, key),
-            ).fetchone()
-            if existing and float(existing[0] or 0) > now:
-                if started_tx:
-                    db.commit()
-                return ''
-            token = secrets.token_hex(12)
-            if existing is not None:
-                prev_next_try = float(existing[0] or 0)
-                db.execute(
-                    'UPDATE progress_cache SET next_try=?, claim_token=?, prev_next_try=? WHERE kind=? AND key=?',
-                    (now + ttl, token, prev_next_try, kind, key),
-                )
-            else:
-                db.execute(
-                    'INSERT INTO progress_cache(kind,key,next_try,claim_token,prev_next_try) VALUES (?,?,?,?,0)',
-                    (kind, key, now + ttl, token),
-                )
+def _attempt(db, kind, key, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, force=False):
+    if not force:
+        row = cached(db, kind, key)
+        if row and row['next_try'] > now:
+            return ''
+    # Persist the cooldown and unique claim_token atomically before network access (for BOTH
+    # automatic paper-triggered refreshes AND manual force-refreshes, so force=True supersedes
+    # any older in-flight claimant via strict claim_token CAS!).
+    started_tx = False
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+        started_tx = True
+    try:
+        _ensure_progress_cache_columns(db)
+        if paper_pid is not None and not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
             if started_tx:
                 db.commit()
-            return token
-        except Exception:
-            if started_tx and db.in_transaction:
-                db.rollback()
-            raise
-    token = secrets.token_hex(12)
-    with db:
-        _ensure_progress_cache_columns(db)
-        db.execute(
-            "INSERT INTO progress_cache(kind,key,next_try,claim_token,prev_next_try) VALUES (?,?,?,?,0) "
-            "ON CONFLICT(kind,key) DO UPDATE SET next_try=excluded.next_try, claim_token='', prev_next_try=0",
-            (kind, key, now + ttl, ''),
-        )
-    return token
+            return ''
+        existing = db.execute(
+            'SELECT next_try FROM progress_cache WHERE kind=? AND key=?',
+            (kind, key),
+        ).fetchone()
+        if not force and existing and float(existing[0] or 0) > now:
+            if started_tx:
+                db.commit()
+            return ''
+        token = secrets.token_hex(12)
+        if existing is not None:
+            prev_next_try = float(existing[0] or 0)
+            db.execute(
+                'UPDATE progress_cache SET next_try=?, claim_token=?, prev_next_try=? WHERE kind=? AND key=?',
+                (now + ttl, token, prev_next_try, kind, key),
+            )
+        else:
+            db.execute(
+                'INSERT INTO progress_cache(kind,key,next_try,claim_token,prev_next_try) VALUES (?,?,?,?,0)',
+                (kind, key, now + ttl, token),
+            )
+        if started_tx:
+            db.commit()
+        return token
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def _save(db, kind, key, data, now, ttl, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, claim_token=None):
-    if paper_pid is not None:
-        started_tx = False
-        if not db.in_transaction:
-            db.execute('BEGIN IMMEDIATE')
-            started_tx = True
-        try:
-            _ensure_progress_cache_columns(db)
-            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
-                if kind == 'venue':
-                    _release_stale_venue_claim(db, key, claim_token)
-                if started_tx:
-                    db.commit()
-                return False
+    started_tx = False
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+        started_tx = True
+    try:
+        _ensure_progress_cache_columns(db)
+        if paper_pid is not None and not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+            if kind == 'venue':
+                _release_stale_venue_claim(db, key, claim_token)
+            if started_tx:
+                db.commit()
+            return False
+        if claim_token:
+            # Strict CAS: only commit if this claim_token is STILL the authoritative claimant.
+            cur = db.execute(
+                "UPDATE progress_cache "
+                "SET body=?, checked_at=?, next_try=?, failed=0, claim_token='', prev_next_try=0 "
+                "WHERE kind=? AND key=? AND claim_token=?",
+                (json.dumps(data, ensure_ascii=False), now, now + ttl, kind, key, claim_token),
+            )
+            saved = cur.rowcount == 1
+        else:
             db.execute(
                 "INSERT OR REPLACE INTO progress_cache(kind,key,body,checked_at,next_try,failed,claim_token,prev_next_try) "
                 "VALUES (?,?,?,?,?,0,'',0)",
                 (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl),
             )
-            if started_tx:
-                db.commit()
-            return True
-        except Exception:
-            if started_tx and db.in_transaction:
-                db.rollback()
-            raise
-    with db:
-        _ensure_progress_cache_columns(db)
-        db.execute(
-            "INSERT OR REPLACE INTO progress_cache(kind,key,body,checked_at,next_try,failed,claim_token,prev_next_try) "
-            "VALUES (?,?,?,?,?,0,'',0)",
-            (kind, key, json.dumps(data, ensure_ascii=False), now, now + ttl),
-        )
-    return True
+            saved = True
+        if started_tx:
+            db.commit()
+        return saved
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def _failed(db, kind, key, now, *, paper_pid=None, fetch_gen=None, lifecycle_id=None, claim_token=None):
-    if paper_pid is not None:
-        started_tx = False
-        if not db.in_transaction:
-            db.execute('BEGIN IMMEDIATE')
-            started_tx = True
-        try:
-            _ensure_progress_cache_columns(db)
-            if not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
-                if kind == 'venue':
-                    _release_stale_venue_claim(db, key, claim_token)
-                if started_tx:
-                    db.commit()
-                return
+    started_tx = False
+    if not db.in_transaction:
+        db.execute('BEGIN IMMEDIATE')
+        started_tx = True
+    try:
+        _ensure_progress_cache_columns(db)
+        if paper_pid is not None and not _is_paper_gen_current(db, paper_pid, fetch_gen, lifecycle_id):
+            if kind == 'venue':
+                _release_stale_venue_claim(db, key, claim_token)
+            if started_tx:
+                db.commit()
+            return
+        if claim_token:
+            db.execute(
+                "UPDATE progress_cache SET failed=1,next_try=?,claim_token='',prev_next_try=0 "
+                "WHERE kind=? AND key=? AND claim_token=?",
+                (now + 900, kind, key, claim_token),
+            )
+        else:
             db.execute(
                 "UPDATE progress_cache SET failed=1,next_try=?,claim_token='',prev_next_try=0 WHERE kind=? AND key=?",
                 (now + 900, kind, key),
             )
-            if started_tx:
-                db.commit()
-            return
-        except Exception:
-            if started_tx and db.in_transaction:
-                db.rollback()
-            raise
-    with db:
-        _ensure_progress_cache_columns(db)
-        db.execute(
-            "UPDATE progress_cache SET failed=1,next_try=?,claim_token='',prev_next_try=0 WHERE kind=? AND key=?",
-            (now + 900, kind, key),
-        )
+        if started_tx:
+            db.commit()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 class CalendarHTML(HTMLParser):
@@ -379,7 +373,8 @@ def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None, lifecyc
     raw = root.to_json() if hasattr(root, 'to_json') else dict(root)
     raw['domain'] = getattr(root, 'domain', None) or raw.get('domain')
     venue = canonical_venue(raw['domain'] or metadata_from_note(raw)['venue_id'])
-    if _attempt(db, 'paper', pid, now, 3600, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id):
+    paper_claim = _attempt(db, 'paper', pid, now, 3600, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id)
+    if paper_claim:
         try:
             with open(os.devnull, 'w') as quiet, redirect_stdout(quiet):
                 invitations = client.get_all_invitations(replyForum=pid)
@@ -393,7 +388,7 @@ def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None, lifecyc
             windows += [w for i in venue_invitations if (w := invitation_window(i)) and w['kind'] not in paper_kinds]
             if not _save(
                 db, 'paper', pid, {'venue_id': venue, 'windows': windows}, now, 3600,
-                paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id,
+                paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id, claim_token=paper_claim,
             ):
                 return
             try:
@@ -414,7 +409,10 @@ def refresh_progress(db, pid, client, root, now=None, *, fetch_gen=None, lifecyc
             except Exception:
                 pass  # Schema caching is optional and must never fail progress refresh.
         except Exception:
-            _failed(db, 'paper', pid, now, paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id)
+            _failed(
+                db, 'paper', pid, now,
+                paper_pid=pid, fetch_gen=fetch_gen, lifecycle_id=lifecycle_id, claim_token=paper_claim,
+            )
     if not _is_paper_gen_current(db, pid, fetch_gen, lifecycle_id):
         return
     try:

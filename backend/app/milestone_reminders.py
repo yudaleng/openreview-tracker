@@ -226,6 +226,8 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                     [body],
                     channel_ids=pre_channel_ids,
                     reminder_id=key,
+                    paper_id=pid,
+                    lifecycle_id=lc_map.get(pid),
                     record_desktop=True,
                     desktop_paper_id=pid,
                     desktop_kind="milestone_reminder",

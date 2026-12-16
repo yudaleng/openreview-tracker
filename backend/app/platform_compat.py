@@ -477,33 +477,56 @@ def process_start_time(pid: int) -> str | None:
     return None
 
 
+def _probe_windows_process_state(pid: int) -> tuple[str, str | None]:
+    """Return ('alive'|'exited'|'unknown', creation_time_token) using Win32 APIs without collapsing errors.
+
+    - OpenProcess returns NULL: ONLY 'exited' when GetLastError() == ERROR_INVALID_PARAMETER (87);
+      ERROR_ACCESS_DENIED (5) or any other/unavailable error returns 'unknown'.
+    - GetExitCodeProcess returns 0 (API failure): returns 'unknown' (NEVER 'exited').
+    - GetExitCodeProcess succeeds with exit_code != STILL_ACTIVE (259): returns 'exited'.
+    - GetExitCodeProcess succeeds with STILL_ACTIVE (259): reads GetProcessTimes and returns ('alive', token_or_None).
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "unknown", None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_INVALID_PARAMETER = 87
+    try:
+        kernel32, filetime_cls, wintypes = _get_win32_kernel32()
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            return ("exited", None) if err == ERROR_INVALID_PARAMETER else ("unknown", None)
+        try:
+            exit_code = wintypes.DWORD(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            if not ok:
+                # Win32 API failure: NEVER collapse to 'exited'!
+                return "unknown", None
+            if exit_code.value != STILL_ACTIVE:
+                return "exited", None
+            actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
+            return "alive", actual
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return "unknown", None
+
+
 def is_process_alive(pid: int, *, expected_start_time: str | None = None) -> bool:
     """Return True if a process with the given PID (and optional creation token) is still running."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if sys.platform.startswith("win"):
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        ERROR_ACCESS_DENIED = 5
-        try:
-            kernel32, filetime_cls, wintypes = _get_win32_kernel32()
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
-            try:
-                exit_code = wintypes.DWORD(0)
-                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                if not ok or exit_code.value != STILL_ACTIVE:
-                    return False
-                if expected_start_time:
-                    actual = _windows_handle_creation_time(kernel32, filetime_cls, handle)
-                    if actual is not None and not _windows_creation_times_match(expected_start_time, actual):
-                        return False
-                return True
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
+        state, actual = _probe_windows_process_state(pid)
+        if state == "exited":
+            return False
+        if state == "unknown":
+            # Conservative: API failure / access denied must NOT be treated as proven dead.
             return True
+        if expected_start_time and actual is not None and not _windows_creation_times_match(expected_start_time, actual):
+            return False
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -517,6 +540,10 @@ def is_process_alive(pid: int, *, expected_start_time: str | None = None) -> boo
         if actual is not None and actual != expected_start_time:
             return False
     return True
+
+
+_ORIG_PROCESS_START_TIME = process_start_time
+_ORIG_IS_PROCESS_ALIVE = is_process_alive
 
 
 def is_parent_alive(expected_ppid: int | None, *, expected_start_time: str | None = None) -> bool:
@@ -758,34 +785,63 @@ def _classify_windows_parent_liveness(
     """Classify a Windows worker's parent liveness into three explicit states:
 
     - 'alive_original': parent PID exists and proven creation_time <= child creation_time -> NOT an orphan.
-    - 'dead_or_reused': parent PID does not exist / exited, or ppid == pid, or proven parent
+    - 'dead_or_reused': parent PID is proven exited/non-existent, or ppid == pid, or proven parent
       creation_time > child creation_time (PID reused by newer process) -> PROVEN orphan.
-    - 'unknown': parent appears alive (in CIM or OS) but parent or child creation_time cannot be
-      verified even after native handle GetProcessTimes fallback -> FAIL-CLOSED (never terminate!).
+    - 'unknown': ParentProcessId is missing/invalid (None or <= 0), or Win32 probing failed /
+      creation time could not be proven -> FAIL-CLOSED (NEVER call TerminateProcess!).
     """
     pid = child_rec.get("pid")
     ppid = child_rec.get("ppid")
-    if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid <= 0 or ppid == pid:
+    if ppid is None or isinstance(ppid, bool) or not isinstance(ppid, int) or ppid <= 0:
+        return "unknown"
+    if ppid == pid:
         return "dead_or_reused"
     child_ticks = _cim_creation_date_to_filetime_ticks(child_rec.get("start_time"))
-    alive_checker = pid_alive_fn or is_process_alive
-    start_checker = pid_start_time_fn or process_start_time
+    use_native_probe = (
+        pid_alive_fn is None
+        and pid_start_time_fn is None
+        and process_start_time is _ORIG_PROCESS_START_TIME
+        and is_process_alive is _ORIG_IS_PROCESS_ALIVE
+    )
 
     parent_rec = pid_map.get(ppid)
     if parent_rec is not None:
         parent_ticks = _cim_creation_date_to_filetime_ticks(parent_rec.get("start_time"))
         if parent_ticks is None:
-            # Always invoke native handle fallback (OpenProcess + GetProcessTimes on ppid) when CIM
-            # returned a live parent record with missing/unparseable CreationDate!
-            parent_ticks = _cim_creation_date_to_filetime_ticks(start_checker(ppid))
-            if parent_ticks is None and not alive_checker(ppid):
-                return "dead_or_reused"
+            if use_native_probe:
+                # True 3-state Win32 probe: API failures (GetExitCodeProcess==0 / GetProcessTimes==0)
+                # stay 'unknown' and NEVER collapse into 'dead_or_reused'!
+                p_state, p_start = _probe_windows_process_state(ppid)
+                if p_state == "exited":
+                    return "dead_or_reused"
+                if p_state == "unknown":
+                    return "unknown"
+                parent_ticks = _cim_creation_date_to_filetime_ticks(p_start)
+            else:
+                start_checker = pid_start_time_fn or process_start_time
+                alive_checker = pid_alive_fn or is_process_alive
+                parent_ticks = _cim_creation_date_to_filetime_ticks(start_checker(ppid))
+                if parent_ticks is None and not alive_checker(ppid):
+                    return "dead_or_reused"
         if parent_ticks is not None and child_ticks is not None:
             return "alive_original" if parent_ticks <= child_ticks else "dead_or_reused"
         return "unknown"
 
+    if use_native_probe:
+        p_state, p_start = _probe_windows_process_state(ppid)
+        if p_state == "exited":
+            return "dead_or_reused"
+        if p_state == "unknown":
+            return "unknown"
+        parent_ticks = _cim_creation_date_to_filetime_ticks(p_start)
+        if parent_ticks is not None and child_ticks is not None:
+            return "alive_original" if parent_ticks <= child_ticks else "dead_or_reused"
+        return "unknown"
+
+    alive_checker = pid_alive_fn or is_process_alive
     if not alive_checker(ppid):
         return "dead_or_reused"
+    start_checker = pid_start_time_fn or process_start_time
     parent_ticks = _cim_creation_date_to_filetime_ticks(start_checker(ppid))
     if parent_ticks is not None and child_ticks is not None:
         return "alive_original" if parent_ticks <= child_ticks else "dead_or_reused"
@@ -1232,8 +1288,8 @@ def _parse_windows_cim_processes(raw_json: str, *, require_envelope: bool = Fals
         cmdline = item.get("CommandLine")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             continue
-        if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid < 0:
-            ppid = 0
+        if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid <= 0:
+            ppid = None
         norm_exe = exe_path.strip() if isinstance(exe_path, str) else ""
         argv = _split_windows_command_line(cmdline if isinstance(cmdline, str) else "")
         raw_ft = item.get("CreationFileTime")
@@ -1499,8 +1555,8 @@ def _find_structural_windows_orphan_candidates(
         ppid = entry.get("ppid")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid in excluded or pid in seen:
             continue
-        if isinstance(ppid, bool) or not isinstance(ppid, int):
-            continue
+        if ppid is not None and (isinstance(ppid, bool) or not isinstance(ppid, int)):
+            ppid = None
         if not is_exact_sidecar_worker_argv(
             entry.get("argv"),
             exe_path=entry.get("exe_path"),

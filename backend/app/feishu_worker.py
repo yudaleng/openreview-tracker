@@ -390,6 +390,7 @@ def finalize_paper_delete(db, pid: str, *, purge_snapshot: bool = True) -> int:
                 ("DELETE FROM checks WHERE paper=?", (pid,)),
                 ("DELETE FROM check_errors WHERE paper=?", (pid,)),
                 ("DELETE FROM milestone_reminders WHERE paper=?", (pid,)),
+                ("DELETE FROM outbox WHERE paper_id=?", (pid,)),
                 ("DELETE FROM score_history WHERE paper=?", (pid,)),
                 ("DELETE FROM progress_cache WHERE kind='paper' AND key=?", (pid,)),
                 ("DELETE FROM progress_cache WHERE kind='paper_schema' AND key LIKE ?", (f"{pid}:%",)),
@@ -1070,6 +1071,8 @@ def _ensure_outbox_columns(db):
         ("lease_pid", "ALTER TABLE outbox ADD COLUMN lease_pid INTEGER NOT NULL DEFAULT 0"),
         ("lease_mono_until", "ALTER TABLE outbox ADD COLUMN lease_mono_until REAL NOT NULL DEFAULT 0"),
         ("lease_owner_start", "ALTER TABLE outbox ADD COLUMN lease_owner_start TEXT NOT NULL DEFAULT ''"),
+        ("paper_id", "ALTER TABLE outbox ADD COLUMN paper_id TEXT NOT NULL DEFAULT ''"),
+        ("lifecycle_id", "ALTER TABLE outbox ADD COLUMN lifecycle_id INTEGER NOT NULL DEFAULT 0"),
     ]
     for col, ddl in additions:
         if col not in cols:
@@ -1123,7 +1126,8 @@ def connect(path):
                 next_try REAL NOT NULL DEFAULT 0, channel_id TEXT NOT NULL DEFAULT '',
                 reminder_id TEXT, msg_id TEXT NOT NULL DEFAULT '', lease_token TEXT NOT NULL DEFAULT '',
                 lease_boot_id TEXT NOT NULL DEFAULT '', lease_pid INTEGER NOT NULL DEFAULT 0,
-                lease_mono_until REAL NOT NULL DEFAULT 0, lease_owner_start TEXT NOT NULL DEFAULT ''
+                lease_mono_until REAL NOT NULL DEFAULT 0, lease_owner_start TEXT NOT NULL DEFAULT '',
+                paper_id TEXT NOT NULL DEFAULT '', lifecycle_id INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS checks (
@@ -1271,6 +1275,8 @@ def _enqueue_messages_in_tx(
     *,
     channel_ids,
     reminder_id=None,
+    paper_id="",
+    lifecycle_id=None,
     record_desktop=True,
     desktop_paper_id="",
     desktop_kind="",
@@ -1278,16 +1284,25 @@ def _enqueue_messages_in_tx(
 ):
     """Transactional outbox + desktop_events insert using pre-resolved channel_ids (NEVER touches settings.lock)."""
     resolved_ids = list(channel_ids) if channel_ids else [""]
+    eff_paper_id = str(paper_id or desktop_paper_id or "")
+    eff_lifecycle_id = int(lifecycle_id) if lifecycle_id is not None and int(lifecycle_id) > 0 else 0
     rows = []
     for body in messages:
         for cid in resolved_ids:
             rows.append((body, cid, reminder_id))
     first_oid = None
     for body, cid, rid in rows:
-        cur = db.execute(
-            "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token) VALUES (?, ?, ?, ?, '')",
-            (body, cid, rid, secrets.token_hex(16)),
-        )
+        try:
+            cur = db.execute(
+                "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token, paper_id, lifecycle_id) "
+                "VALUES (?, ?, ?, ?, '', ?, ?)",
+                (body, cid, rid, secrets.token_hex(16), eff_paper_id, eff_lifecycle_id),
+            )
+        except sqlite3.OperationalError:
+            cur = db.execute(
+                "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token) VALUES (?, ?, ?, ?, '')",
+                (body, cid, rid, secrets.token_hex(16)),
+            )
         if first_oid is None:
             first_oid = cur.lastrowid
     if record_desktop and messages:
@@ -1310,6 +1325,8 @@ def enqueue_messages(
     channels=None,
     channel_ids=None,
     reminder_id=None,
+    paper_id="",
+    lifecycle_id=None,
     record_desktop=True,
     desktop_paper_id="",
     desktop_kind="",
@@ -1334,6 +1351,8 @@ def enqueue_messages(
         messages,
         channel_ids=resolved_ids,
         reminder_id=reminder_id,
+        paper_id=paper_id,
+        lifecycle_id=lifecycle_id,
         record_desktop=record_desktop,
         desktop_paper_id=desktop_paper_id,
         desktop_kind=desktop_kind,
@@ -1352,6 +1371,7 @@ def observe(
     expected_lifecycle_id=None,
     allow_baseline_reset=False,
     channels=None,
+    venue_prefs=_UNSET,
 ):
     if pid not in snapshot or not all(isinstance(n, dict) and n.get("id") == k
                                      for k, n in snapshot.items()):
@@ -1359,17 +1379,31 @@ def observe(
     stored_snapshot = strip_extra_timestamps(snapshot)
     body = canonical(stored_snapshot)
     # Universal lock order (Level 1: settings.lock -> Level 2: SQLite BEGIN IMMEDIATE):
-    # pre-resolve ALL settings-backed inputs (locale, venue_score_prefs, notification channel_ids)
-    # BEFORE opening the SQLite write transaction so observe() NEVER acquires settings.lock while
-    # holding a SQLite transaction.
-    eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
-    pre_venue_prefs = _load_venue_score_prefs(pid, snapshot)
-    pre_channel_ids = _target_channel_ids(channels) if not silent else [""]
+    # Check db.in_transaction FIRST before resolving ANY settings-backed inputs! When caller
+    # already holds a SQLite transaction, NEVER acquire settings.lock or read settings.enc.
+    in_outer_tx = bool(getattr(db, "in_transaction", False))
+    if in_outer_tx:
+        if os.getenv("MONITOR_SETTINGS_DIR") and (
+            lang is None
+            or (not silent and channels is None)
+            or venue_prefs is _UNSET
+        ):
+            raise RuntimeError(
+                "observe() cannot acquire settings.lock inside an active SQLite transaction; "
+                "pass pre-resolved lang, channels, and venue_prefs before starting the transaction"
+            )
+        eff_lang = normalize_locale(lang) if lang else normalize_locale(os.getenv("MONITOR_LANGUAGE"))
+        pre_venue_prefs = None if venue_prefs is _UNSET else venue_prefs
+        pre_channel_ids = _target_channel_ids(channels) if (not silent and channels is not None) else [""]
+    else:
+        eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
+        pre_venue_prefs = _load_venue_score_prefs(pid, snapshot) if venue_prefs is _UNSET else venue_prefs
+        pre_channel_ids = _target_channel_ids(channels) if not silent else [""]
 
     from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
 
     started_tx = False
-    if not db.in_transaction:
+    if not in_outer_tx:
         db.execute("BEGIN IMMEDIATE")
         started_tx = True
     notified = False
@@ -1457,10 +1491,14 @@ def observe(
             # Commit snapshot and notification together. Failed sends remain in outbox.
             encoded = [encode_card(c, lang=eff_lang) for c in cards]
             desktop_kind = _classify_desktop_event_kind(previous_snapshot, snapshot, cards)
+            meta_row = _read_paper_sync_meta(db, pid)
+            msg_lc = expected_lifecycle_id if expected_lifecycle_id is not None else (meta_row[3] if meta_row else 0)
             _enqueue_messages_in_tx(
                 db,
                 encoded,
                 channel_ids=pre_channel_ids,
+                paper_id=pid,
+                lifecycle_id=msg_lc,
                 desktop_paper_id=pid,
                 desktop_kind=desktop_kind,
                 desktop_route=f"/papers/{pid}",
@@ -1964,6 +2002,68 @@ def _outbox_lease_heartbeat(
         thread.join(timeout=2.0)
 
 
+def _verify_outbox_ready_for_transport(
+    db,
+    oid: int,
+    msg_id: str,
+    lease_token: str,
+    *,
+    reminder_id: str | None = None,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Pre-transport linearization gate executed immediately before EVERY send_fn() invocation.
+
+    Linearization contract: any permanent delete (removing outbox / milestone_reminders / setting
+    paper_sync_meta.active=0 / pending_paper_deletes) or SIGTERM (stop.set()) committed or delivered
+    before transport starts is strictly observed here and cancels external delivery with 0 transport
+    calls. Pure SQLite read (NEVER touches settings.lock -> preserves universal lock order).
+
+    Returns (allowed, reason) where reason is '' when allowed, or one of
+    'stop', 'missing_or_revoked', 'reminder_revoked', 'pending_delete', 'paper_inactive'.
+    """
+    if stop.is_set():
+        return False, "stop"
+    try:
+        row = db.execute(
+            "SELECT id, reminder_id, paper_id, lifecycle_id FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
+            (oid, msg_id, lease_token),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = db.execute(
+            "SELECT id, reminder_id, '', 0 FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
+            (oid, msg_id, lease_token),
+        ).fetchone()
+    if row is None:
+        return False, "missing_or_revoked"
+    eff_reminder_id = reminder_id or row[1]
+    eff_paper_id = str(row[2] or "")
+    eff_lc = int(row[3] or 0)
+
+    if eff_reminder_id:
+        rem = db.execute(
+            "SELECT id, paper, expires, status FROM milestone_reminders WHERE id=?",
+            (eff_reminder_id,),
+        ).fetchone()
+        if rem is None or rem[3] != "queued":
+            return False, "reminder_revoked"
+        if now is not None and float(now) >= float(rem[2]):
+            return False, "reminder_revoked"
+        if not eff_paper_id:
+            eff_paper_id = str(rem[1] or "")
+
+    if eff_paper_id:
+        if _has_pending_paper_delete(db, eff_paper_id):
+            return False, "pending_delete"
+        expected_lc = eff_lc if eff_lc > 0 else None
+        if not is_fetch_generation_current(db, eff_paper_id, None, expected_lifecycle_id=expected_lc):
+            return False, "paper_inactive"
+
+    # Re-check SIGTERM/stop immediately after DB verification right before transport starts.
+    if stop.is_set():
+        return False, "stop"
+    return True, ""
+
+
 def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_seconds=_OUTBOX_CLAIM_LEASE_SECONDS):
     from .milestone_reminders import mark_sent
     for _ in range(20):
@@ -1987,6 +2087,7 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_sec
             base_now = float(now)
             base_mono = time.monotonic()
             clock = lambda _b=base_now, _m=base_mono: _b + (time.monotonic() - _m)
+        cancelled_reason = ""
         try:
             with _outbox_lease_heartbeat(
                 db,
@@ -1997,7 +2098,19 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_sec
                 clock=clock,
                 enforce_monotonic_lease=realtime,
             ):
-                send_fn(body)
+                # Linearization gate right at the transport boundary: re-verify SIGTERM/stop,
+                # live (id, msg_id, lease_token) row, reminder status, and paper active/lifecycle state.
+                gate_now = time.time() if realtime else float(now)
+                ready, cancelled_reason = _verify_outbox_ready_for_transport(
+                    db,
+                    oid,
+                    msg_id,
+                    lease_token,
+                    reminder_id=reminder_id,
+                    now=gate_now,
+                )
+                if ready:
+                    send_fn(body)
         except Exception:
             settled_at = time.time() if realtime else float(now)
             retry_at = settled_at + min(3600, 30 * 2 ** min(attempts, 7))
@@ -2011,6 +2124,27 @@ def _deliver_single_channel(db, channel_id, send_fn, now, realtime, *, lease_sec
                 )
             log.warning("Notification delivery failed for channel %s; queued message %s will retry", channel_id or "default", oid)
             break
+        if cancelled_reason:
+            log.info("Aborted outbox delivery %s at pre-transport gate (%s)", oid, cancelled_reason)
+            if cancelled_reason in {"reminder_revoked", "paper_inactive"}:
+                with db:
+                    db.execute(
+                        "DELETE FROM outbox WHERE id=? AND msg_id=? AND lease_token=?",
+                        (oid, msg_id, lease_token),
+                    )
+                continue
+            if cancelled_reason in {"stop", "pending_delete"}:
+                with db:
+                    db.execute(
+                        """UPDATE outbox
+                           SET next_try=0, lease_token='', lease_boot_id='',
+                               lease_pid=0, lease_mono_until=0, lease_owner_start=''
+                           WHERE id=? AND msg_id=? AND lease_token=?""",
+                        (oid, msg_id, lease_token),
+                    )
+                break
+            # missing_or_revoked: row already purged/reclaimed elsewhere
+            continue
         settled_at = time.time() if realtime else now
         with db:
             cur = db.execute(
@@ -2530,6 +2664,8 @@ def main():
                                                 db,
                                                 [alert_text],
                                                 channel_ids=alert_channel_ids,
+                                                paper_id=pid,
+                                                lifecycle_id=paper_lc,
                                                 desktop_paper_id=pid,
                                                 desktop_kind="mfa_required" if error["category"] == "mfa_required" else "check_error",
                                                 desktop_route="/settings" if error["category"] == "mfa_required" else f"/papers/{pid}",
