@@ -34,6 +34,7 @@ from .feishu_worker import (
     finalize_paper_delete,
     get_paper_lifecycle_map,
     has_pending_channel_sync,
+    has_prior_managed_state,
     hydrate_snapshot_timestamps,
     load_all_snapshots,
     load_snapshot,
@@ -53,7 +54,6 @@ from .feishu_worker import (
 from .paper_probe import metadata_from_note
 from .monitor_accounts import (
     atomic_write_bytes,
-    has_managed_directory_artifacts,
     migrate_accounts,
     normalize_failover_entry,
     normalize_paper_failovers,
@@ -321,6 +321,7 @@ class Store:
         """Atomically persist settings.enc when caller already holds settings_file_lock(exclusive=True)."""
         # Persist settings.key (0o600) lazily on first save; if settings.key already exists on disk,
         # load it instead of ever overwriting an existing encryption key!
+        created_key_now = False
         try:
             self.key_path.stat()
             if not self._key_loaded_from_disk:
@@ -331,19 +332,34 @@ class Store:
                 self._cipher = Fernet(self._key_bytes)
             atomic_write(self.key_path, self._key_bytes)
             self._key_loaded_from_disk = True
-        current_sig = settings_file_signature(self.path)
-        if current_sig is not None and current_sig != self._disk_sig:
-            try:
-                disk_data, _ = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
-                self._merge_external_worker_updates(disk_data)
-            except Exception:
-                pass
-        if "config" in self.data:
-            migrate_accounts(self.data["config"])
-            normalize_paper_states(self.data["config"])
-            normalize_paper_failovers(self.data["config"])
-            normalize_config_language(self.data["config"])
-        atomic_write(self.path, self.cipher.encrypt(json.dumps(self.data).encode()))
+            created_key_now = True
+        try:
+            current_sig = settings_file_signature(self.path)
+            if current_sig is not None and current_sig != self._disk_sig:
+                try:
+                    disk_data, _ = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
+                    self._merge_external_worker_updates(disk_data)
+                except Exception:
+                    pass
+            if "config" in self.data:
+                migrate_accounts(self.data["config"])
+                normalize_paper_states(self.data["config"])
+                normalize_paper_failovers(self.data["config"])
+                normalize_config_language(self.data["config"])
+            atomic_write(self.path, self.cipher.encrypt(json.dumps(self.data).encode()))
+        except Exception:
+            if created_key_now:
+                try:
+                    enc_exists = self.path.exists()
+                except OSError:
+                    enc_exists = True
+                if not enc_exists:
+                    try:
+                        self.key_path.unlink()
+                    except OSError:
+                        pass
+                    self._key_loaded_from_disk = False
+            raise
         self._disk_sig = settings_file_signature(self.path)
         self._snapshot_worker_fields()
 
@@ -610,7 +626,7 @@ def sync_channel_routing_state_from_store(store: Store) -> str:
                 with closing(connect_state_db(str(dbfile))) as db:
                     db.execute("BEGIN IMMEDIATE")
                     try:
-                        if _has_prior_managed_state(store.directory):
+                        if _has_prior_managed_state(store.directory, db=db):
                             db.commit()
                             return "deferred_unreadable"
                         # Brand-new unconfigured directory (no settings.enc yet): record an unconfigured
@@ -1195,48 +1211,9 @@ def _valid_desktop_token(candidate: str | None) -> bool:
     return hmac.compare_digest(candidate.strip(), expected)
 
 
-def _has_prior_managed_state(directory: Path) -> bool:
-    """Return True if `directory` already has prior managed Web/Desktop artifacts or SQLite routing state.
-
-    Returns True (fail-closed) when ANY of:
-    - Managed encryption/session artifacts exist on disk (`settings.key` or `openreview-sessions.enc`,
-      or stat'ing them raises a non-ENOENT OSError such as EIO/EACCES) — catches pre-v0.1.6 managed
-      Web/Desktop installations that lack a v0.1.6 channel_routing_state table!
-    - SQLite has prior managed routing/sync records (pending_channel_sync, channel_routing_state with
-      synced_fingerprint != '' / channel_config_gen > 0 / non-empty enabled_channel_ids, or named
-      managed channel outbox rows).
-    Returns False for brand-new empty directories AND unmanaged CLI directories (which have snapshots,
-    paper_sync_meta, and legacy_env_cli outbox rows, but NEVER settings.key / openreview-sessions.enc).
-    """
-    root = Path(directory)
-    if has_managed_directory_artifacts(root):
-        return True
-    dbfile = root / "monitor.sqlite3"
-    try:
-        db_exists = dbfile.exists()
-    except OSError:
-        return True
-    if not db_exists:
-        return False
-    try:
-        with closing(connect_state_db(str(dbfile))) as db:
-            if has_pending_channel_sync(db):
-                return True
-            cur_state = read_channel_routing_state(db)
-            if cur_state is not None and (
-                cur_state["channel_config_gen"] > 0
-                or bool(cur_state.get("synced_fingerprint", ""))
-                or bool(cur_state["enabled_channel_ids"])
-            ):
-                return True
-            try:
-                if db.execute("SELECT 1 FROM outbox WHERE channel_id != '' LIMIT 1").fetchone() is not None:
-                    return True
-            except sqlite3.OperationalError:
-                pass
-    except sqlite3.Error:
-        return True
-    return False
+def _has_prior_managed_state(directory: Path, db=None) -> bool:
+    """Delegate to the canonical 3-condition prior-managed-state predicate in feishu_worker."""
+    return has_prior_managed_state(directory, db=db)
 
 
 def _sqlite_routing_needs_sync(directory: Path) -> bool:
@@ -1344,6 +1321,7 @@ def ensure_desktop_initialized(store: Store) -> bool:
     """
     with settings_file_lock(store.directory, exclusive=True):
         _disk_data, disk_sig = _strict_verify_settings_unlocked(store)
+        prev_data = copy.deepcopy(store.data)
         changed = False
         if disk_sig is None:
             store.data = {
@@ -1363,7 +1341,11 @@ def ensure_desktop_initialized(store: Store) -> bool:
                 store.data["enabled"] = False
                 changed = True
         if changed:
-            store.save_unlocked()
+            try:
+                store.save_unlocked()
+            except Exception:
+                store.data = prev_data
+                raise
             _sync_initial_routing_state_unlocked(store)
         elif disk_sig is not None and _sqlite_routing_needs_sync(store.directory):
             _sync_initial_routing_state_unlocked(store)
@@ -1683,10 +1665,15 @@ def create_app(directory=None, static_dir=None):
                 _strict_verify_settings_unlocked(store)
                 if "admin" in store.data:
                     raise HTTPException(409, "管理员密码已设置，请登录")
+                prev_data = copy.deepcopy(store.data)
                 salt = secrets.token_hex(16)
                 store.data["admin"] = {"salt": salt, "hash": hashlib.pbkdf2_hmac(
                     "sha256", data.password.encode(), salt.encode(), 600000).hex()}
-                store.save_unlocked()
+                try:
+                    store.save_unlocked()
+                except Exception:
+                    store.data = prev_data
+                    raise
                 _sync_initial_routing_state_unlocked(store)
         issue_cookie(request, response)
         return {"message": "管理员已创建"}

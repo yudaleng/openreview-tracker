@@ -49,23 +49,35 @@ def settings_file_signature(path):
         return None
 
 
-def has_managed_directory_artifacts(directory) -> bool:
-    """Return True if managed encryption/session artifacts (settings.key / openreview-sessions.enc) exist.
+def inspect_managed_directory_artifacts(directory) -> tuple[bool, bool, bool]:
+    """Inspect managed encryption/session files in `directory`.
 
-    Fails closed (returns True) on non-ENOENT stat OSError (e.g. EIO/EACCES).
+    Returns (has_settings_key, has_session_cache, stat_error):
+    - has_settings_key: True if `settings.key` exists on disk.
+    - has_session_cache: True if `openreview-sessions.enc` exists on disk.
+    - stat_error: True if stat'ing either file raised a non-ENOENT OSError (e.g. EIO/EACCES).
     """
     if not directory:
-        return False
+        return False, False, False
     root = Path(directory)
+    found = []
+    stat_error = False
     for artifact in ("settings.key", "openreview-sessions.enc"):
         try:
             (root / artifact).stat()
-            return True
+            found.append(True)
         except FileNotFoundError:
-            continue
+            found.append(False)
         except OSError:
-            return True
-    return False
+            found.append(False)
+            stat_error = True
+    return found[0], found[1], stat_error
+
+
+def has_managed_directory_artifacts(directory) -> bool:
+    """Return True if managed encryption/session artifacts exist or fail to stat."""
+    has_key, has_sessions, stat_error = inspect_managed_directory_artifacts(directory)
+    return has_key or has_sessions or stat_error
 
 
 @contextmanager

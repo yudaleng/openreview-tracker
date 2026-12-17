@@ -2285,6 +2285,88 @@ def _resolve_managed_channel_ids() -> tuple[list[str], str, Exception | None]:
         return [], "unreadable", exc
 
 
+_PRIOR_MONITORING_ACTIVITY_TABLES = (
+    "snapshots",
+    "paper_sync_meta",
+    "desktop_events",
+    "checks",
+    "check_errors",
+    "score_history",
+    "outbox",
+    "milestone_reminders",
+    "progress_cache",
+)
+
+
+def has_prior_managed_state(directory: str | Path | None, db=None) -> bool:
+    """Return True if `directory` / SQLite records prior configured managed Web/Desktop state.
+
+    Exact 3-condition truth table (fail-closed on stat/SQLite errors):
+    (A) Explicit v0.1.6+ SQLite managed routing/sync state: pending_channel_sync exists, OR
+        channel_routing_state has synced_fingerprint != '' / channel_config_gen > 0 / non-empty
+        enabled_channel_ids, OR outbox has named managed channel rows (channel_id != '').
+    (B) Managed session artifact: openreview-sessions.enc exists on disk.
+    (C) Pre-v0.1.6 managed key + actual prior SQLite monitoring activity: settings.key exists
+        on disk AND SQLite has >= 1 row in snapshots/paper_sync_meta/desktop_events/checks/
+        check_errors/score_history/outbox/milestone_reminders/progress_cache.
+
+    Returns False for brand-new directories, unmanaged CLI upgrades (no settings.key),
+    failed first-save directories (bare settings.key with zero SQLite activity), and
+    unconfigured origin/main /health-only directories (bare settings.key with zero SQLite activity).
+    """
+    from .monitor_accounts import inspect_managed_directory_artifacts
+
+    root = Path(directory) if directory else None
+    has_key, has_sessions, stat_error = inspect_managed_directory_artifacts(root)
+    if stat_error or has_sessions:
+        return True
+
+    def _check_db(conn) -> bool:
+        if has_pending_channel_sync(conn):
+            return True
+        cur_state = read_channel_routing_state(conn)
+        if cur_state is not None and (
+            cur_state["channel_config_gen"] > 0
+            or bool(cur_state.get("synced_fingerprint", ""))
+            or bool(cur_state["enabled_channel_ids"])
+        ):
+            return True
+        try:
+            if conn.execute("SELECT 1 FROM outbox WHERE channel_id != '' LIMIT 1").fetchone() is not None:
+                return True
+        except sqlite3.OperationalError:
+            pass
+        if has_key:
+            for tbl in _PRIOR_MONITORING_ACTIVITY_TABLES:
+                try:
+                    if conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchone() is not None:
+                        return True
+                except sqlite3.OperationalError:
+                    continue
+        return False
+
+    if db is not None:
+        try:
+            return _check_db(db)
+        except sqlite3.Error:
+            return True
+
+    if root is None:
+        return False
+    dbfile = root / "monitor.sqlite3"
+    try:
+        db_exists = dbfile.exists()
+    except OSError:
+        return True
+    if not db_exists:
+        return False
+    try:
+        with closing(connect(str(dbfile))) as conn:
+            return _check_db(conn)
+    except sqlite3.Error:
+        return True
+
+
 def _assert_managed_channel_read_resolvable(
     db,
     channel_read_state: str,
@@ -2312,13 +2394,11 @@ def _assert_managed_channel_read_resolvable(
                 "deferring snapshot/notification commit for retry"
             )
         settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
-        if settings_dir:
-            from .monitor_accounts import has_managed_directory_artifacts
-            if has_managed_directory_artifacts(settings_dir):
-                raise RuntimeError(
-                    "Managed settings.enc temporarily missing while managed directory artifacts exist; "
-                    "deferring snapshot/notification commit for retry"
-                )
+        if settings_dir and has_prior_managed_state(settings_dir, db=db):
+            raise RuntimeError(
+                "Managed settings.enc temporarily missing while prior managed state exists; "
+                "deferring snapshot/notification commit for retry"
+            )
 
 
 def prune_unrouted_outbox(db, *, now: float | None = None) -> int:
