@@ -242,7 +242,7 @@ class DesktopAuthTests(unittest.TestCase):
                 self.assertEqual(ev.status_code, 200)
                 self.assertEqual(
                     ev.json(),
-                    {"events": [], "latest_event_id": 0, "next_cursor": 0, "high_watermark": 0},
+                    {"events": [], "latest_event_id": 0, "next_cursor": 0, "bootstrap_cursor": 0, "high_watermark": 0},
                 )
 
                 # Seed a paper to test /api/toggle cleanly

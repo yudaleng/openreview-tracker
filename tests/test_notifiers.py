@@ -395,7 +395,7 @@ class NotificationChannelsWebApiTests(unittest.TestCase):
         self.assertEqual(r0.status_code, 200)
         self.assertEqual(
             r0.json(),
-            {"events": [], "latest_event_id": 0, "next_cursor": 0, "high_watermark": 0},
+            {"events": [], "latest_event_id": 0, "next_cursor": 0, "bootstrap_cursor": 0, "high_watermark": 0},
         )
 
         # Insert events into monitor.sqlite3

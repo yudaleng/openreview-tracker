@@ -554,6 +554,68 @@ class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
             finally:
                 _force_kill_pid(orphan_pid)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Real Linux hard-link same-inode ambiguity E2E test")
+    def test_r3_p2_1_linux_real_hardlink_ambiguity_defers_then_terminates_after_unlink(self):
+        with tempfile.TemporaryDirectory(prefix="ort_linux_hardlink_") as td:
+            root = Path(td).resolve()
+            data_dir = root / "app-data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            state_db = data_dir / "monitor.sqlite3"
+            state_db.touch()
+
+            exe_path = root / "sidecar" / "openreview-tracker-server"
+            if not _compile_or_build_real_sleeper_binary(exe_path):
+                self.skipTest(f"Unsupported Linux arch for standalone ELF sleeper: {platform.machine()}")
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "MONITOR_SETTINGS_DIR": str(data_dir),
+                "STATE_DB": str(state_db),
+            }
+            orphan_pid = _spawn_real_ppid1_orphan(exe_path, [str(exe_path), "--subcommand", "worker"], env)
+            try:
+                if not _wait_for_ppid_1(orphan_pid, timeout=3.0):
+                    self.skipTest("Linux test container did not reparent double-forked child to PID 1 (run with --init)")
+
+                # Create a SAME-INODE hard link named "<exe_path> (deleted)", then unlink original exe_path!
+                hardlink = Path(f"{exe_path} (deleted)")
+                os.link(exe_path, hardlink)
+                exe_path.unlink()
+                self.assertEqual(os.stat(f"/proc/{orphan_pid}/exe").st_nlink, 1)
+
+                entry = pc._read_linux_proc_entry(orphan_pid)
+                self.assertIsNotNone(entry)
+                self.assertFalse(entry["exe_deleted"])
+                self.assertTrue(entry["ambiguous_exe"])
+
+                # Round 1: hard-link ambiguity MUST defer fail-closed (0 signals, retained in still_alive_pids).
+                res_amb = pc.cleanup_legacy_orphan_workers(
+                    target_data_dir=data_dir,
+                    target_state_db=state_db,
+                    expected_exe=exe_path,
+                    wait_timeout=3.0,
+                    kill_wait_timeout=2.0,
+                )
+                self.assertEqual(res_amb.terminated_pids, [])
+                self.assertIn(orphan_pid, res_amb.still_alive_pids)
+                self.assertTrue(res_amb.should_defer)
+                self.assertTrue(pc.is_process_alive(orphan_pid))
+
+                # Remove hard link -> st_nlink drops to 0 -> now unambiguously unlinked -> cleanly terminated!
+                hardlink.unlink()
+                self.assertEqual(os.stat(f"/proc/{orphan_pid}/exe").st_nlink, 0)
+                res_clean = pc.cleanup_legacy_orphan_workers(
+                    target_data_dir=data_dir,
+                    target_state_db=state_db,
+                    expected_exe=exe_path,
+                    wait_timeout=3.0,
+                    kill_wait_timeout=2.0,
+                )
+                self.assertIn(orphan_pid, res_clean.terminated_pids)
+                self.assertFalse(pc.is_process_alive(orphan_pid))
+            finally:
+                _force_kill_pid(orphan_pid)
+
     @unittest.skipUnless(sys.platform == "darwin", "Real macOS libproc (st_dev, st_ino) mismatch E2E test")
     def test_macos_real_open_fd_rejects_different_inode_at_same_path(self):
         with tempfile.TemporaryDirectory(prefix="ort_macos_ino_") as td:
@@ -1578,6 +1640,253 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_r3_p1_1_empty_outbox_deliver_and_observe_reconcile_and_defer_on_unreadable(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(td)
+            with TestClient(app, raise_server_exceptions=False) as client:
+                self.assertEqual(
+                    client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                    200,
+                )
+                db_file = Path(td) / "monitor.sqlite3"
+                # Seed baseline snapshot for P1 with empty outbox.
+                con = w.connect(str(db_file))
+                try:
+                    w.observe(con, "P1", {"P1": {"id": "P1", "content": {"title": {"value": "Paper 1"}}}})
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                finally:
+                    con.close()
+
+                # Inject Tx2 commit failure on 0 -> 1 first Slack channel creation (outbox is EMPTY!).
+                orig_connect = mw.connect_state_db
+                commit_calls = {"count": 0}
+
+                class _FailTx2:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def commit(self):
+                        commit_calls["count"] += 1
+                        if commit_calls["count"] >= 2:
+                            raise sqlite3.OperationalError("tx2 commit fail")
+                        return self._inner.commit()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                with patch.object(mw, "connect_state_db", side_effect=lambda p: _FailTx2(orig_connect(p))):
+                    r = client.post(
+                        "/api/notifications/channels",
+                        json={
+                            "type": "slack",
+                            "name": "First Slack",
+                            "enabled": True,
+                            "config": {"webhook_url": "https://hooks.slack.com/services/T1/B1/R3P11"},
+                        },
+                        headers=CSRF,
+                    )
+                self.assertEqual(r.status_code, 500)
+
+                con = w.connect(str(db_file))
+                try:
+                    self.assertTrue(w.has_pending_channel_sync(con))
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+                    # Part A: deliver() on EMPTY outbox MUST still reconcile pending_channel_sync!
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td, "FEISHU_WEBHOOK_URL": ""}, clear=False):
+                        w.deliver(con, now=time.time() + 1000)
+                    self.assertFalse(w.has_pending_channel_sync(con))
+                    st = w.read_channel_routing_state(con)
+                    self.assertEqual(len(st["enabled_channel_ids"]), 1)
+
+                    # Now observe() enqueues cleanly to the recovered Slack channel!
+                    snap_v2 = {
+                        "P1": {"id": "P1", "content": {"title": {"value": "Paper 1"}}},
+                        "R1": {"id": "R1", "content": {"rating": {"value": "8: Accept"}}, "invitations": ["V/-/Official_Review"]},
+                    }
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td, "FEISHU_WEBHOOK_URL": ""}, clear=False):
+                        res = w.observe(con, "P1", snap_v2)
+                    self.assertTrue(res["notified"])
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+
+                    # Part B: Unresolved pending_channel_sync + temporarily unreadable settings.enc during observe()
+                    #         MUST NOT advance snapshot & drop notification; once readable, retry reconciles & enqueues!
+                    with con:
+                        con.execute("DELETE FROM outbox")
+                    w.mark_pending_channel_sync(
+                        con,
+                        target_fingerprint=w.settings_routing_fingerprint(app.state.store.data["config"]),
+                        old_enabled_ids=[],
+                        new_enabled_ids=st["enabled_channel_ids"],
+                        new_channel_hashes=st["channel_hashes"],
+                        removed_ids=[],
+                    )
+                    snap_v3 = {
+                        "P1": {"id": "P1", "content": {"title": {"value": "Paper 1"}}},
+                        "R1": {"id": "R1", "content": {"rating": {"value": "9: Strong Accept"}}, "invitations": ["V/-/Official_Review"]},
+                    }
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td, "FEISHU_WEBHOOK_URL": ""}, clear=False), patch(
+                        "app.monitor_accounts.read_settings_payload", side_effect=OSError("transient read error")
+                    ):
+                        with self.assertRaises(RuntimeError):
+                            w.observe(con, "P1", snap_v3)
+                    # Prior snapshot (v2) MUST remain intact and pending_channel_sync preserved!
+                    self.assertTrue(w.has_pending_channel_sync(con))
+                    self.assertEqual(w.load_snapshot(con, "P1")["R1"]["content"]["rating"]["value"], "8: Accept")
+
+                    # Once settings.enc is readable again, observe() auto-reconciles, updates snapshot, and enqueues!
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td, "FEISHU_WEBHOOK_URL": ""}, clear=False):
+                        res_ok = w.observe(con, "P1", snap_v3)
+                    self.assertTrue(res_ok["notified"])
+                    self.assertFalse(w.has_pending_channel_sync(con))
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+                finally:
+                    con.close()
+
+    def test_r3_p1_2_unreadable_settings_keeps_pending_sync_and_blocks_startup_env_feishu_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(td)
+            with TestClient(app, raise_server_exceptions=False) as client:
+                self.assertEqual(
+                    client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                    200,
+                )
+                old_url = "https://open.feishu.cn/open-apis/bot/v2/hook/old-r3p12"
+                new_url = "https://open.feishu.cn/open-apis/bot/v2/hook/new-r3p12"
+                r1 = client.post(
+                    "/api/notifications/channels",
+                    json={"type": "feishu", "name": "Feishu", "enabled": True, "config": {"webhook": old_url, "secret": ""}},
+                    headers=CSRF,
+                )
+                self.assertEqual(r1.status_code, 200)
+                ch_id = r1.json()["channel"]["id"]
+                db_file = Path(td) / "monitor.sqlite3"
+
+                # Enqueue a message while old URL is active.
+                con = w.connect(str(db_file))
+                try:
+                    w.enqueue_messages(con, ["msg-r3p12"], channel_ids=[ch_id], record_desktop=False)
+                finally:
+                    con.close()
+
+                # PUT new Feishu URL -> inject Tx2 db.commit() failure so disk has NEW URL while SQLite has OLD hash + pending!
+                orig_connect = mw.connect_state_db
+                commit_calls = {"count": 0}
+
+                class _FailTx2:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def commit(self):
+                        commit_calls["count"] += 1
+                        if commit_calls["count"] >= 2:
+                            raise sqlite3.OperationalError("tx2 commit fail")
+                        return self._inner.commit()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                with patch.object(mw, "connect_state_db", side_effect=lambda p: _FailTx2(orig_connect(p))):
+                    r_put = client.put(
+                        f"/api/notifications/channels/{ch_id}",
+                        json={"enabled": True, "config": {"webhook": new_url, "secret": ""}},
+                        headers=CSRF,
+                    )
+                self.assertEqual(r_put.status_code, 500)
+
+                con = w.connect(str(db_file))
+                try:
+                    sent_urls = []
+                    # Inject OSError in read_settings_payload WITH startup FEISHU_WEBHOOK_URL=old_url in env:
+                    # pending_channel_sync MUST NOT be cleared and 0 messages may be sent to old_url!
+                    with patch.dict(
+                        os.environ,
+                        {"MONITOR_SETTINGS_DIR": td, "FEISHU_WEBHOOK_URL": old_url},
+                        clear=False,
+                    ), patch(
+                        "app.monitor_accounts.read_settings_payload", side_effect=OSError("EIO settings unreadable")
+                    ), patch(
+                        "app.notifiers.send_channel",
+                        side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook"), body)),
+                    ), patch.object(w, "send_feishu", side_effect=lambda body: sent_urls.append(("env_feishu", body))), patch.object(w.stop, "wait"):
+                        w.deliver(con, now=time.time() + 1000)
+                        w.deliver(con, now=time.time() + 1005)
+                    self.assertTrue(w.has_pending_channel_sync(con), "Unreadable settings MUST preserve pending_channel_sync!")
+                    self.assertEqual(sent_urls, [], "Unreadable managed settings MUST NEVER fall back to old env Feishu URL!")
+
+                    # Once settings.enc is readable again, deliver() rolls forward Tx2 and delivers to NEW URL!
+                    with patch.dict(
+                        os.environ,
+                        {"MONITOR_SETTINGS_DIR": td, "FEISHU_WEBHOOK_URL": old_url},
+                        clear=False,
+                    ), patch(
+                        "app.notifiers.send_channel",
+                        side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook"), body)),
+                    ), patch.object(w.stop, "wait"):
+                        w.deliver(con, now=time.time() + 1010)
+                    self.assertFalse(w.has_pending_channel_sync(con))
+                    self.assertEqual(sent_urls, [(new_url, "msg-r3p12")])
+                finally:
+                    con.close()
+
+    def test_r3_p2_2_deliver_never_deletes_unrelated_reused_rowid_or_falsely_marks_reminder_sent(self):
+        for case_name, expires_ts in (("expired_old_reminder", 100.0), ("unexpired_old_reminder", 9999999999.0)):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                db_file = Path(td) / "monitor.sqlite3"
+                # Create legacy non-AUTOINCREMENT outbox table so SQLite reuses ROWID=1!
+                raw = sqlite3.connect(str(db_file))
+                try:
+                    raw.executescript(
+                        """
+                        CREATE TABLE outbox (
+                            id INTEGER PRIMARY KEY,
+                            body TEXT NOT NULL,
+                            attempts INTEGER NOT NULL DEFAULT 0,
+                            next_try REAL NOT NULL DEFAULT 0,
+                            channel_id TEXT NOT NULL DEFAULT '',
+                            reminder_id TEXT,
+                            msg_id TEXT NOT NULL DEFAULT '',
+                            lease_token TEXT NOT NULL DEFAULT ''
+                        );
+                        CREATE TABLE milestone_reminders (
+                            id TEXT PRIMARY KEY,
+                            paper TEXT NOT NULL,
+                            due REAL NOT NULL,
+                            expires REAL NOT NULL,
+                            status TEXT NOT NULL,
+                            outbox_id INTEGER,
+                            updated_at REAL NOT NULL
+                        );
+                        """
+                    )
+                    # Old reminder referenced outbox_id=1; row 1 was already consumed/deleted and reused by a normal alert!
+                    raw.execute(
+                        "INSERT INTO milestone_reminders VALUES ('rem-reused', 'P1', 50.0, ?, 'queued', 1, 50.0)",
+                        (expires_ts,),
+                    )
+                    raw.execute(
+                        "INSERT INTO outbox(id, body, channel_id, reminder_id, msg_id, lease_token) "
+                        "VALUES (1, 'normal-paper-update', '', NULL, 'msg-normal-1', '')"
+                    )
+                    raw.commit()
+                finally:
+                    raw.close()
+
+                con = w.connect(str(db_file))
+                try:
+                    delivered = []
+                    with patch.object(w.stop, "wait"):
+                        w.deliver(con, delivered.append, now=500.0)
+                    # Normal notification reusing id=1 MUST be delivered intact, NOT deleted by expired old reminder,
+                    # and MUST NOT falsely mark unexpired old reminder as 'sent'!
+                    self.assertEqual(delivered, ["normal-paper-update"])
+                    self.assertEqual(
+                        con.execute("SELECT status FROM milestone_reminders WHERE id='rem-reused'").fetchone()[0],
+                        "queued",
+                    )
+                finally:
+                    con.close()
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -1781,6 +2090,45 @@ class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
             finally:
                 con_r.close()
                 con_w.close()
+
+    def test_r3_p1_3_bootstrap_cursor_respects_min_paused_id_barrier_and_normal_bootstrap(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "monitor.sqlite3")
+            con = w.connect(db_path)
+            try:
+                with con:
+                    con.execute("INSERT INTO paper_sync_meta(paper, active, lifecycle_id) VALUES ('P_PAUSED', 1, 1)")
+                    con.execute("INSERT INTO paper_sync_meta(paper, active, lifecycle_id) VALUES ('P_OTHER', 1, 1)")
+                id1 = n.record_desktop_event(
+                    con, paper_id="P_PAUSED", kind="milestone_reminder", title="R1", body="b1", lifecycle_id=1, commit=True
+                )
+                id2 = n.record_desktop_event(
+                    con, paper_id="P_OTHER", kind="discussion", title="E2", body="b2", lifecycle_id=1, commit=True
+                )
+                # Pause P_PAUSED under Tx1 -> bootstrap_cursor MUST stop at 0 (id1 - 1), NOT high_watermark=id2!
+                w.mark_pending_paper_delete(con, "P_PAUSED", purge_snapshot=True)
+                boot = n.fetch_desktop_events(con, since_id=0, limit=1)
+                self.assertEqual(boot["events"], [])
+                self.assertEqual(boot["next_cursor"], 0)
+                self.assertEqual(boot["bootstrap_cursor"], id1 - 1)
+                self.assertEqual(boot["high_watermark"], id2)
+
+                # After Tx1 rollback, polling from bootstrap_cursor delivers BOTH id1 and id2!
+                w.clear_pending_paper_delete(con, "P_PAUSED")
+                after_rb = n.fetch_desktop_events(con, since_id=boot["bootstrap_cursor"], limit=20)
+                self.assertEqual([e["id"] for e in after_rb["events"]], [id1, id2])
+
+                # Control: with 0 paused deletes and 5 historical events, bootstrap_cursor == 5 even when limit=1!
+                for i in range(3):
+                    n.record_desktop_event(
+                        con, paper_id="P_OTHER", kind="discussion", title=f"H{i}", body="b", lifecycle_id=1, commit=True
+                    )
+                normal_boot = n.fetch_desktop_events(con, since_id=0, limit=1)
+                self.assertEqual(normal_boot["next_cursor"], id1)
+                self.assertEqual(normal_boot["bootstrap_cursor"], 5)
+                self.assertEqual(normal_boot["high_watermark"], 5)
+            finally:
+                con.close()
 
 
 class SemanticHashMigrationAndTruncatedFetchTests(unittest.TestCase):
