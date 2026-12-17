@@ -6,6 +6,7 @@ import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -281,6 +282,19 @@ def _get_win32_kernel32():
         ctypes.POINTER(ctypes.c_size_t),
     ]
     kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.GetLongPathNameW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    kernel32.GetLongPathNameW.restype = wintypes.DWORD
     return kernel32, FILETIME, wintypes
 
 
@@ -593,6 +607,68 @@ def is_parent_alive(expected_ppid: int | None, *, expected_start_time: str | Non
     return is_process_alive(expected_ppid, expected_start_time=expected_start_time)
 
 
+def _expand_windows_long_path(path_text: str) -> str:
+    """Resolve Windows 8.3 short paths (e.g. PROGRA~1) to canonical long paths when available."""
+    if not sys.platform.startswith("win") or "~" not in path_text:
+        return path_text
+    try:
+        kernel32, _ft, _wt = _get_win32_kernel32()
+        buf = ctypes.create_unicode_buffer(4096)
+        n = kernel32.GetLongPathNameW(path_text, buf, len(buf))
+        if 0 < n < len(buf):
+            return buf.value
+    except Exception:
+        pass
+    return path_text
+
+
+def _read_windows_process_image_path(pid: int) -> str | None:
+    """Fallback to QueryFullProcessImageNameW when Win32_Process.ExecutablePath is empty."""
+    if not sys.platform.startswith("win") or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    try:
+        kernel32, _ft, wintypes = _get_win32_kernel32()
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(4096)
+            size = wintypes.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)) and size.value > 0:
+                return buf.value.strip() or None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+    return None
+
+
+def _strip_linux_deleted_suffix(raw: str, *, platform_name: str | None = None) -> str:
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("linux") and raw.endswith(" (deleted)"):
+        return raw[: -len(" (deleted)")]
+    return raw
+
+
+_MACOS_TAURI_STAGED_SIDECAR_RE = re.compile(
+    r"^/(?:private/)?(?:var/folders/[^/]+/[^/]+/T|tmp)(?:/[^/]+)*/"
+    r"tauri_updated_app[^/]+/Contents/Resources/sidecar/openreview-tracker-server$"
+)
+_MACOS_APP_TRANSLOCATION_SIDECAR_RE = re.compile(
+    r"^/(?:private/)?var/folders/[^/]+/[^/]+/[^/]+/AppTranslocation/[^/]+/d/"
+    r"[^/]+\.app/Contents/Resources/sidecar/openreview-tracker-server$"
+)
+
+
+def _is_macos_relocated_bundle_sidecar_exe(norm_path: str) -> bool:
+    """Match strict macOS Tauri in-place update staging or Gatekeeper AppTranslocation sidecar paths."""
+    return bool(
+        _MACOS_TAURI_STAGED_SIDECAR_RE.fullmatch(norm_path)
+        or _MACOS_APP_TRANSLOCATION_SIDECAR_RE.fullmatch(norm_path)
+    )
+
+
 def _normalize_compare_path(raw: str | Path | None, *, platform_name: str | None = None) -> str:
     if not raw:
         return ""
@@ -601,7 +677,17 @@ def _normalize_compare_path(raw: str | Path | None, *, platform_name: str | None
         return ""
     plat = (platform_name or sys.platform).lower()
     if plat.startswith("win"):
-        return text.replace("/", "\\").rstrip("\\").lower()
+        text = text.replace("/", "\\")
+        low = text.lower()
+        if low.startswith("\\\\?\\unc\\"):
+            text = "\\\\" + text[8:]
+        elif low.startswith("\\\\?\\"):
+            text = text[4:]
+        text = ntpath.normpath(text)
+        text = _expand_windows_long_path(text)
+        text = ntpath.normpath(text)
+        return text.rstrip("\\").lower()
+    text = _strip_linux_deleted_suffix(text, platform_name=plat)
     try:
         return str(Path(text).expanduser().resolve())
     except OSError:
@@ -631,6 +717,7 @@ def is_exact_sidecar_worker_argv(
     argv: list[str] | tuple[str, ...] | None,
     *,
     exe_path: str | None = None,
+    exec_path: str | None = None,
     expected_exe: str | Path | None = None,
     platform_name: str | None = None,
 ) -> bool:
@@ -656,16 +743,24 @@ def is_exact_sidecar_worker_argv(
         else:
             return False
 
-    real_exe = str(exe_path or "").strip()
+    plat = (platform_name or sys.platform).lower()
+    real_exe = _strip_linux_deleted_suffix(str(exe_path or "").strip(), platform_name=plat)
     if not real_exe:
         return False
     basename = real_exe.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
     if basename not in {"openreview-tracker-server", "openreview-tracker-server.exe"}:
         return False
     if expected_exe:
-        if _normalize_compare_path(real_exe, platform_name=platform_name) != _normalize_compare_path(
-            expected_exe, platform_name=platform_name
-        ):
+        norm_real = _normalize_compare_path(real_exe, platform_name=plat)
+        norm_expected = _normalize_compare_path(expected_exe, platform_name=plat)
+        if norm_real != norm_expected:
+            if plat == "darwin":
+                norm_exec = _normalize_compare_path(exec_path, platform_name=plat) if exec_path else ""
+                if norm_exec and norm_exec == norm_expected:
+                    return True
+                expected_base = norm_expected.rsplit("/", 1)[-1].lower()
+                if expected_base == "openreview-tracker-server" and _is_macos_relocated_bundle_sidecar_exe(norm_real):
+                    return True
             return False
     return True
 
@@ -927,6 +1022,7 @@ def find_legacy_orphan_worker_entries(
         if not is_exact_sidecar_worker_argv(
             entry.get("argv"),
             exe_path=entry.get("exe_path"),
+            exec_path=entry.get("exec_path"),
             expected_exe=expected_exe,
             platform_name=plat,
         ):
@@ -1045,7 +1141,7 @@ def _read_linux_proc_entry(pid: int) -> dict | None:
         start_time = fields[19]
         if ppid != 1:
             return None
-        exe_path = os.readlink(f"/proc/{pid}/exe")
+        exe_path = _strip_linux_deleted_suffix(os.readlink(f"/proc/{pid}/exe"), platform_name="linux")
         raw_cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
         argv = [p.decode("utf-8", errors="ignore") for p in raw_cmdline.split(b"\x00") if p]
         raw_env = Path(f"/proc/{pid}/environ").read_bytes()
@@ -1068,15 +1164,46 @@ def _read_linux_proc_entry(pid: int) -> dict | None:
         return None
 
 
-def _read_macos_proc_details(pid: int) -> tuple[str | None, list[str] | None, dict[str, str] | None]:
-    """Read real exe path, structured argv, and env via macOS libproc + KERN_PROCARGS2 sysctl."""
+def _parse_macos_procargs2(raw: bytes) -> tuple[str | None, list[str] | None, dict[str, str] | None]:
+    """Parse macOS KERN_PROCARGS2 buffer into (kernel exec_path, argv, filtered env)."""
+    if not raw or len(raw) < 8:
+        return None, None, None
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    if argc <= 0 or argc > 1024:
+        return None, None, None
+    idx = raw.find(b"\x00", 4)
+    if idx < 0:
+        return None, None, None
+    exec_path = raw[4:idx].decode("utf-8", errors="replace").strip() or None
+    while idx < len(raw) and raw[idx] == 0:
+        idx += 1
+    parts = raw[idx:].split(b"\x00")
+    if len(parts) < argc:
+        return exec_path, None, None
+    argv = [p.decode("utf-8", errors="replace") for p in parts[:argc]]
+    env: dict[str, str] = {}
+    for p in parts[argc:]:
+        if not p:
+            break
+        if b"=" in p:
+            k, v = p.split(b"=", 1)
+            key = k.decode("utf-8", errors="ignore")
+            if key in {"MONITOR_SETTINGS_DIR", "STATE_DB"}:
+                env[key] = v.decode("utf-8", errors="ignore")
+    return exec_path, argv, env
+
+
+def _read_macos_proc_details_full(
+    pid: int,
+) -> tuple[str | None, str | None, list[str] | None, dict[str, str] | None]:
+    """Read (proc_pidpath, KERN_PROCARGS2 exec_path, argv, env) via macOS libproc + sysctl."""
     try:
         libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
         libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
         libc.proc_pidpath.restype = ctypes.c_int
         path_buf = ctypes.create_string_buffer(4096)
         n = libc.proc_pidpath(int(pid), path_buf, len(path_buf))
-        exe_path = path_buf.value.decode("utf-8", errors="replace") if n > 0 else None
+        pidpath = path_buf.value.decode("utf-8", errors="replace").strip() if n > 0 else None
 
         libc.sysctl.argtypes = [
             ctypes.POINTER(ctypes.c_int),
@@ -1090,39 +1217,24 @@ def _read_macos_proc_details(pid: int) -> tuple[str | None, list[str] | None, di
         mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN=1, KERN_PROCARGS2=49
         size = ctypes.c_size_t(0)
         if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 8:
-            return exe_path, None, None
+            return pidpath, None, None, None
         buf = ctypes.create_string_buffer(size.value)
         if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 8:
-            return exe_path, None, None
-        raw = buf.raw[:size.value]
-        argc = int.from_bytes(raw[:4], sys.byteorder)
-        if argc <= 0 or argc > 1024:
-            return exe_path, None, None
-        idx = raw.find(b"\x00", 4)
-        if idx < 0:
-            return exe_path, None, None
-        while idx < len(raw) and raw[idx] == 0:
-            idx += 1
-        parts = raw[idx:].split(b"\x00")
-        if len(parts) < argc:
-            return exe_path, None, None
-        argv = [p.decode("utf-8", errors="replace") for p in parts[:argc]]
-        env: dict[str, str] = {}
-        for p in parts[argc:]:
-            if not p:
-                break
-            if b"=" in p:
-                k, v = p.split(b"=", 1)
-                key = k.decode("utf-8", errors="ignore")
-                if key in {"MONITOR_SETTINGS_DIR", "STATE_DB"}:
-                    env[key] = v.decode("utf-8", errors="ignore")
-        return exe_path, argv, env
+            return pidpath, None, None, None
+        kernel_exec_path, argv, env = _parse_macos_procargs2(buf.raw[:size.value])
+        return pidpath, kernel_exec_path, argv, env
     except Exception:
-        return None, None, None
+        return None, None, None, None
+
+
+def _read_macos_proc_details(pid: int) -> tuple[str | None, list[str] | None, dict[str, str] | None]:
+    """Read real exe path (falling back to immutable KERN_PROCARGS2 exec_path if unlinked), argv, and env."""
+    pidpath, kernel_exec_path, argv, env = _read_macos_proc_details_full(pid)
+    return (pidpath or kernel_exec_path), argv, env
 
 
 def _read_macos_proc_entry(pid: int) -> dict | None:
-    """Read full macOS orphan candidate metadata (ppid, microsecond start_time, exe_path, argv, env)."""
+    """Read full macOS orphan candidate metadata (ppid, microsecond start_time, exe_path, exec_path, argv, env)."""
     bsd = _read_macos_proc_bsdinfo(pid)
     if bsd is not None:
         ppid, start_time = bsd
@@ -1145,7 +1257,8 @@ def _read_macos_proc_entry(pid: int) -> dict | None:
             return None
     if ppid != 1 or not start_time:
         return None
-    exe_path, argv, env = _read_macos_proc_details(pid)
+    pidpath, kernel_exec_path, argv, env = _read_macos_proc_details_full(pid)
+    exe_path = pidpath or kernel_exec_path
     if not exe_path or not argv or env is None:
         return None
     return {
@@ -1153,6 +1266,7 @@ def _read_macos_proc_entry(pid: int) -> dict | None:
         "ppid": ppid,
         "start_time": start_time,
         "exe_path": exe_path,
+        "exec_path": kernel_exec_path,
         "argv": argv,
         "env": env,
     }
@@ -1381,7 +1495,14 @@ def _list_windows_process_entries() -> ProcessScanList:
             return ProcessScanList([], scan_ok=False, error="cim_stderr")
         if not (proc.stdout or "").strip():
             return ProcessScanList([], scan_ok=False, error="cim_empty_stdout")
-        return _parse_windows_cim_processes(proc.stdout, require_envelope=True)
+        parsed = _parse_windows_cim_processes(proc.stdout, require_envelope=True)
+        if parsed.scan_ok and sys.platform.startswith("win"):
+            for entry in parsed:
+                if not entry.get("exe_path") and len(entry.get("argv") or ()) >= 2:
+                    fallback_exe = _read_windows_process_image_path(entry["pid"])
+                    if fallback_exe:
+                        entry["exe_path"] = fallback_exe
+        return parsed
     except subprocess.TimeoutExpired:
         return ProcessScanList([], scan_ok=False, error="cim_timeout")
     except Exception as exc:
