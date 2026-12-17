@@ -568,13 +568,16 @@ def sync_channel_routing_state_from_store(store: Store) -> str:
                         ):
                             db.commit()
                             return "deferred_unreadable"
-                        sync_channel_routing_state_in_tx(
-                            db,
-                            enabled_channel_ids=[],
-                            channel_hashes={},
-                            synced_fingerprint="",
-                            settings_dir_managed=True,
-                            old_enabled_ids=[],
+                        # Brand-new unconfigured directory (no settings.enc yet): record an unconfigured
+                        # managed placeholder with channel_config_gen=0 and synced_fingerprint='' so
+                        # first-run /api/setup and desktop auto-init can distinguish it from a previously
+                        # configured directory whose settings.enc is temporarily missing!
+                        db.execute(
+                            """INSERT OR IGNORE INTO channel_routing_state(
+                                   id, channel_config_gen, enabled_channel_ids_json, settings_dir_managed,
+                                   updated_at, channel_hashes_json, synced_fingerprint
+                               ) VALUES (1, 0, '[]', 1, ?, '{}', '')""",
+                            (time.time(),),
                         )
                         db.commit()
                         return "synced"
@@ -1147,21 +1150,152 @@ def _valid_desktop_token(candidate: str | None) -> bool:
     return hmac.compare_digest(candidate.strip(), expected)
 
 
+def _sqlite_has_prior_managed_state(directory: Path) -> bool:
+    """Return True if monitor.sqlite3 already contains prior verified managed routing or paper state.
+
+    Preserves legacy CLI-to-Web migration (unmanaged channel_id='' outbox rows with an unconfigured
+    gen=0 / synced_fingerprint='' placeholder) while blocking accidental blank re-initialization when
+    a previously configured settings.enc is temporarily missing.
+    """
+    dbfile = Path(directory) / "monitor.sqlite3"
+    if not dbfile.exists():
+        return False
+    try:
+        with closing(connect_state_db(str(dbfile))) as db:
+            if has_pending_channel_sync(db):
+                return True
+            cur_state = read_channel_routing_state(db)
+            if cur_state is not None and (
+                cur_state["channel_config_gen"] > 0
+                or bool(cur_state.get("synced_fingerprint", ""))
+                or bool(cur_state["enabled_channel_ids"])
+            ):
+                return True
+            try:
+                if db.execute("SELECT 1 FROM outbox WHERE channel_id != '' LIMIT 1").fetchone() is not None:
+                    return True
+            except sqlite3.OperationalError:
+                pass
+            for tbl in ("snapshots", "paper_sync_meta"):
+                try:
+                    if db.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchone() is not None:
+                        return True
+                except sqlite3.OperationalError:
+                    continue
+    except sqlite3.Error:
+        return True
+    return False
+
+
+def _strict_verify_settings_unlocked(store: Store) -> tuple[dict | None, tuple | None]:
+    """Strictly read and verify settings.enc while caller holds settings_file_lock.
+
+    - Valid readable settings.enc -> updates store.data / store._disk_sig and returns (data, sig).
+    - Genuinely absent settings.enc (ENOENT) with NO prior SQLite managed state -> returns (None, None).
+    - ANY read/decrypt/JSON/non-dict error (incl. EIO/EACCES) OR temporarily missing settings.enc
+      when SQLite already has prior managed state -> raises HTTPException(503) fail-closed!
+    """
+    try:
+        disk_data, disk_sig = read_settings_payload(
+            store.directory, cipher=store.cipher, locked=False, strict=True
+        )
+    except Exception as exc:
+        raise HTTPException(
+            503,
+            "Settings file is temporarily unreadable; please retry shortly.",
+        ) from exc
+
+    if disk_sig is not None:
+        if not isinstance(disk_data, dict):
+            raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
+        raw_cfg = disk_data.get("config")
+        if raw_cfg is not None and not isinstance(raw_cfg, dict):
+            raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
+        if store._disk_sig != disk_sig:
+            store.data = disk_data
+            store._disk_sig = disk_sig
+            store._snapshot_worker_fields()
+        return store.data, disk_sig
+
+    # Verify ENOENT directly so stat errors (EIO/EACCES) or race conditions never masquerade as absent.
+    try:
+        os.stat(store.path)
+        raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise HTTPException(
+            503,
+            "Settings file is temporarily unreadable; please retry shortly.",
+        ) from exc
+
+    if _sqlite_has_prior_managed_state(store.directory):
+        raise HTTPException(
+            503,
+            "Settings file is temporarily missing while existing data is present; please retry shortly.",
+        )
+    return None, None
+
+
+def _sync_initial_routing_state_unlocked(store: Store) -> None:
+    """Sync SQLite channel_routing_state under Level 2 -> Level 3 after writing initial settings.enc."""
+    dbfile = store.directory / "monitor.sqlite3"
+    cfg = store.data.get("config", {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    enabled_ids = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
+    channel_hashes = compute_channel_hashes(cfg)
+    current_fp = settings_routing_fingerprint(cfg)
+    with outbox_dispatch_lock(dbfile):
+        with closing(connect_state_db(str(dbfile))) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                sync_channel_routing_state_in_tx(
+                    db,
+                    enabled_channel_ids=enabled_ids,
+                    channel_hashes=channel_hashes,
+                    synced_fingerprint=current_fp,
+                    settings_dir_managed=True,
+                    old_enabled_ids=None,
+                )
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+
 def ensure_desktop_initialized(store: Store) -> bool:
-    """Ensure minimal store state exists in passwordless local desktop mode."""
-    changed = False
-    if "admin" not in store.data:
-        store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
-        changed = True
-    if "config" not in store.data or not isinstance(store.data.get("config"), dict):
-        store.data["config"] = {}
-        changed = True
-    if "enabled" not in store.data:
-        store.data["enabled"] = False
-        changed = True
-    if changed:
-        store.save()
-    return changed
+    """Ensure minimal store state exists in passwordless local desktop mode.
+
+    Fail-closed: strictly verifies settings.enc under exclusive settings.lock BEFORE
+    writing initial defaults so transient EIO/unreadable/temporarily-missing settings.enc
+    NEVER overwrites an existing user's settings.enc with a blank desktop configuration!
+    """
+    with settings_file_lock(store.directory, exclusive=True):
+        _disk_data, disk_sig = _strict_verify_settings_unlocked(store)
+        changed = False
+        if disk_sig is None:
+            store.data = {
+                "admin": {"mode": "desktop", "initialized_at": time.time()},
+                "config": {},
+                "enabled": False,
+            }
+            changed = True
+        else:
+            if "admin" not in store.data:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                changed = True
+            if "config" not in store.data or not isinstance(store.data.get("config"), dict):
+                store.data["config"] = {}
+                changed = True
+            if "enabled" not in store.data:
+                store.data["enabled"] = False
+                changed = True
+        if changed:
+            store.save_unlocked()
+            _sync_initial_routing_state_unlocked(store)
+        return changed
 
 
 def should_set_secure_cookie(request: Request) -> bool:
@@ -1368,6 +1502,8 @@ def create_app(directory=None, static_dir=None):
                 return
             raise HTTPException(401, "桌面令牌无效")
         with store.lock:
+            with settings_file_lock(store.directory, exclusive=False):
+                _strict_verify_settings_unlocked(store)
             has_admin = "admin" in store.data
         cookie = request.cookies.get("monitor_session", "")
         try:
@@ -1441,7 +1577,9 @@ def create_app(directory=None, static_dir=None):
         try:
             require_admin(request)
             authenticated = True
-        except HTTPException:
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                raise
             authenticated = False
         return {
             "initialized": "admin" in app.state.store.data,
@@ -1467,12 +1605,15 @@ def create_app(directory=None, static_dir=None):
     def setup(data: PasswordInput, request: Request, response: Response):
         store = app.state.store
         with store.lock:
-            if "admin" in store.data:
-                raise HTTPException(409, "管理员密码已设置，请登录")
-            salt = secrets.token_hex(16)
-            store.data["admin"] = {"salt": salt, "hash": hashlib.pbkdf2_hmac(
-                "sha256", data.password.encode(), salt.encode(), 600000).hex()}
-            store.save()
+            with settings_file_lock(store.directory, exclusive=True):
+                _strict_verify_settings_unlocked(store)
+                if "admin" in store.data:
+                    raise HTTPException(409, "管理员密码已设置，请登录")
+                salt = secrets.token_hex(16)
+                store.data["admin"] = {"salt": salt, "hash": hashlib.pbkdf2_hmac(
+                    "sha256", data.password.encode(), salt.encode(), 600000).hex()}
+                store.save_unlocked()
+                _sync_initial_routing_state_unlocked(store)
         issue_cookie(request, response)
         return {"message": "管理员已创建"}
 
@@ -1484,6 +1625,8 @@ def create_app(directory=None, static_dir=None):
             if not _record_login_attempt(app.state.attempts, ip, now):
                 raise HTTPException(429, "登录尝试过多，请 5 分钟后重试")
         with app.state.store.lock:
+            with settings_file_lock(app.state.store.directory, exclusive=False):
+                _strict_verify_settings_unlocked(app.state.store)
             admin = app.state.store.data.get("admin")
         if (
             not isinstance(admin, dict)
