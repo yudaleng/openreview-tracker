@@ -114,6 +114,9 @@ struct DesktopEventsResponse {
     #[serde(default)]
     next_cursor: Option<i64>,
     #[serde(default)]
+    bootstrap_cursor: Option<i64>,
+    #[allow(dead_code)]
+    #[serde(default)]
     high_watermark: Option<i64>,
 }
 
@@ -122,8 +125,11 @@ impl DesktopEventsResponse {
         self.next_cursor.unwrap_or(self.latest_event_id)
     }
 
-    fn bootstrap_watermark(&self) -> i64 {
-        self.high_watermark.unwrap_or(self.latest_event_id)
+    fn bootstrap_cursor_value(&self) -> i64 {
+        // Respect the server's paused Tx1 barrier on initial startup bootstrap;
+        // NEVER jump directly to raw high_watermark when bootstrap_cursor is absent.
+        self.bootstrap_cursor
+            .unwrap_or_else(|| self.confirmable_cursor())
     }
 }
 
@@ -1696,7 +1702,7 @@ fn claim_desktop_events_from_payload(
     }
     if was_initial_sync || guard.last_event_id.is_none() {
         let current = guard.last_event_id.unwrap_or(0);
-        guard.last_event_id = Some(current.max(payload.bootstrap_watermark()));
+        guard.last_event_id = Some(current.max(payload.bootstrap_cursor_value()));
         return (Vec::new(), None);
     }
 
@@ -3496,6 +3502,7 @@ mod tests {
                 }],
                 latest_event_id: 42,
                 next_cursor: Some(42),
+                bootstrap_cursor: Some(42),
                 high_watermark: Some(42),
             };
 
@@ -3549,6 +3556,7 @@ mod tests {
                 }],
                 latest_event_id: 40,
                 next_cursor: Some(40),
+                bootstrap_cursor: Some(40),
                 high_watermark: Some(40),
             };
             let (ev_old, snap_old) =
@@ -3570,6 +3578,7 @@ mod tests {
                 }],
                 latest_event_id: 43,
                 next_cursor: Some(43),
+                bootstrap_cursor: Some(43),
                 high_watermark: Some(43),
             };
             let (ev_gen, snap_gen) =
@@ -3649,6 +3658,7 @@ mod tests {
             }],
             latest_event_id: 11,
             next_cursor: Some(11),
+            bootstrap_cursor: Some(11),
             high_watermark: Some(11),
         };
         let (claimed_late, ev_snap_late) =
@@ -3672,7 +3682,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_events_pagination_advances_to_next_cursor_and_bootstrap_uses_high_watermark() {
+    fn desktop_events_pagination_advances_to_next_cursor_and_bootstrap_respects_paused_barrier() {
         let shared = Arc::new(Mutex::new(DesktopState::new("tok".into(), AppLocale::En)));
         {
             let mut guard = shared.lock().unwrap();
@@ -3680,8 +3690,24 @@ mod tests {
             guard.base_url = Some("http://127.0.0.1:18889".into());
             guard.last_event_id = None;
         }
-        // 1) Startup bootstrap (was_initial_sync=true): next_cursor=1 (limit=1), high_watermark=25
-        //    -> initializes cursor to 25 (skips historical backlog cleanly).
+        // 1) Startup bootstrap WITH a paused Tx1 event at id=1 (high_watermark=2, bootstrap_cursor=0):
+        //    MUST stop at 0 (NOT jump to 2!) so rollback later delivers both events 1 and 2.
+        let paused_boot = DesktopEventsResponse {
+            events: Vec::new(),
+            latest_event_id: 0,
+            next_cursor: Some(0),
+            bootstrap_cursor: Some(0),
+            high_watermark: Some(2),
+        };
+        let (pb_ev, _) = claim_desktop_events_from_payload(&shared, 1, true, paused_boot, false);
+        assert!(pb_ev.is_empty());
+        assert_eq!(shared.lock().unwrap().last_event_id, Some(0));
+
+        // 2) Startup bootstrap WITHOUT any paused Tx1 (bootstrap_cursor=25, high_watermark=25):
+        //    initializes cursor cleanly to 25 (skips historical backlog cleanly).
+        {
+            shared.lock().unwrap().last_event_id = None;
+        }
         let boot_payload = DesktopEventsResponse {
             events: vec![DesktopEventItem {
                 id: 1,
@@ -3690,13 +3716,14 @@ mod tests {
             }],
             latest_event_id: 1,
             next_cursor: Some(1),
+            bootstrap_cursor: Some(25),
             high_watermark: Some(25),
         };
         let (boot_ev, _) = claim_desktop_events_from_payload(&shared, 1, true, boot_payload, false);
         assert!(boot_ev.is_empty());
         assert_eq!(shared.lock().unwrap().last_event_id, Some(25));
 
-        // 2) Paginated poll (25 new events 26..=50, limit=20 -> next_cursor=45, high_watermark=50):
+        // 3) Paginated poll (25 new events 26..=50, limit=20 -> next_cursor=45, high_watermark=50):
         //    MUST advance ONLY to 45, never skipping 46..=50!
         let page1_events: Vec<DesktopEventItem> = (26..=45)
             .map(|id| DesktopEventItem {
@@ -3709,6 +3736,7 @@ mod tests {
             events: page1_events,
             latest_event_id: 45,
             next_cursor: Some(45),
+            bootstrap_cursor: Some(50),
             high_watermark: Some(50),
         };
         let (c1, _) = claim_desktop_events_from_payload(&shared, 1, false, page1, true);
@@ -3726,6 +3754,7 @@ mod tests {
             events: page2_events,
             latest_event_id: 50,
             next_cursor: Some(50),
+            bootstrap_cursor: Some(50),
             high_watermark: Some(50),
         };
         let (c2, _) = claim_desktop_events_from_payload(&shared, 1, false, page2, true);
