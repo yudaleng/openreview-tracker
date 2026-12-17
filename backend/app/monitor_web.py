@@ -2201,6 +2201,7 @@ def create_app(directory=None, static_dir=None):
                 "events": [],
                 "latest_event_id": safe_since,
                 "next_cursor": safe_since,
+                "bootstrap_cursor": 0,
                 "high_watermark": 0,
             }
         try:

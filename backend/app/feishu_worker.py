@@ -1876,7 +1876,11 @@ def finalize_channel_sync_in_tx(
 def reconcile_channel_routing_state_from_dir(settings_dir: str | Path, db_path: str | Path | None) -> str:
     """Reconcile any crash/commit-interrupted pending_channel_sync under strict 1 -> 2 -> 3 lock order.
 
-    Returns 'none', 'rolled_forward', or 'rolled_back'.
+    Strict 3-way decision:
+    - Readable settings.enc matching target_fingerprint -> 'rolled_forward' (Tx2 + clear pending)
+    - Readable settings.enc differing from target_fingerprint -> 'rolled_back' (clear pending)
+    - Unreadable / undecryptable / unparseable settings.enc -> 'deferred_unreadable' (KEEP pending!)
+    Returns 'none', 'rolled_forward', 'rolled_back', or 'deferred_unreadable'.
     """
     if not settings_dir or not db_path:
         return "none"
@@ -1895,9 +1899,14 @@ def reconcile_channel_routing_state_from_dir(settings_dir: str | Path, db_path: 
                         return "none"
                     try:
                         data, _ = read_settings_payload(settings_dir, locked=False)
-                        disk_cfg = data.get("config", {}) if isinstance(data, dict) else {}
                     except Exception:
-                        disk_cfg = {}
+                        # Unreadable / undecryptable / unparseable settings.enc: NEVER clear pending_channel_sync!
+                        db.commit()
+                        return "deferred_unreadable"
+                    if not isinstance(data, dict):
+                        db.commit()
+                        return "deferred_unreadable"
+                    disk_cfg = data.get("config", {}) if isinstance(data.get("config"), dict) else {}
                     disk_fp = settings_routing_fingerprint(disk_cfg)
                     if disk_fp == pending["target_fingerprint"]:
                         disk_enabled = [ch["id"] for ch in get_enabled_channels(disk_cfg) if ch.get("id")]
@@ -2144,14 +2153,10 @@ def _classify_desktop_event_kind(before, after, cards):
 def _target_channel_ids(channels=None):
     if channels is not None:
         return [ch["id"] for ch in channels if ch.get("enabled", True) and ch.get("id")]
-    if os.getenv("MONITOR_SETTINGS_DIR"):
+    if os.getenv("MONITOR_SETTINGS_DIR", "").strip():
         from .notifiers import load_runtime_channels
         enabled = load_runtime_channels()
-        if enabled:
-            return [ch["id"] for ch in enabled]
-        if os.getenv("FEISHU_WEBHOOK_URL", "").strip():
-            return [""]
-        return []
+        return [ch["id"] for ch in enabled if ch.get("id")]
     return [""]
 
 
@@ -2289,6 +2294,10 @@ def enqueue_messages(
     Enforces universal lock order (Level 1: settings.lock -> Level 2: SQLite): refuses to
     implicitly acquire settings.lock when called inside an active SQLite transaction.
     """
+    if not getattr(db, "in_transaction", False):
+        settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
+        if settings_dir and has_pending_channel_sync(db):
+            reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
     if channel_ids is None:
         if channels is None and getattr(db, "in_transaction", False) and os.getenv("MONITOR_SETTINGS_DIR"):
             raise RuntimeError(
@@ -2348,11 +2357,16 @@ def observe(
         pre_venue_prefs = None if venue_prefs is _UNSET else venue_prefs
         pre_channel_ids = _target_channel_ids(channels) if (not silent and channels is not None) else ([] if silent else None)
     else:
+        settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
+        if settings_dir and has_pending_channel_sync(db):
+            # Reconcile any interrupted 2-phase channel publish BEFORE pre-reading settings/channels
+            # and BEFORE entering observe()'s SQLite BEGIN IMMEDIATE (strict 1 -> 2 -> 3 lock order).
+            reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
         eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
         pre_venue_prefs = _load_venue_score_prefs(pid, snapshot) if venue_prefs is _UNSET else venue_prefs
         if silent:
             pre_channel_ids = []
-        elif channels is None and not os.getenv("MONITOR_SETTINGS_DIR"):
+        elif channels is None and not settings_dir:
             pre_channel_ids = None
         else:
             pre_channel_ids = _target_channel_ids(channels)
@@ -2437,6 +2451,11 @@ def observe(
             _advance_committed_fetch_gen(db, pid, fetch_gen)
             result = {"changed": False, "notified": False, "silent_resync": False}
         else:
+            if has_pending_channel_sync(db):
+                # Channel routing recovery is still unresolved (e.g. settings.enc temporarily unreadable):
+                # refuse to advance the snapshot and silently drop this user-visible update; roll back
+                # cleanly so the next poll retries after reconcile_channel_routing_state() succeeds!
+                raise RuntimeError("Pending channel routing sync unresolved; deferring snapshot commit for retry")
             schemas, venue_prefs = _score_context(db, pid, snapshot, venue_prefs=pre_venue_prefs)
             if previous_snapshot is not None:
                 cards = update_cards(pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)
@@ -3259,6 +3278,13 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
     realtime = now is None
     now = time.time() if now is None else now
     eff_lease = _OUTBOX_CLAIM_LEASE_SECONDS if lease_seconds is None else float(lease_seconds)
+
+    settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
+    if sender is None and settings_dir and has_pending_channel_sync(db):
+        # Always reconcile interrupted 2-phase channel publishes BEFORE empty-outbox early return
+        # so 0->1 enablement failures recover even when outbox is empty!
+        reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+
     distinct_channels = [
         row[0] for row in db.execute("SELECT DISTINCT channel_id FROM outbox ORDER BY channel_id").fetchall()
     ]
@@ -3282,14 +3308,19 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
         return
 
     from .notifiers import load_runtime_channels, send_channel
-    settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
-    if settings_dir and has_pending_channel_sync(db):
-        # Strictly outside outbox_dispatch_lock (1: settings.lock -> 2: outbox_dispatch.lock -> 3: SQLite).
-        reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
     if has_pending_channel_sync(db):
         return
 
-    active_list = load_runtime_channels() if channels is None else [ch for ch in channels if ch.get("enabled", True)]
+    if channels is None:
+        try:
+            active_list = load_runtime_channels(raise_on_error=bool(settings_dir))
+        except Exception:
+            # Managed-mode settings.enc is unreadable/undecryptable: stay paused cleanly,
+            # NEVER fall back to startup FEISHU_WEBHOOK_URL env var!
+            log.warning("Managed settings unreadable; pausing notification delivery for retry")
+            return
+    else:
+        active_list = [ch for ch in channels if ch.get("enabled", True)]
     active_by_id = {ch["id"]: ch for ch in active_list if ch.get("id")}
     env_feishu = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
     routing_state = read_channel_routing_state(db)
@@ -3363,19 +3394,25 @@ def notification_loop(path, expected_ppid=None, expected_start_time=None, *, pap
                 break
             notification_ready.clear()
             try:
+                settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
+                if settings_dir and has_pending_channel_sync(db):
+                    reconcile_channel_routing_state_from_dir(settings_dir, path)
                 runtime = read_runtime()
                 tick(db, runtime, time.time(), paper_lifecycle_map=paper_lifecycle_map)
-                if os.getenv("FEISHU_WEBHOOK_URL") or has_enabled_channels(runtime.get("config", {})):
+                if has_enabled_channels(runtime.get("config", {})) or (
+                    not settings_dir and os.getenv("FEISHU_WEBHOOK_URL")
+                ):
                     deliver(db)
-                elif os.getenv("MONITOR_SETTINGS_DIR"):
+                elif settings_dir and not has_pending_channel_sync(db):
                     with outbox_dispatch_lock(path):
                         db.execute("BEGIN IMMEDIATE")
                         try:
-                            routing_state = read_channel_routing_state(db)
-                            if routing_state is None or (
-                                routing_state["settings_dir_managed"] and not routing_state["enabled_channel_ids"]
-                            ):
-                                prune_unrouted_outbox(db)
+                            if not has_pending_channel_sync(db):
+                                routing_state = read_channel_routing_state(db)
+                                if routing_state is None or (
+                                    routing_state["settings_dir_managed"] and not routing_state["enabled_channel_ids"]
+                                ):
+                                    prune_unrouted_outbox(db)
                             db.commit()
                         except Exception:
                             if db.in_transaction:

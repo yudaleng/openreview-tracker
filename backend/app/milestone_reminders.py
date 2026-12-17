@@ -27,6 +27,32 @@ def initialize(db):
         expires REAL NOT NULL, status TEXT NOT NULL, outbox_id INTEGER,
         updated_at REAL NOT NULL)""")
     db.execute("CREATE INDEX IF NOT EXISTS reminder_outbox ON milestone_reminders(outbox_id)")
+    # Safe legacy migration: backfill outbox.reminder_id ONLY for currently existing legacy reminder
+    # outbox rows that genuinely match the reminder's paper and orange milestone-card payload, and clear
+    # stale integer outbox_id pointers whose row is gone or was reused by an unrelated notification!
+    try:
+        legacy_rows = db.execute(
+            "SELECT id, paper, outbox_id FROM milestone_reminders WHERE status='queued' AND outbox_id IS NOT NULL"
+        ).fetchall()
+        for rem_id, pid, oid in legacy_rows:
+            has_linked = db.execute("SELECT 1 FROM outbox WHERE reminder_id=? LIMIT 1", (rem_id,)).fetchone()
+            if has_linked is not None:
+                continue
+            cand = db.execute(
+                "SELECT id, body, reminder_id FROM outbox WHERE id=?",
+                (oid,),
+            ).fetchone()
+            if cand is not None and cand[2] is None:
+                body_text = str(cand[1] or "")
+                if f"forum?id={pid}" in body_text and '"template":"orange"' in body_text.replace(" ", ""):
+                    db.execute(
+                        "UPDATE outbox SET reminder_id=? WHERE id=? AND reminder_id IS NULL",
+                        (rem_id, oid),
+                    )
+                    continue
+            db.execute("UPDATE milestone_reminders SET outbox_id=NULL WHERE id=?", (rem_id,))
+    except Exception:
+        pass
     db.commit()
 
 
@@ -112,13 +138,20 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
         _is_outbox_row_claimable,
         _is_paper_irreversibly_inactive,
         _target_channel_ids,
+        has_pending_channel_sync,
         load_all_snapshots,
         read_channel_routing_state,
         read_transaction,
+        reconcile_channel_routing_state_from_dir,
     )
     from .notifiers import get_enabled_channels
     from .platform_compat import get_system_boot_id, outbox_dispatch_lock
     import time as _time
+
+    db_path = _db_file_path(db)
+    settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
+    if not getattr(db, "in_transaction", False) and settings_dir and has_pending_channel_sync(db):
+        reconcile_channel_routing_state_from_dir(settings_dir, db_path)
 
     config = runtime.get("config", {})
     prefs = settings(config)
@@ -159,7 +192,6 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                 lang=lang,
             )
 
-    db_path = _db_file_path(db)
     # Acquire Level 2 outbox_dispatch_lock BEFORE Level 3 SQLite BEGIN IMMEDIATE when revoking/updating
     # reminder outbox rows, so we NEVER overlap with a transport that already passed the pre-transport gate.
     with outbox_dispatch_lock(db_path):
@@ -168,6 +200,11 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
             db.execute("BEGIN IMMEDIATE")
             started_tx = True
         try:
+            if has_pending_channel_sync(db):
+                # Channel routing sync is still unresolved: defer reminder transitions cleanly for retry.
+                if started_tx:
+                    db.commit()
+                return
             # Check live lifecycle/active/pending-delete state inside BEGIN IMMEDIATE!
             paper_pending_delete_cache: dict[str, bool] = {}
             paper_allowed_cache: dict[str, bool] = {}
@@ -333,82 +370,58 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
 def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
     """Drop reminder outbox rows that are expired, cancelled, purged, or belong to irreversibly inactive papers.
 
-    Reversible pending_paper_deletes rows (Tx1 before settings.enc os.replace) are strictly paused
-    (returns False without deleting outbox or marking reminders skipped).
+    Strictly matches ONLY by explicit `reminder_id` — NEVER falls back to querying `milestone_reminders`
+    by bare reusable integer `outbox.id` when `reminder_id` is NULL (prevents deleting unrelated normal
+    notifications that reused an old ROWID on legacy non-AUTOINCREMENT outbox tables).
     """
     from .feishu_worker import _has_pending_paper_delete, _is_paper_irreversibly_inactive
 
-    row = None
-    if reminder_id:
-        row = db.execute(
-            "SELECT id, paper, expires, status FROM milestone_reminders WHERE id=?",
-            (reminder_id,),
-        ).fetchone()
-        if row is not None and _has_pending_paper_delete(db, row[1]):
-            return False
-        # Defense-in-depth: outbox carries a reminder_id whose milestone_reminders row was purged
-        # (e.g. permanent delete) or is no longer queued, or whose paper is irreversibly inactive.
-        should_drop = (
-            row is None
-            or row[3] != "queued"
-            or _is_paper_irreversibly_inactive(db, row[1])
-            or now >= row[2]
-        )
-        if should_drop:
-            rid = row[0] if row else reminder_id
-            def _drop():
-                db.execute("DELETE FROM outbox WHERE reminder_id=?", (rid,))
-                if row is not None:
-                    db.execute(
-                        "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
-                        (now, rid),
-                    )
-            if commit and not db.in_transaction:
-                with db:
-                    _drop()
-            else:
-                _drop()
-            return True
+    if not reminder_id:
         return False
 
     row = db.execute(
-        "SELECT id, paper, expires, status FROM milestone_reminders WHERE outbox_id=? AND status='queued'",
-        (oid,),
+        "SELECT id, paper, expires, status FROM milestone_reminders WHERE id=?",
+        (reminder_id,),
     ).fetchone()
     if row is not None and _has_pending_paper_delete(db, row[1]):
         return False
-    if row and (_is_paper_irreversibly_inactive(db, row[1]) or now >= row[2]):
-        rid = row[0]
-        def _drop_legacy():
-            db.execute("DELETE FROM outbox WHERE (id=? AND reminder_id IS NULL) OR reminder_id=?", (oid, rid))
-            db.execute(
-                "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
-                (now, rid),
-            )
+    # Defense-in-depth: outbox carries a reminder_id whose milestone_reminders row was purged
+    # (e.g. permanent delete) or is no longer queued, or whose paper is irreversibly inactive.
+    should_drop = (
+        row is None
+        or row[3] != "queued"
+        or _is_paper_irreversibly_inactive(db, row[1])
+        or now >= row[2]
+    )
+    if should_drop:
+        rid = row[0] if row else reminder_id
+        def _drop():
+            db.execute("DELETE FROM outbox WHERE reminder_id=?", (rid,))
+            if row is not None:
+                db.execute(
+                    "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
+                    (now, rid),
+                )
         if commit and not db.in_transaction:
             with db:
-                _drop_legacy()
+                _drop()
         else:
-            _drop_legacy()
+            _drop()
         return True
     return False
 
 
 def mark_sent(db, oid, now, *, reminder_id=None):
-    if reminder_id:
-        remaining = db.execute("SELECT count(*) FROM outbox WHERE reminder_id=?", (reminder_id,)).fetchone()[0]
-        if remaining == 0:
-            db.execute(
-                "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
-                "WHERE id=? AND status='queued'",
-                (now, reminder_id),
-            )
+    """Mark a queued milestone reminder as sent strictly by explicit `reminder_id` (never by reusable outbox.id)."""
+    if not reminder_id:
         return
-    db.execute(
-        "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
-        "WHERE outbox_id=? AND status='queued'",
-        (now, oid),
-    )
+    remaining = db.execute("SELECT count(*) FROM outbox WHERE reminder_id=?", (reminder_id,)).fetchone()[0]
+    if remaining == 0:
+        db.execute(
+            "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
+            "WHERE id=? AND status='queued'",
+            (now, reminder_id),
+        )
 
 
 def cancel_paper_reminders(db, pid, now=None):

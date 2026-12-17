@@ -1366,6 +1366,7 @@ def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str,
                 "events": [],
                 "latest_event_id": since,
                 "next_cursor": since,
+                "bootstrap_cursor": 0,
                 "high_watermark": 0,
             }
         latest_row = db.execute("SELECT COALESCE(MAX(id), 0) FROM desktop_events").fetchone()
@@ -1375,6 +1376,7 @@ def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str,
         has_sync_meta = "paper_sync_meta" in tables
 
         min_paused_id: int | None = None
+        min_paused_id_all: int | None = None
         if has_pending_table:
             paused_row = db.execute(
                 """SELECT MIN(e.id)
@@ -1387,6 +1389,15 @@ def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str,
             ).fetchone()
             if paused_row and paused_row[0] is not None:
                 min_paused_id = int(paused_row[0])
+            paused_all_row = db.execute(
+                """SELECT MIN(e.id)
+                   FROM desktop_events e
+                   WHERE COALESCE(e.revoked, 0) = 0
+                     AND e.paper_id != ''
+                     AND EXISTS (SELECT 1 FROM pending_paper_deletes p WHERE p.paper = e.paper_id)""",
+            ).fetchone()
+            if paused_all_row and paused_all_row[0] is not None:
+                min_paused_id_all = int(paused_all_row[0])
 
         where_parts = ["e.id > ?", "COALESCE(e.revoked, 0) = 0"]
         params: list[Any] = [since]
@@ -1438,25 +1449,35 @@ def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str,
         # All deliverable rows returned and zero paused events in this consistent snapshot:
         # safe to advance past permanently revoked/deleted rows up to high_watermark.
         next_cursor = max(since, high_watermark)
+    bootstrap_cursor = max(0, min_paused_id_all - 1) if min_paused_id_all is not None else high_watermark
     return {
         "events": events,
         "latest_event_id": next_cursor,
         "next_cursor": next_cursor,
+        "bootstrap_cursor": bootstrap_cursor,
         "high_watermark": high_watermark,
     }
 
 
-def load_runtime_channels() -> list[dict[str, Any]]:
-    """Load enabled notification channels from MONITOR_SETTINGS_DIR or legacy env vars."""
-    directory = os.getenv("MONITOR_SETTINGS_DIR")
+def load_runtime_channels(*, raise_on_error: bool = False) -> list[dict[str, Any]]:
+    """Load enabled notification channels from MONITOR_SETTINGS_DIR or legacy env vars.
+
+    In managed mode (MONITOR_SETTINGS_DIR set), NEVER fall back to startup FEISHU_WEBHOOK_URL env var
+    when settings.enc cannot be read or decrypted.
+    """
+    directory = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
     if directory:
         try:
             from .monitor_accounts import read_settings_payload
             data, _ = read_settings_payload(directory)
+            if not isinstance(data, dict):
+                raise RuntimeError("Invalid settings payload")
             cfg = data.get("config", {})
-            return get_enabled_channels(cfg)
+            return get_enabled_channels(cfg if isinstance(cfg, dict) else {})
         except Exception:
-            pass
+            if raise_on_error:
+                raise
+            return []
     webhook = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
     if webhook:
         return [{
