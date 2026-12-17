@@ -3080,6 +3080,113 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
             self.assertTrue((Path(td_lazy) / "settings.key").exists())
             self.assertTrue((Path(td_lazy) / "settings.enc").exists())
 
+    def test_r9_p1_1_first_save_enospc_and_bare_settings_key_retry_cleanly_while_sessions_enc_fails_closed(self):
+        import errno
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+        from app import monitor_accounts as ma
+        from app import monitor_web as mw
+
+        desktop_token = "r9p11-desktop-token-0123456789abcdef"
+        desktop_headers = {**CSRF, "X-Monitor-Desktop-Token": desktop_token}
+
+        # 1) First-save ENOSPC on settings.enc (allowing settings.key write) -> HTTP 500 + key rollback ->
+        #    same-lifespan retry returns HTTP 200 with valid paired key + settings.enc + synced routing!
+        for mode in ("web_setup", "desktop_state"):
+            with self.subTest(case="first_save_enospc_rollback", mode=mode), tempfile.TemporaryDirectory() as td:
+                enc_path = Path(td) / "settings.enc"
+                key_path = Path(td) / "settings.key"
+                db_file = Path(td) / "monitor.sqlite3"
+                env_vars = {"MONITOR_SETTINGS_DIR": td}
+                if mode == "desktop_state":
+                    env_vars.update({"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token})
+
+                fail_enc = {"on": True}
+                real_atomic = mw.atomic_write
+
+                def _enospc_on_enc(path, data):
+                    if fail_enc["on"] and Path(path).name == "settings.enc":
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real_atomic(path, data)
+
+                with patch.dict(os.environ, env_vars, clear=False), patch.object(mw, "atomic_write", _enospc_on_enc):
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client:
+                        if mode == "web_setup":
+                            r1 = client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF)
+                        else:
+                            r1 = client.get("/api/state", headers=desktop_headers)
+                        self.assertEqual(r1.status_code, 500)
+                        self.assertFalse(enc_path.exists())
+                        self.assertFalse(key_path.exists(), "Newly created settings.key MUST roll back on ENOSPC!")
+
+                        # Clear ENOSPC -> retry in SAME lifespan -> HTTP 200!
+                        fail_enc["on"] = False
+                        if mode == "web_setup":
+                            r2 = client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF)
+                        else:
+                            r2 = client.get("/api/state", headers=desktop_headers)
+                        self.assertEqual(r2.status_code, 200, r2.text)
+                        self.assertTrue(key_path.exists())
+                        self.assertTrue(enc_path.exists())
+                        loaded, sig = ma.read_settings_payload(td, strict=True)
+                        self.assertIsNotNone(sig)
+                        self.assertIn("admin", loaded)
+                        con = w.connect(str(db_file))
+                        try:
+                            st = w.read_channel_routing_state(con)
+                            self.assertGreaterEqual(st["channel_config_gen"], 1)
+                            self.assertTrue(st["synced_fingerprint"])
+                        finally:
+                            con.close()
+
+        # 2) Bare settings.key left behind on disk (e.g. unconfigured origin/main /health-only boot OR
+        #    crash/power-loss after writing settings.key before settings.enc) with zero SQLite activity ->
+        #    BOTH Web POST /api/setup and Desktop GET /api/state return HTTP 200 (same lifespan & after restart)!
+        for mode in ("web_setup", "desktop_state"):
+            with self.subTest(case="bare_key_origin_main_health_only", mode=mode), tempfile.TemporaryDirectory() as td:
+                enc_path = Path(td) / "settings.enc"
+                key_path = Path(td) / "settings.key"
+                preserved_key = Fernet.generate_key()
+                key_path.write_bytes(preserved_key)
+                env_vars = {"MONITOR_SETTINGS_DIR": td}
+                if mode == "desktop_state":
+                    env_vars.update({"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token})
+
+                with patch.dict(os.environ, env_vars, clear=False):
+                    # First lifespan: only /health (simulating origin/main unconfigured boot or post-crash restart).
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client_health:
+                        self.assertEqual(client_health.get("/health").status_code, 200)
+                        self.assertFalse(enc_path.exists())
+                    # Second lifespan: setup / desktop auto-init MUST succeed with HTTP 200 using preserved key!
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client_retry:
+                        if mode == "web_setup":
+                            r_ok = client_retry.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF)
+                        else:
+                            r_ok = client_retry.get("/api/state", headers=desktop_headers)
+                        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                        self.assertEqual(key_path.read_bytes(), preserved_key)
+                        loaded, sig = ma.read_settings_payload(td, strict=True)
+                        self.assertIsNotNone(sig)
+                        self.assertIn("admin", loaded)
+
+        # 3) Control (Condition B): openreview-sessions.enc present on disk with missing settings.enc ->
+        #    MUST fail closed with HTTP 503 even if SQLite has zero rows!
+        with tempfile.TemporaryDirectory() as td_sess:
+            (Path(td_sess) / "settings.key").write_bytes(Fernet.generate_key())
+            (Path(td_sess) / "openreview-sessions.enc").write_bytes(b"encrypted-session-blob")
+            with patch.dict(
+                os.environ,
+                {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token, "MONITOR_SETTINGS_DIR": td_sess},
+                clear=False,
+            ):
+                with TestClient(create_app(td_sess), raise_server_exceptions=False) as client_sess:
+                    self.assertEqual(client_sess.get("/api/state", headers=desktop_headers).status_code, 503)
+                    self.assertEqual(
+                        client_sess.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                        503,
+                    )
+                    self.assertFalse((Path(td_sess) / "settings.enc").exists())
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
