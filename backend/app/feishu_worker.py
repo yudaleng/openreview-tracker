@@ -1975,66 +1975,102 @@ def reconcile_channel_routing_state_from_dir(settings_dir: str | Path, db_path: 
                     raise
 
 
-def sync_unsynced_channel_routing_from_dir(settings_dir: str | Path, db_path: str | Path | None) -> str:
-    """Sync SQLite channel_routing_state from settings.enc when routing state is absent/unsynced (e.g. post-upgrade recovery).
+def sync_managed_channel_routing_if_drifted(settings_dir: str | Path, db_path: str | Path | None) -> str:
+    """Sync SQLite channel_routing_state to live settings.enc whenever unsynced or drifted (e.g. external restore).
 
-    Fast steady-state no-op when channel_routing_state already has a synced_fingerprint or pending_channel_sync exists.
-    Enforces universal lock order: Level 1 (settings.lock) -> Level 2 (outbox_dispatch.lock) -> Level 3 (SQLite).
-    Returns 'already_synced', 'synced', or 'deferred_unreadable'.
+    Strict preconditions:
+    - Missing, unreadable, undecryptable, or non-dict settings.enc -> returns 'deferred_unreadable'
+      without mutating SQLite!
+    - Active pending_channel_sync -> delegates to reconcile_channel_routing_state_from_dir()!
+    - Steady state (live_disk_fingerprint == sqlite.synced_fingerprint) -> returns 'in_sync' without
+      acquiring exclusive settings.lock or outbox_dispatch.lock!
+    - Drift or unsynced state -> acquires universal lock order Level 1 (settings.lock exclusive) ->
+      Level 2 (outbox_dispatch.lock) -> Level 3 (SQLite BEGIN IMMEDIATE), re-verifies settings.enc
+      and pending_channel_sync, bumps channel_config_gen, updates enabled_channel_ids / channel_hashes /
+      synced_fingerprint, and prunes unrouted/removed outbox rows!
     """
     if not settings_dir or not db_path:
-        return "already_synced"
-    with closing(connect(str(db_path))) as probe_db:
-        if has_pending_channel_sync(probe_db):
-            return "already_synced"
-        cur_state = read_channel_routing_state(probe_db)
-        if cur_state is not None and cur_state["settings_dir_managed"] and cur_state.get("synced_fingerprint", ""):
-            return "already_synced"
+        return "in_sync"
     from .monitor_accounts import read_settings_payload, settings_file_lock
     from .notifiers import get_enabled_channels
     from .platform_compat import outbox_dispatch_lock
 
+    try:
+        probe_data, probe_sig = read_settings_payload(settings_dir, locked=True, strict=True)
+    except Exception:
+        return "deferred_unreadable"
+    if probe_sig is None or not isinstance(probe_data, dict):
+        return "deferred_unreadable"
+    if "config" in probe_data and not isinstance(probe_data["config"], dict):
+        return "deferred_unreadable"
+    probe_cfg = probe_data.get("config") if isinstance(probe_data.get("config"), dict) else {}
+    probe_fp = settings_routing_fingerprint(probe_cfg)
+
+    with closing(connect(str(db_path))) as probe_db:
+        if has_pending_channel_sync(probe_db):
+            return reconcile_channel_routing_state_from_dir(settings_dir, db_path)
+        cur_state = read_channel_routing_state(probe_db)
+        if (
+            cur_state is not None
+            and cur_state["settings_dir_managed"]
+            and cur_state.get("synced_fingerprint", "") == probe_fp
+        ):
+            return "in_sync"
+
+    pending_present = False
     with settings_file_lock(settings_dir, exclusive=True):
         with outbox_dispatch_lock(db_path):
             with closing(connect(str(db_path))) as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
-                    if has_pending_channel_sync(db):
+                    if read_pending_channel_sync(db) is not None:
                         db.commit()
-                        return "already_synced"
-                    cur_state = read_channel_routing_state(db)
-                    if cur_state is not None and cur_state["settings_dir_managed"] and cur_state.get("synced_fingerprint", ""):
+                        pending_present = True
+                    else:
+                        try:
+                            data, sig = read_settings_payload(settings_dir, locked=False, strict=True)
+                        except Exception:
+                            db.commit()
+                            return "deferred_unreadable"
+                        if sig is None or not isinstance(data, dict):
+                            db.commit()
+                            return "deferred_unreadable"
+                        if "config" in data and not isinstance(data["config"], dict):
+                            db.commit()
+                            return "deferred_unreadable"
+                        disk_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+                        disk_fp = settings_routing_fingerprint(disk_cfg)
+                        cur_state = read_channel_routing_state(db)
+                        if (
+                            cur_state is not None
+                            and cur_state["settings_dir_managed"]
+                            and cur_state.get("synced_fingerprint", "") == disk_fp
+                        ):
+                            db.commit()
+                            return "in_sync"
+                        disk_enabled = [ch["id"] for ch in get_enabled_channels(disk_cfg) if ch.get("id")]
+                        disk_hashes = compute_channel_hashes(disk_cfg)
+                        sync_channel_routing_state_in_tx(
+                            db,
+                            enabled_channel_ids=disk_enabled,
+                            channel_hashes=disk_hashes,
+                            synced_fingerprint=disk_fp,
+                            settings_dir_managed=True,
+                            old_enabled_ids=None,
+                        )
                         db.commit()
-                        return "already_synced"
-                    try:
-                        data, sig = read_settings_payload(settings_dir, locked=False, strict=True)
-                    except Exception:
-                        db.commit()
-                        return "deferred_unreadable"
-                    if sig is None or not isinstance(data, dict):
-                        db.commit()
-                        return "deferred_unreadable"
-                    if "config" in data and not isinstance(data["config"], dict):
-                        db.commit()
-                        return "deferred_unreadable"
-                    disk_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
-                    disk_fp = settings_routing_fingerprint(disk_cfg)
-                    disk_enabled = [ch["id"] for ch in get_enabled_channels(disk_cfg) if ch.get("id")]
-                    disk_hashes = compute_channel_hashes(disk_cfg)
-                    sync_channel_routing_state_in_tx(
-                        db,
-                        enabled_channel_ids=disk_enabled,
-                        channel_hashes=disk_hashes,
-                        synced_fingerprint=disk_fp,
-                        settings_dir_managed=True,
-                        old_enabled_ids=None,
-                    )
-                    db.commit()
-                    return "synced"
+                        return "synced"
                 except Exception:
                     if db.in_transaction:
                         db.rollback()
                     raise
+    if pending_present:
+        return reconcile_channel_routing_state_from_dir(settings_dir, db_path)
+    return "in_sync"
+
+
+# Backwards-compatible alias
+sync_unsynced_channel_routing_from_dir = sync_managed_channel_routing_if_drifted
 
 
 def _ensure_outbox_columns(db):
@@ -2266,10 +2302,11 @@ def _target_channel_ids(channels=None):
     return [""]
 
 
-def _resolve_managed_channel_ids() -> tuple[list[str], str, Exception | None]:
+def _resolve_managed_channel_ids(*, with_hashes: bool = False):
     """Resolve managed runtime channel IDs while preserving missing/unreadable status.
 
-    Returns (channel_ids, state, error) where state is:
+    Returns (channel_ids, state, error) — or (channel_ids, channel_hashes, state, error) when with_hashes=True —
+    where state is:
     - 'confirmed': settings.enc was validly read, decrypted, and parsed as a dict
     - 'missing_file': settings.enc does not currently exist on disk (sig is None)
     - 'unreadable': reading/decrypting/parsing settings.enc failed or payload was non-dict
@@ -2278,11 +2315,25 @@ def _resolve_managed_channel_ids() -> tuple[list[str], str, Exception | None]:
 
     try:
         enabled = load_runtime_channels(raise_on_error=True, raise_on_missing=True)
-        return [ch["id"] for ch in enabled if ch.get("id")], "confirmed", None
+        ids = [ch["id"] for ch in enabled if ch.get("id")]
+        if with_hashes:
+            hashes = {str(ch["id"]): channel_config_hash(ch) for ch in enabled if ch.get("id")}
+            return ids, hashes, "confirmed", None
+        return ids, "confirmed", None
     except ManagedSettingsMissingError as exc:
-        return [], "missing_file", exc
+        return ([], {}, "missing_file", exc) if with_hashes else ([], "missing_file", exc)
     except Exception as exc:
-        return [], "unreadable", exc
+        return ([], {}, "unreadable", exc) if with_hashes else ([], "unreadable", exc)
+
+
+def _sqlite_routing_drifted_from_live(db, live_ids: list[str], live_hashes: dict[str, str]) -> bool:
+    """Quick SQLite-only check for whether channel_routing_state is unsynced or drifted from live channels."""
+    if has_pending_channel_sync(db):
+        return False
+    cur = read_channel_routing_state(db)
+    if cur is None or not cur["settings_dir_managed"] or not cur.get("synced_fingerprint", ""):
+        return True
+    return cur["enabled_channel_ids"] != live_ids or cur.get("channel_hashes", {}) != live_hashes
 
 
 _PRIOR_MONITORING_ACTIVITY_TABLES = (
@@ -2539,16 +2590,13 @@ def enqueue_messages(
     implicitly acquire settings.lock when called inside an active SQLite transaction.
     """
     settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
-    if not getattr(db, "in_transaction", False):
-        if settings_dir:
-            if has_pending_channel_sync(db):
-                reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
-            else:
-                sync_unsynced_channel_routing_from_dir(settings_dir, _db_file_path(db))
+    in_outer_tx = bool(getattr(db, "in_transaction", False))
+    if not in_outer_tx and settings_dir and has_pending_channel_sync(db):
+        reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
     channel_read_state = "confirmed"
     channel_read_error = None
     if channel_ids is None:
-        if channels is None and getattr(db, "in_transaction", False) and settings_dir:
+        if channels is None and in_outer_tx and settings_dir:
             raise RuntimeError(
                 "enqueue_messages() cannot implicitly acquire settings.lock inside an active SQLite "
                 "transaction; pre-resolve channels or channel_ids before BEGIN IMMEDIATE"
@@ -2558,7 +2606,14 @@ def enqueue_messages(
         elif not settings_dir:
             resolved_ids = None
         else:
-            resolved_ids, channel_read_state, channel_read_error = _resolve_managed_channel_ids()
+            resolved_ids, live_hashes, channel_read_state, channel_read_error = _resolve_managed_channel_ids(with_hashes=True)
+            if (
+                not in_outer_tx
+                and channel_read_state == "confirmed"
+                and _sqlite_routing_drifted_from_live(db, resolved_ids, live_hashes)
+            ):
+                sync_managed_channel_routing_if_drifted(settings_dir, _db_file_path(db))
+                resolved_ids, channel_read_state, channel_read_error = _resolve_managed_channel_ids()
     else:
         resolved_ids = list(channel_ids)
     return _enqueue_messages_in_tx(
@@ -2616,13 +2671,10 @@ def observe(
         pre_channel_ids = _target_channel_ids(channels) if (not silent and channels is not None) else ([] if silent else None)
     else:
         settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
-        if settings_dir:
-            if has_pending_channel_sync(db):
-                # Reconcile any interrupted 2-phase channel publish BEFORE pre-reading settings/channels
-                # and BEFORE entering observe()'s SQLite BEGIN IMMEDIATE (strict 1 -> 2 -> 3 lock order).
-                reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
-            else:
-                sync_unsynced_channel_routing_from_dir(settings_dir, _db_file_path(db))
+        if settings_dir and has_pending_channel_sync(db):
+            # Reconcile any interrupted 2-phase channel publish BEFORE pre-reading settings/channels
+            # and BEFORE entering observe()'s SQLite BEGIN IMMEDIATE (strict 1 -> 2 -> 3 lock order).
+            reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
         if silent:
             pre_channel_ids = []
         elif channels is not None:
@@ -2632,7 +2684,12 @@ def observe(
         else:
             # Resolve managed channels strictly BEFORE non-fatal locale/venue reads so transient
             # read failures (including 1-shot I/O errors) are never swallowed as confirmed zero channels.
-            pre_channel_ids, channel_read_state, channel_read_error = _resolve_managed_channel_ids()
+            pre_channel_ids, live_hashes, channel_read_state, channel_read_error = _resolve_managed_channel_ids(with_hashes=True)
+            if channel_read_state == "confirmed" and _sqlite_routing_drifted_from_live(db, pre_channel_ids, live_hashes):
+                # External settings.enc restore or unsynced pre-v0.1.6 DB: re-sync SQLite routing atomically
+                # under strict 1 -> 2 -> 3 lock order before entering observe()'s BEGIN IMMEDIATE!
+                sync_managed_channel_routing_if_drifted(settings_dir, _db_file_path(db))
+                pre_channel_ids, channel_read_state, channel_read_error = _resolve_managed_channel_ids()
         eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
         pre_venue_prefs = _load_venue_score_prefs(pid, snapshot) if venue_prefs is _UNSET else venue_prefs
 
@@ -3552,7 +3609,10 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
             # so 0->1 enablement failures recover even when outbox is empty!
             reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
         else:
-            sync_unsynced_channel_routing_from_dir(settings_dir, _db_file_path(db))
+            drift_res = sync_managed_channel_routing_if_drifted(settings_dir, _db_file_path(db))
+            if drift_res == "deferred_unreadable" and channels is None:
+                log.warning("Managed settings unreadable; pausing notification delivery for retry")
+                return
 
     distinct_channels = [
         row[0] for row in db.execute("SELECT DISTINCT channel_id FROM outbox ORDER BY channel_id").fetchall()

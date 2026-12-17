@@ -266,7 +266,7 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
         read_channel_routing_state,
         read_transaction,
         reconcile_channel_routing_state_from_dir,
-        sync_unsynced_channel_routing_from_dir,
+        sync_managed_channel_routing_if_drifted,
     )
     from .notifiers import get_enabled_channels
     from .platform_compat import get_system_boot_id, outbox_dispatch_lock
@@ -278,7 +278,7 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
         if has_pending_channel_sync(db):
             reconcile_channel_routing_state_from_dir(settings_dir, db_path)
         else:
-            sync_unsynced_channel_routing_from_dir(settings_dir, db_path)
+            sync_managed_channel_routing_if_drifted(settings_dir, db_path)
 
     if not isinstance(runtime, dict):
         raise ValueError("Invalid runtime settings payload")

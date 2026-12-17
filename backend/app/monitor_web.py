@@ -279,7 +279,10 @@ class Store:
         if current_sig is None:
             return False
         with settings_file_lock(self.directory, exclusive=False):
-            return self.reload_unlocked()
+            reloaded = self.reload_unlocked()
+        if reloaded and _sqlite_routing_needs_sync(self.directory, self.data):
+            sync_channel_routing_state_from_store(self)
+        return reloaded
 
     def _merge_external_worker_updates(self, disk_data):
         """Preserve concurrent worker account-failover updates for untouched papers."""
@@ -1216,21 +1219,30 @@ def _has_prior_managed_state(directory: Path, db=None) -> bool:
     return has_prior_managed_state(directory, db=db)
 
 
-def _sqlite_routing_needs_sync(directory: Path) -> bool:
-    """Return True if SQLite channel_routing_state is absent or lacks a synced_fingerprint (with no pending sync)."""
+def _sqlite_routing_needs_sync(directory: Path, data: dict | None = None) -> bool:
+    """Return True if SQLite channel_routing_state is absent, unsynced, or drifted from `data` (with no pending sync)."""
     dbfile = Path(directory) / "monitor.sqlite3"
     if not dbfile.exists():
         return True
+    expected_fp = ""
+    if isinstance(data, dict):
+        raw_cfg = data.get("config")
+        if raw_cfg is None or isinstance(raw_cfg, dict):
+            expected_fp = settings_routing_fingerprint(raw_cfg if isinstance(raw_cfg, dict) else {})
     try:
         with closing(connect_state_db(str(dbfile))) as db:
             if has_pending_channel_sync(db):
                 return False
             cur_state = read_channel_routing_state(db)
-            return (
+            if (
                 cur_state is None
                 or not cur_state["settings_dir_managed"]
                 or not cur_state.get("synced_fingerprint", "")
-            )
+            ):
+                return True
+            if expected_fp and cur_state.get("synced_fingerprint", "") != expected_fp:
+                return True
+            return False
     except sqlite3.Error:
         return False
 
@@ -1347,7 +1359,7 @@ def ensure_desktop_initialized(store: Store) -> bool:
                 store.data = prev_data
                 raise
             _sync_initial_routing_state_unlocked(store)
-        elif disk_sig is not None and _sqlite_routing_needs_sync(store.directory):
+        elif disk_sig is not None and _sqlite_routing_needs_sync(store.directory, store.data):
             _sync_initial_routing_state_unlocked(store)
         return changed
 
@@ -1558,7 +1570,7 @@ def create_app(directory=None, static_dir=None):
         with store.lock:
             with settings_file_lock(store.directory, exclusive=False):
                 _disk_data, disk_sig = _strict_verify_settings_unlocked(store)
-            if disk_sig is not None and _sqlite_routing_needs_sync(store.directory):
+            if disk_sig is not None and _sqlite_routing_needs_sync(store.directory, store.data):
                 sync_channel_routing_state_from_store(store)
             has_admin = "admin" in store.data
         cookie = request.cookies.get("monitor_session", "")
@@ -1688,7 +1700,7 @@ def create_app(directory=None, static_dir=None):
         with app.state.store.lock:
             with settings_file_lock(app.state.store.directory, exclusive=False):
                 _disk_data, disk_sig = _strict_verify_settings_unlocked(app.state.store)
-            if disk_sig is not None and _sqlite_routing_needs_sync(app.state.store.directory):
+            if disk_sig is not None and _sqlite_routing_needs_sync(app.state.store.directory, app.state.store.data):
                 sync_channel_routing_state_from_store(app.state.store)
             admin = app.state.store.data.get("admin")
         if (
