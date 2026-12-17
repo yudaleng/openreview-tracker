@@ -706,12 +706,11 @@ def _macos_expected_bundle_info(norm_expected: str) -> tuple[str | None, str | N
 
 
 def _macos_bundle_ids_compatible(candidate_bundle_root: Path, expected_bundle_id: str | None) -> bool:
-    """Verify bundle CFBundleIdentifier compatibility when Info.plist is present."""
+    """Fail-closed bundle CFBundleIdentifier verification: BOTH bundles must have matching non-empty IDs."""
+    if not expected_bundle_id:
+        return False
     cand_id = _read_macos_bundle_id(candidate_bundle_root)
-    if cand_id is not None:
-        target_id = expected_bundle_id or _EXPECTED_MACOS_BUNDLE_ID
-        return cand_id == target_id
-    return expected_bundle_id is None
+    return bool(cand_id and cand_id == expected_bundle_id)
 
 
 def _macos_proc_name_matches(
@@ -742,7 +741,6 @@ def _macos_pid_holds_open_file(pid: int, target_path: str | Path | None) -> bool
         return False
     target_dev = int(st.st_dev) & 0xFFFFFFFF
     target_ino = int(st.st_ino)
-    norm_target = _normalize_compare_path(target_path, platform_name="darwin")
     try:
         libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
         libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
@@ -774,16 +772,9 @@ def _macos_pid_holds_open_file(pid: int, target_path: str | Path | None) -> bool
             vraw = vbuf.raw
             vst_dev = struct.unpack_from("<I", vraw, 24)[0]
             vst_ino = struct.unpack_from("<Q", vraw, 32)[0]
+            # Strict vnode identity match ONLY: never accept mere path-text match on a different inode/device.
             if vst_dev == target_dev and vst_ino == target_ino:
                 return True
-            raw_vpath = vraw[176:].split(b"\x00", 1)[0]
-            if raw_vpath:
-                try:
-                    vpath = raw_vpath.decode("utf-8")
-                except UnicodeDecodeError:
-                    continue
-                if _normalize_compare_path(vpath, platform_name="darwin") == norm_target:
-                    return True
     except Exception:
         return False
     return False
@@ -832,36 +823,53 @@ def _extract_state_db_arg(argv: list[str] | tuple[str, ...] | None) -> str | Non
     return None
 
 
+def _is_macos_sidecar_candidate_path(norm_cand: str, norm_expected: str) -> bool:
+    """Broad candidate-retention matcher (defer-only, 0 signals) decoupled from termination authorization."""
+    if not norm_cand:
+        return False
+    if norm_expected and norm_cand == norm_expected:
+        return True
+    if _MACOS_TAURI_STAGED_SIDECAR_RE.fullmatch(norm_cand):
+        return True
+    m_trans = _MACOS_APP_TRANSLOCATION_SIDECAR_RE.fullmatch(norm_cand)
+    if m_trans:
+        expected_app_name, _ = _macos_expected_bundle_info(norm_expected) if norm_expected else (None, None)
+        required_app_name = expected_app_name or "OpenReview Tracker.app"
+        return m_trans.group(1) == required_app_name
+    if not norm_expected and norm_cand.rsplit("/", 1)[-1].lower() == "openreview-tracker-server":
+        return True
+    return False
+
+
 def _macos_staged_or_translocated_matches(
     norm_real: str,
     norm_expected: str,
     *,
     norm_exec: str = "",
 ) -> bool:
-    """Strictly verify macOS Tauri update staging or Gatekeeper AppTranslocation sidecar identity."""
+    """Strictly verify macOS Tauri update staging or Gatekeeper AppTranslocation sidecar identity.
+
+    Fail-closed: BOTH installed and staged/translocated bundles MUST have readable Info.plist
+    with matching non-empty CFBundleIdentifier.
+    """
     expected_base = norm_expected.rsplit("/", 1)[-1].lower()
     if expected_base != "openreview-tracker-server":
         return False
     expected_app_name, expected_bundle_id = _macos_expected_bundle_info(norm_expected)
+    if not expected_bundle_id:
+        return False
 
     m_staged = _MACOS_TAURI_STAGED_SIDECAR_RE.fullmatch(norm_real)
     if m_staged:
         staged_bundle_root = Path(norm_real).parents[3]  # .../tauri_updated_appXXXX
         if not _macos_bundle_ids_compatible(staged_bundle_root, expected_bundle_id):
             return False
-        # Require either kernel exec_path == expected_exe (moved during live Tauri in-place update)
-        # OR verified matching CFBundleIdentifier in the staged bundle's Info.plist.
-        if norm_exec and norm_exec == norm_expected:
-            return True
-        staged_id = _read_macos_bundle_id(staged_bundle_root)
-        target_id = expected_bundle_id or _EXPECTED_MACOS_BUNDLE_ID
-        return staged_id == target_id
+        # Require kernel exec_path == expected_exe when available (moved during live Tauri in-place update).
+        return bool(not norm_exec or norm_exec == norm_expected)
 
     m_trans = _MACOS_APP_TRANSLOCATION_SIDECAR_RE.fullmatch(norm_real)
     if m_trans:
-        trans_app_name = m_trans.group(1)
-        required_app_name = expected_app_name or "OpenReview Tracker.app"
-        if trans_app_name != required_app_name:
+        if not expected_app_name or m_trans.group(1) != expected_app_name:
             return False
         trans_bundle_root = Path(norm_real).parents[3]  # .../<AppName>.app
         return _macos_bundle_ids_compatible(trans_bundle_root, expected_bundle_id)
@@ -1141,8 +1149,9 @@ def _macos_owner_record_matches(
     owner_record: dict | None,
     *,
     norm_db: str,
+    expected_exe: str | Path | None = None,
 ) -> bool:
-    """Verify a POSIX worker.owner.json matches (pid, start_time, state_db) and optionally exe_path."""
+    """Strictly verify POSIX worker.owner.json matches (pid, start_time, state_db) AND non-empty exe_path."""
     if not isinstance(owner_record, dict) or not norm_db:
         return False
     pid = entry.get("pid")
@@ -1155,11 +1164,16 @@ def _macos_owner_record_matches(
     if not owner_db or owner_db != norm_db:
         return False
     owner_exe = _normalize_compare_path(owner_record.get("exe_path"), platform_name="darwin")
+    if not owner_exe:
+        return False
+    norm_expected = _normalize_compare_path(expected_exe, platform_name="darwin") if expected_exe else ""
+    if norm_expected and owner_exe != norm_expected:
+        return False
     cand_exe = _normalize_compare_path(
         entry.get("exec_path") or entry.get("exe_path"),
         platform_name="darwin",
     )
-    if owner_exe and cand_exe and owner_exe != cand_exe:
+    if cand_exe and owner_exe != cand_exe:
         return False
     return True
 
@@ -1292,7 +1306,9 @@ def find_legacy_orphan_worker_entries(
                 and _windows_creation_times_match(entry.get("start_time"), owner_record.get("start_time"))
             ):
                 proc_db = owner_db
-        elif is_unlinked_macos and _macos_owner_record_matches(entry, owner_record, norm_db=norm_db):
+        elif is_unlinked_macos and _macos_owner_record_matches(
+            entry, owner_record, norm_db=norm_db, expected_exe=expected_exe
+        ):
             owner_matched_macos = True
             if not proc_db:
                 proc_db = norm_db
@@ -1301,12 +1317,12 @@ def find_legacy_orphan_worker_entries(
             if not (proc_db and norm_db and proc_db == norm_db):
                 continue
             if is_unlinked_macos and not owner_matched_macos:
-                # Kernel open-FD vnode proof whenever target_state_db exists on disk (all real
-                # v0.1.0-v0.1.4 desktop workers keep monitor.sqlite3 open continuously).
-                if target_state_db and os.path.exists(target_state_db):
-                    fd_checker = macos_open_fd_fn or _macos_pid_holds_open_file
-                    if not fd_checker(pid, target_state_db):
-                        continue
+                # Mandatory kernel open-FD (st_dev, st_ino) vnode proof: NEVER skip when DB is missing/unstatable!
+                if not target_state_db:
+                    continue
+                fd_checker = macos_open_fd_fn or _macos_pid_holds_open_file
+                if not fd_checker(pid, target_state_db):
+                    continue
         else:
             if not proc_dir and not proc_db:
                 continue
@@ -1367,9 +1383,28 @@ def _read_linux_proc_entry(pid: int) -> dict | None:
             return None
         raw_exe_link = os.readlink(f"/proc/{pid}/exe")
         exe_deleted = False
-        if raw_exe_link.endswith(" (deleted)") and not os.path.exists(raw_exe_link):
-            exe_path = raw_exe_link[: -len(" (deleted)")]
-            exe_deleted = True
+        if raw_exe_link.endswith(" (deleted)"):
+            # Distinguish Linux kernel-deleted vnode (st_nlink == 0 or different inode from disk path)
+            # from a live file whose literal name ends with " (deleted)".
+            is_kernel_deleted = False
+            try:
+                exe_st = os.stat(f"/proc/{pid}/exe")
+                if exe_st.st_nlink == 0:
+                    is_kernel_deleted = True
+                else:
+                    try:
+                        disk_st = os.stat(raw_exe_link)
+                        if (exe_st.st_dev, exe_st.st_ino) != (disk_st.st_dev, disk_st.st_ino):
+                            is_kernel_deleted = True
+                    except OSError:
+                        is_kernel_deleted = True
+            except OSError:
+                is_kernel_deleted = not os.path.exists(raw_exe_link)
+            if is_kernel_deleted:
+                exe_path = raw_exe_link[: -len(" (deleted)")]
+                exe_deleted = True
+            else:
+                exe_path = raw_exe_link
         else:
             exe_path = raw_exe_link
         raw_cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -1554,7 +1589,7 @@ def _read_macos_proc_entry(pid: int) -> dict | None:
     is_unlinked = pidpath is None and pidpath_errno == _errno.ENOENT
     has_sidecar_pidpath = bool(pidpath and pidpath.rsplit("/", 1)[-1].lower() == "openreview-tracker-server")
     has_sidecar_procname = (
-        is_unlinked
+        pidpath is None
         and uid is not None
         and (not hasattr(os, "getuid") or uid == os.getuid())
         and _macos_proc_name_matches(pbi_name, pbi_comm, "openreview-tracker-server")
@@ -2323,37 +2358,50 @@ def cleanup_legacy_orphan_workers(
                 if entry.get("ppid") != 1:
                     continue
                 start_time = entry.get("start_time")
+                entry_uid = entry.get("uid")
+                same_uid = (
+                    not hasattr(os, "getuid")
+                    or (not isinstance(entry_uid, bool) and isinstance(entry_uid, int) and entry_uid == os.getuid())
+                )
+                cand_exe = str(entry.get("exe_path") or "").strip()
+                norm_cand = _normalize_compare_path(cand_exe, platform_name="darwin") if cand_exe else ""
                 if entry.get("unreadable"):
-                    # Keep candidate only if it matches expected_exe / relocated sidecar OR is an unlinked
-                    # same-UID sidecar process OR matches worker.owner.json.
-                    cand_exe = str(entry.get("exe_path") or "").strip()
-                    matches_exe = False
-                    if cand_exe:
-                        norm_cand = _normalize_compare_path(cand_exe, platform_name="darwin")
-                        if not norm_expected or norm_cand == norm_expected:
-                            matches_exe = True
-                        elif _macos_staged_or_translocated_matches(norm_cand, norm_expected):
-                            matches_exe = True
-                    elif entry.get("exe_unlinked") and _macos_proc_name_matches(
+                    # Decoupled candidate deferral (0 signals): retain any ppid==1 candidate with
+                    # sidecar path (including Tauri staging / AppTranslocation even when Info.plist is
+                    # unreadable), OR failed proc_pidpath (ENOENT/EACCES/EPERM) with matching same-UID
+                    # kernel proc name, OR verified worker.owner.json. Ordinary unrelated OS processes
+                    # fail all three checks and are ignored.
+                    matches_candidate = False
+                    if norm_cand:
+                        matches_candidate = _is_macos_sidecar_candidate_path(norm_cand, norm_expected)
+                    elif same_uid and _macos_proc_name_matches(
                         entry.get("pbi_name"), entry.get("pbi_comm"), "openreview-tracker-server"
                     ):
-                        matches_exe = True
-                    if matches_exe or _macos_owner_record_matches(entry, owner_record, norm_db=norm_db):
+                        matches_candidate = True
+                    if matches_candidate or _macos_owner_record_matches(
+                        entry, owner_record, norm_db=norm_db, expected_exe=expected_exe
+                    ):
                         handled_pids.add(pid)
                         _record_alive(pid, start_time)
                     continue
 
-                # Unlinked (ENOENT) macOS candidate that passed kernel proc-name check and was NOT
-                # proven to belong to a foreign DB, but lacked open-FD / STATE_DB proof for termination:
-                # defer fail-closed instead of launching a concurrent worker!
-                if entry.get("exe_unlinked") and _macos_proc_name_matches(
-                    entry.get("pbi_name"), entry.get("pbi_comm"), "openreview-tracker-server"
-                ):
-                    entry_uid = entry.get("uid")
-                    if hasattr(os, "getuid") and (
-                        isinstance(entry_uid, bool) or not isinstance(entry_uid, int) or entry_uid != os.getuid()
-                    ):
-                        continue
+                # Readable candidate that failed strict termination proofs (e.g. unlinked ENOENT lacking
+                # open-FD proof or missing DB, OR Tauri staging / AppTranslocation whose Info.plist could
+                # not be verified): defer fail-closed unless explicitly proven to belong to a foreign DB!
+                is_unverified_unlinked = bool(
+                    entry.get("exe_unlinked")
+                    and same_uid
+                    and _macos_proc_name_matches(
+                        entry.get("pbi_name"), entry.get("pbi_comm"), "openreview-tracker-server"
+                    )
+                )
+                is_unverified_staged = bool(
+                    not entry.get("exe_unlinked")
+                    and norm_cand
+                    and norm_cand != norm_expected
+                    and _is_macos_sidecar_candidate_path(norm_cand, norm_expected)
+                )
+                if is_unverified_unlinked or is_unverified_staged:
                     env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
                     argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name="darwin")
                     env_db = _normalize_compare_path(env.get("STATE_DB"), platform_name="darwin")
@@ -2363,7 +2411,13 @@ def cleanup_legacy_orphan_workers(
                         continue
                     norm_dir = _normalize_compare_path(target_data_dir, platform_name="darwin")
                     env_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name="darwin")
-                    if (proc_db and norm_db and proc_db == norm_db) or (env_dir and norm_dir and env_dir == norm_dir):
+                    if (
+                        (proc_db and norm_db and proc_db == norm_db)
+                        or (env_dir and norm_dir and env_dir == norm_dir)
+                        or _macos_owner_record_matches(
+                            entry, owner_record, norm_db=norm_db, expected_exe=expected_exe
+                        )
+                    ):
                         handled_pids.add(pid)
                         _record_alive(pid, start_time)
 
