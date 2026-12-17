@@ -2664,6 +2664,252 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
                     finally:
                         con_restart.close()
 
+    def test_r7_p1_1_explicit_config_null_rejected_in_cold_start_and_running_desktop_while_omitted_config_allowed(self):
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+        from app import monitor_accounts as ma
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r7p11testsecret"
+        desktop_token = "r7-desktop-token-0123456789abcdef"
+        desktop_headers = {**CSRF, "X-Monitor-Desktop-Token": desktop_token}
+        pid = "P_R7P11"
+        base_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R7P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "5: Borderline"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            enc_path = Path(td) / "settings.enc"
+            key_path = Path(td) / "settings.key"
+
+            # Setup initial Slack channel + baseline + 1 queued Slack outbox row.
+            with TestClient(create_app(td), raise_server_exceptions=False) as client_init:
+                self.assertEqual(
+                    client_init.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                    200,
+                )
+                r_ch = client_init.post(
+                    "/api/notifications/channels",
+                    json={"type": "slack", "name": "Slack R7", "enabled": True, "config": {"webhook_url": slack_url}},
+                    headers=CSRF,
+                )
+                self.assertEqual(r_ch.status_code, 200)
+                slack_ch_id = r_ch.json()["channel"]["id"]
+
+                con_seed = w.connect(str(db_file))
+                try:
+                    w.activate_paper_lifecycle(con_seed, pid)
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False):
+                        w.observe(con_seed, pid, base_snap, silent=True)
+                    with con_seed:
+                        con_seed.execute("DELETE FROM outbox")
+                    w.enqueue_messages(con_seed, ["queued-r7p11"], channel_ids=[slack_ch_id], record_desktop=False)
+                finally:
+                    con_seed.close()
+
+            orig_bytes = enc_path.read_bytes()
+            cipher = Fernet(key_path.read_bytes())
+            orig_payload = json.loads(cipher.decrypt(orig_bytes))
+            null_cfg_payload = dict(orig_payload, config=None)
+            null_cfg_bytes = cipher.encrypt(json.dumps(null_cfg_payload).encode())
+
+            # (a) Managed cold start with explicit {"config": null}: MUST start cleanly (no TypeError),
+            #     preserve SQLite Slack routing & outbox, and hot-reload in SAME lifespan once restored!
+            enc_path.write_bytes(null_cfg_bytes)
+            with TestClient(create_app(td), raise_server_exceptions=False) as client_cold:
+                self.assertEqual(client_cold.get("/api/session").status_code, 503)
+                con_cold = w.connect(str(db_file))
+                try:
+                    self.assertEqual(w.read_channel_routing_state(con_cold)["enabled_channel_ids"], [slack_ch_id])
+                    self.assertEqual(con_cold.execute("SELECT channel_id FROM outbox").fetchall(), [(slack_ch_id,)])
+                finally:
+                    con_cold.close()
+                self.assertEqual(enc_path.read_bytes(), null_cfg_bytes)
+
+                # Restore original settings.enc inside the SAME running lifespan -> hot-reloads cleanly!
+                enc_path.write_bytes(orig_bytes)
+                self.assertEqual(
+                    client_cold.post("/api/login", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                    200,
+                )
+                r_list = client_cold.get("/api/notifications/channels")
+                self.assertEqual(r_list.status_code, 200)
+                self.assertEqual([c["id"] for c in r_list.json()["channels"]], [slack_ch_id])
+
+            # (b) Running desktop mode encountering explicit {"config": null} on disk:
+            #     GET /api/state MUST return HTTP 503 (NOT 200!), NEVER overwrite settings.enc,
+            #     and NEVER wipe SQLite Slack routing or delete the queued Slack outbox row!
+            with patch.dict(
+                os.environ,
+                {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token, "MONITOR_SETTINGS_DIR": td},
+                clear=False,
+            ):
+                with TestClient(create_app(td), raise_server_exceptions=False) as client_desk:
+                    self.assertEqual(client_desk.get("/api/state", headers=desktop_headers).status_code, 200)
+                    enc_path.write_bytes(null_cfg_bytes)
+                    self.assertEqual(client_desk.get("/api/state", headers=desktop_headers).status_code, 503)
+                    self.assertEqual(enc_path.read_bytes(), null_cfg_bytes)
+
+                    con_desk = w.connect(str(db_file))
+                    try:
+                        self.assertEqual(w.read_channel_routing_state(con_desk)["enabled_channel_ids"], [slack_ch_id])
+                        self.assertEqual(con_desk.execute("SELECT channel_id FROM outbox").fetchall(), [(slack_ch_id,)])
+                    finally:
+                        con_desk.close()
+
+                    # Restore original settings.enc in SAME desktop lifespan -> HTTP 200 + queued message delivers!
+                    enc_path.write_bytes(orig_bytes)
+                    r_rec = client_desk.get("/api/state", headers=desktop_headers)
+                    self.assertEqual(r_rec.status_code, 200)
+                    self.assertEqual([c["id"] for c in r_rec.json()["notification_channels"]], [slack_ch_id])
+                    sent = []
+                    con_deliv = w.connect(str(db_file))
+                    try:
+                        with patch(
+                            "app.notifiers.send_channel",
+                            side_effect=lambda ch, body, **kw: sent.append((ch["config"].get("webhook_url"), body)),
+                        ), patch.object(w.stop, "wait"):
+                            w.deliver(con_deliv, now=time.time() + 1000)
+                        self.assertEqual(sent, [(slack_url, "queued-r7p11")])
+                    finally:
+                        con_deliv.close()
+
+            # (c) Control: Valid admin-only settings omitting "config" key MUST still pass strict read!
+            omitted_cfg_bytes = cipher.encrypt(json.dumps({"admin": orig_payload["admin"]}).encode())
+            enc_path.write_bytes(omitted_cfg_bytes)
+            loaded, sig = ma.read_settings_payload(td, strict=True)
+            self.assertIsNotNone(sig)
+            self.assertEqual(loaded, {"admin": orig_payload["admin"]})
+
+    def test_r7_p2_1_cold_start_path_stat_eio_starts_cleanly_in_503_and_recovers_in_same_lifespan(self):
+        import errno
+        from fastapi.testclient import TestClient
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r7p21testsecret"
+        desktop_token = "r7p21-desktop-token-0123456789abcdef"
+        desktop_headers = {**CSRF, "X-Monitor-Desktop-Token": desktop_token}
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            enc_path = Path(td) / "settings.enc"
+
+            with patch.dict(
+                os.environ,
+                {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token, "MONITOR_SETTINGS_DIR": td},
+                clear=False,
+            ):
+                with TestClient(create_app(td), raise_server_exceptions=False) as client1:
+                    self.assertEqual(client1.get("/api/state", headers=desktop_headers).status_code, 200)
+                    r_ch = client1.post(
+                        "/api/notifications/channels",
+                        json={"type": "slack", "name": "Slack StatEIO", "enabled": True, "config": {"webhook_url": slack_url}},
+                        headers=desktop_headers,
+                    )
+                    self.assertEqual(r_ch.status_code, 200)
+                    slack_ch_id = r_ch.json()["channel"]["id"]
+                    con_seed = w.connect(str(db_file))
+                    try:
+                        w.enqueue_messages(con_seed, ["queued-r7p21"], channel_ids=[slack_ch_id], record_desktop=False)
+                    finally:
+                        con_seed.close()
+                orig_bytes = enc_path.read_bytes()
+
+                # Inject OSError(EIO) directly in Path.stat() ONLY for settings.enc during cold start!
+                eio_stat = {"on": True}
+                real_stat = Path.stat
+
+                def _flaky_stat(self_path, *args, **kwargs):
+                    if eio_stat["on"] and self_path.name == "settings.enc":
+                        raise OSError(errno.EIO, "Input/output error")
+                    return real_stat(self_path, *args, **kwargs)
+
+                with patch.object(Path, "stat", _flaky_stat):
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client_stat_eio:
+                        # Cold start MUST NOT crash lifespan; GET /api/state returns HTTP 503!
+                        self.assertEqual(client_stat_eio.get("/api/state", headers=desktop_headers).status_code, 503)
+                        con_chk = w.connect(str(db_file))
+                        try:
+                            self.assertEqual(w.read_channel_routing_state(con_chk)["enabled_channel_ids"], [slack_ch_id])
+                            self.assertEqual(con_chk.execute("SELECT channel_id FROM outbox").fetchall(), [(slack_ch_id,)])
+                        finally:
+                            con_chk.close()
+
+                        # Clear Path.stat EIO inside the SAME running lifespan -> recovers HTTP 200 cleanly!
+                        eio_stat["on"] = False
+                        r_ok = client_stat_eio.get("/api/state", headers=desktop_headers)
+                        self.assertEqual(r_ok.status_code, 200)
+                        self.assertEqual([c["id"] for c in r_ok.json()["notification_channels"]], [slack_ch_id])
+                        self.assertEqual(enc_path.read_bytes(), orig_bytes)
+
+    def test_r7_p2_2_unmanaged_cli_db_with_snapshots_and_meta_upgrades_to_web_setup_cleanly(self):
+        from fastapi.testclient import TestClient
+
+        pid = "P_CLI_UPGRADE"
+        cli_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "CLI Paper"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "7: Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r7p22cliupgrade"
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            enc_path = Path(td) / "settings.enc"
+
+            # Populate an unmanaged CLI database with real snapshots, paper_sync_meta, and legacy_env_cli outbox!
+            con = w.connect(str(db_file))
+            try:
+                with patch.dict(
+                    os.environ,
+                    {"MONITOR_SETTINGS_DIR": "", "FEISHU_WEBHOOK_URL": "https://open.feishu.cn/open-apis/bot/v2/hook/cli-r7"},
+                    clear=False,
+                ):
+                    w.activate_paper_lifecycle(con, pid)
+                    res = w.observe(con, pid, cli_snap)
+                    self.assertTrue(res["notified"])
+                self.assertEqual(con.execute("SELECT count(*) FROM snapshots WHERE paper=?", (pid,)).fetchone()[0], 1)
+                self.assertEqual(con.execute("SELECT count(*) FROM paper_sync_meta WHERE paper=?", (pid,)).fetchone()[0], 1)
+                self.assertEqual(con.execute("SELECT routing_source FROM outbox").fetchone()[0], "legacy_env_cli")
+            finally:
+                con.close()
+            self.assertFalse(enc_path.exists())
+
+            # Upgrade to Web UI on the same directory -> POST /api/setup MUST succeed (HTTP 200, NOT 503!)
+            with TestClient(create_app(td), raise_server_exceptions=False) as client:
+                r_setup = client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF)
+                self.assertEqual(r_setup.status_code, 200, r_setup.text)
+                self.assertTrue(enc_path.exists())
+
+                r_ch = client.post(
+                    "/api/notifications/channels",
+                    json={"type": "slack", "name": "First Slack", "enabled": True, "config": {"webhook_url": slack_url}},
+                    headers=CSRF,
+                )
+                self.assertEqual(r_ch.status_code, 200, r_ch.text)
+
+            # Historical CLI snapshot AND isolated legacy_env_cli outbox row MUST both remain intact!
+            con_after = w.connect(str(db_file))
+            try:
+                self.assertEqual(con_after.execute("SELECT count(*) FROM snapshots WHERE paper=?", (pid,)).fetchone()[0], 1)
+                self.assertEqual(
+                    con_after.execute("SELECT routing_source FROM outbox WHERE routing_source='legacy_env_cli'").fetchall(),
+                    [("legacy_env_cli",)],
+                )
+            finally:
+                con_after.close()
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
