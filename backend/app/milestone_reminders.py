@@ -180,24 +180,20 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
             cur_boot_id = get_system_boot_id()
             now_mono = _time.monotonic()
 
-            def _delete_claimable_reminder_outbox(rem_key: str, rem_oid) -> int:
-                """Delete claimable (unleased/expired-lease) outbox rows for a reminder; return remaining count."""
-                if rem_oid is not None:
-                    q_rows = db.execute(
-                        """SELECT id, next_try, lease_token, lease_boot_id, lease_pid,
-                                  lease_mono_until, lease_owner_start
-                           FROM outbox WHERE id=? OR reminder_id=?""",
-                        (rem_oid, rem_key),
-                    ).fetchall()
-                else:
-                    q_rows = db.execute(
-                        """SELECT id, next_try, lease_token, lease_boot_id, lease_pid,
-                                  lease_mono_until, lease_owner_start
-                           FROM outbox WHERE reminder_id=?""",
-                        (rem_key,),
-                    ).fetchall()
+            def _delete_claimable_reminder_outbox(rem_key: str) -> int:
+                """Delete claimable reminder outbox rows strictly by reminder_id + immutable msg_id.
+
+                NEVER matches by reusable integer outbox.id (prevents deleting unrelated rows on
+                legacy non-AUTOINCREMENT outbox tables after ROWID reuse).
+                """
+                q_rows = db.execute(
+                    """SELECT id, msg_id, next_try, lease_token, lease_boot_id, lease_pid,
+                              lease_mono_until, lease_owner_start
+                       FROM outbox WHERE reminder_id=?""",
+                    (rem_key,),
+                ).fetchall()
                 remaining = 0
-                for q_oid, q_nt, q_tok, q_boot, q_pid, q_mono, q_start in q_rows:
+                for q_oid, q_msg_id, q_nt, q_tok, q_boot, q_pid, q_mono, q_start in q_rows:
                     if (not q_tok) or _is_outbox_row_claimable(
                         q_nt,
                         float(now),
@@ -210,8 +206,8 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                         lease_owner_start=q_start or "",
                     ):
                         db.execute(
-                            "DELETE FROM outbox WHERE id=? AND COALESCE(lease_token, '')=?",
-                            (q_oid, q_tok or ""),
+                            "DELETE FROM outbox WHERE id=? AND reminder_id=? AND COALESCE(msg_id, '')=? AND COALESCE(lease_token, '')=?",
+                            (q_oid, rem_key, q_msg_id or "", q_tok or ""),
                         )
                     else:
                         remaining += 1
@@ -253,7 +249,7 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                     db.execute("UPDATE milestone_reminders SET expires=? WHERE id=?", (expires, key))
                 # Always evaluate expiry / deactivation / cancellation BEFORE desktop-only revocation!
                 if status in {"pending", "queued"} and (key not in active or not paper_ok or now >= expires):
-                    rem_left = _delete_claimable_reminder_outbox(key, oid)
+                    rem_left = _delete_claimable_reminder_outbox(key)
                     if rem_left == 0:
                         db.execute(
                             "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
@@ -264,7 +260,7 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                     # External channels are now disabled while desktop mode remains active: retract any
                     # non-in-flight outbox rows under dispatch lock; if an active transport is already
                     # running, let its settlement update status cleanly.
-                    rem_left = _delete_claimable_reminder_outbox(key, oid)
+                    rem_left = _delete_claimable_reminder_outbox(key)
                     if rem_left == 0:
                         db.execute(
                             "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? WHERE id=?",
@@ -361,7 +357,7 @@ def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
         if should_drop:
             rid = row[0] if row else reminder_id
             def _drop():
-                db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, rid))
+                db.execute("DELETE FROM outbox WHERE reminder_id=?", (rid,))
                 if row is not None:
                     db.execute(
                         "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
@@ -384,7 +380,7 @@ def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
     if row and (_is_paper_irreversibly_inactive(db, row[1]) or now >= row[2]):
         rid = row[0]
         def _drop_legacy():
-            db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, rid))
+            db.execute("DELETE FROM outbox WHERE (id=? AND reminder_id IS NULL) OR reminder_id=?", (oid, rid))
             db.execute(
                 "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
                 (now, rid),
@@ -425,11 +421,8 @@ def cancel_paper_reminders(db, pid, now=None):
             "SELECT id, outbox_id FROM milestone_reminders WHERE paper=? AND status IN ('pending','queued')",
             (pid,),
         ).fetchall()
-        for key, oid in rows:
-            if oid is not None:
-                db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, key))
-            else:
-                db.execute("DELETE FROM outbox WHERE reminder_id=?", (key,))
+        for key, _oid in rows:
+            db.execute("DELETE FROM outbox WHERE reminder_id=?", (key,))
             db.execute(
                 "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
                 (now, key),

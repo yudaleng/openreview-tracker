@@ -1466,6 +1466,46 @@ def _migrate_outbox_paper_ownership(db) -> int:
     return _apply_outbox_paper_backfill(db, updates)
 
 
+def channel_config_hash(ch: dict) -> str:
+    """Deterministic SHA-256 digest of a channel's destination identity and transport config."""
+    if not isinstance(ch, dict):
+        return ""
+    payload = {
+        "id": str(ch.get("id") or ""),
+        "type": str(ch.get("type") or ""),
+        "enabled": bool(ch.get("enabled", True)),
+        "config": ch.get("config") if isinstance(ch.get("config"), dict) else {},
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_channel_hashes(cfg: dict) -> dict[str, str]:
+    """Return {channel_id: sha256_config_digest} for all enabled channels in `cfg`."""
+    from .notifiers import get_enabled_channels
+    hashes: dict[str, str] = {}
+    for ch in get_enabled_channels(cfg if isinstance(cfg, dict) else {}):
+        cid = str(ch.get("id") or "")
+        if cid:
+            hashes[cid] = channel_config_hash(ch)
+    return hashes
+
+
+def settings_routing_fingerprint(cfg: dict) -> str:
+    """Deterministic SHA-256 fingerprint of all channel routing & destination config in `cfg`."""
+    safe_cfg = cfg if isinstance(cfg, dict) else {}
+    hashes = compute_channel_hashes(safe_cfg)
+    payload = {
+        "enabled_channel_ids": sorted(hashes.keys()),
+        "channel_hashes": hashes,
+        "feishu_enabled": bool(safe_cfg.get("feishu_enabled", True)),
+        "webhook": str(safe_cfg.get("webhook") or ""),
+        "feishu_secret": str(safe_cfg.get("feishu_secret") or ""),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _ensure_channel_routing_schema(db) -> None:
     db.execute(
         """CREATE TABLE IF NOT EXISTS channel_routing_state (
@@ -1473,7 +1513,31 @@ def _ensure_channel_routing_schema(db) -> None:
                channel_config_gen INTEGER NOT NULL DEFAULT 0,
                enabled_channel_ids_json TEXT NOT NULL DEFAULT '[]',
                settings_dir_managed INTEGER NOT NULL DEFAULT 0,
-               updated_at REAL NOT NULL DEFAULT 0
+               updated_at REAL NOT NULL DEFAULT 0,
+               channel_hashes_json TEXT NOT NULL DEFAULT '{}',
+               synced_fingerprint TEXT NOT NULL DEFAULT ''
+           )"""
+    )
+    cols = {row[1] for row in db.execute("PRAGMA table_info(channel_routing_state)").fetchall()}
+    for col, ddl in (
+        ("channel_hashes_json", "ALTER TABLE channel_routing_state ADD COLUMN channel_hashes_json TEXT NOT NULL DEFAULT '{}'"),
+        ("synced_fingerprint", "ALTER TABLE channel_routing_state ADD COLUMN synced_fingerprint TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in cols:
+            try:
+                db.execute(ddl)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS pending_channel_sync (
+               id INTEGER PRIMARY KEY CHECK (id = 1),
+               target_fingerprint TEXT NOT NULL,
+               old_enabled_ids_json TEXT NOT NULL DEFAULT '[]',
+               new_enabled_ids_json TEXT NOT NULL DEFAULT '[]',
+               new_channel_hashes_json TEXT NOT NULL DEFAULT '{}',
+               removed_ids_json TEXT NOT NULL DEFAULT '[]',
+               created_at REAL NOT NULL DEFAULT 0
            )"""
     )
 
@@ -1484,11 +1548,21 @@ def read_channel_routing_state(db) -> dict | None:
         return None
     try:
         row = db.execute(
-            "SELECT channel_config_gen, enabled_channel_ids_json, settings_dir_managed "
+            "SELECT channel_config_gen, enabled_channel_ids_json, settings_dir_managed, "
+            "channel_hashes_json, synced_fingerprint "
             "FROM channel_routing_state WHERE id = 1"
         ).fetchone()
     except sqlite3.OperationalError:
-        return None
+        try:
+            legacy = db.execute(
+                "SELECT channel_config_gen, enabled_channel_ids_json, settings_dir_managed "
+                "FROM channel_routing_state WHERE id = 1"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if legacy is None:
+            return None
+        row = (legacy[0], legacy[1], legacy[2], "{}", "")
     if row is None:
         return None
     try:
@@ -1496,11 +1570,134 @@ def read_channel_routing_state(db) -> dict | None:
         enabled_ids = [str(cid) for cid in parsed_ids if isinstance(cid, str) and cid]
     except (TypeError, ValueError):
         enabled_ids = []
+    try:
+        parsed_hashes = json.loads(row[3] or "{}")
+        channel_hashes = (
+            {str(k): str(v) for k, v in parsed_hashes.items() if isinstance(k, str) and k}
+            if isinstance(parsed_hashes, dict)
+            else {}
+        )
+    except (TypeError, ValueError):
+        channel_hashes = {}
     return {
         "channel_config_gen": int(row[0] or 0),
         "enabled_channel_ids": enabled_ids,
         "settings_dir_managed": bool(row[2]),
+        "channel_hashes": channel_hashes,
+        "synced_fingerprint": str(row[4] or ""),
     }
+
+
+def read_pending_channel_sync(db) -> dict | None:
+    """Return any crash/commit-interrupted 2-phase channel sync intent, or None."""
+    if db is None:
+        return None
+    try:
+        row = db.execute(
+            "SELECT target_fingerprint, old_enabled_ids_json, new_enabled_ids_json, "
+            "new_channel_hashes_json, removed_ids_json, created_at "
+            "FROM pending_channel_sync WHERE id = 1"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    def _loads(text, default):
+        try:
+            val = json.loads(text)
+            return val if isinstance(val, type(default)) else default
+        except (TypeError, ValueError):
+            return default
+    return {
+        "target_fingerprint": str(row[0] or ""),
+        "old_enabled_ids": [str(x) for x in _loads(row[1], []) if isinstance(x, str) and x],
+        "new_enabled_ids": [str(x) for x in _loads(row[2], []) if isinstance(x, str) and x],
+        "new_channel_hashes": {
+            str(k): str(v)
+            for k, v in _loads(row[3], {}).items()
+            if isinstance(k, str) and k
+        },
+        "removed_ids": [str(x) for x in _loads(row[4], []) if isinstance(x, str) and x],
+        "created_at": float(row[5] or 0.0),
+    }
+
+
+def has_pending_channel_sync(db) -> bool:
+    if db is None:
+        return False
+    try:
+        row = db.execute("SELECT 1 FROM pending_channel_sync WHERE id = 1").fetchone()
+        return row is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def mark_pending_channel_sync(
+    db,
+    *,
+    target_fingerprint: str,
+    old_enabled_ids: list[str],
+    new_enabled_ids: list[str],
+    new_channel_hashes: dict[str, str],
+    removed_ids: set[str] | list[str] | None = None,
+    now: float | None = None,
+) -> None:
+    """Tx1 of 2-phase channel publish: record pending sync intent BEFORE os.replace(settings.enc)."""
+    _ensure_channel_routing_schema(db)
+    now_ts = float(time.time() if now is None else now)
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        db.execute(
+            """INSERT INTO pending_channel_sync(
+                   id, target_fingerprint, old_enabled_ids_json, new_enabled_ids_json,
+                   new_channel_hashes_json, removed_ids_json, created_at
+               ) VALUES (1, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                   target_fingerprint=excluded.target_fingerprint,
+                   old_enabled_ids_json=excluded.old_enabled_ids_json,
+                   new_enabled_ids_json=excluded.new_enabled_ids_json,
+                   new_channel_hashes_json=excluded.new_channel_hashes_json,
+                   removed_ids_json=excluded.removed_ids_json,
+                   created_at=excluded.created_at""",
+            (
+                str(target_fingerprint or ""),
+                json.dumps(list(old_enabled_ids or []), separators=(",", ":")),
+                json.dumps(list(new_enabled_ids or []), separators=(",", ":")),
+                json.dumps(dict(new_channel_hashes or {}), sort_keys=True, separators=(",", ":")),
+                json.dumps(sorted(str(x) for x in (removed_ids or ()) if x), separators=(",", ":")),
+                now_ts,
+            ),
+        )
+        if started_tx:
+            db.commit()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
+
+
+def clear_pending_channel_sync(db) -> None:
+    """Compensating Tx: remove pending_channel_sync intent when settings.enc os.replace did not occur."""
+    if db is None:
+        return
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        db.execute("DELETE FROM pending_channel_sync WHERE id = 1")
+        if started_tx:
+            db.commit()
+    except sqlite3.OperationalError:
+        if started_tx and db.in_transaction:
+            db.rollback()
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def _prune_claimable_outbox_rows_in_tx(
@@ -1574,12 +1771,14 @@ def sync_channel_routing_state_in_tx(
     db,
     *,
     enabled_channel_ids: list[str],
+    channel_hashes: dict[str, str] | None = None,
+    synced_fingerprint: str = "",
     settings_dir_managed: bool = True,
     old_enabled_ids: list[str] | None = None,
     prune_removed_ids: set[str] | None = None,
     now: float | None = None,
 ) -> tuple[int, int]:
-    """Atomically advance channel_config_gen, persist enabled channels, and prune stale outbox rows.
+    """Atomically advance channel_config_gen, persist enabled channels & config hashes, and prune stale outbox rows.
 
     Caller MUST hold Level 1 (settings.lock) -> Level 2 (outbox_dispatch.lock) -> Level 3 (BEGIN IMMEDIATE).
     Returns (new_channel_config_gen, pruned_outbox_count).
@@ -1590,21 +1789,45 @@ def sync_channel_routing_state_in_tx(
     prev_gen = prev["channel_config_gen"] if prev else 0
     prev_enabled = prev["enabled_channel_ids"] if prev else []
     prev_managed = prev["settings_dir_managed"] if prev else False
+    prev_hashes = prev.get("channel_hashes", {}) if prev else {}
+    prev_fp = prev.get("synced_fingerprint", "") if prev else ""
 
     clean_new = list(dict.fromkeys(str(cid) for cid in (enabled_channel_ids or []) if isinstance(cid, str) and cid))
+    clean_hashes = (
+        {cid: str(channel_hashes.get(cid) or "") for cid in clean_new}
+        if isinstance(channel_hashes, dict)
+        else {cid: str(prev_hashes.get(cid) or "") for cid in clean_new if cid in prev_hashes}
+    )
     eff_old = list(prev_enabled) if old_enabled_ids is None else [str(cid) for cid in old_enabled_ids if cid]
-    changed = (prev is None) or (clean_new != prev_enabled) or (bool(settings_dir_managed) != prev_managed)
+    changed = (
+        (prev is None)
+        or (clean_new != prev_enabled)
+        or (clean_hashes != prev_hashes)
+        or (bool(settings_dir_managed) != prev_managed)
+        or (bool(synced_fingerprint) and synced_fingerprint != prev_fp)
+    )
     next_gen = prev_gen + 1 if changed else prev_gen
 
     db.execute(
-        """INSERT INTO channel_routing_state(id, channel_config_gen, enabled_channel_ids_json, settings_dir_managed, updated_at)
-           VALUES (1, ?, ?, ?, ?)
+        """INSERT INTO channel_routing_state(
+               id, channel_config_gen, enabled_channel_ids_json, settings_dir_managed,
+               updated_at, channel_hashes_json, synced_fingerprint
+           ) VALUES (1, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
                channel_config_gen=excluded.channel_config_gen,
                enabled_channel_ids_json=excluded.enabled_channel_ids_json,
                settings_dir_managed=excluded.settings_dir_managed,
-               updated_at=excluded.updated_at""",
-        (next_gen, json.dumps(clean_new, separators=(",", ":")), 1 if settings_dir_managed else 0, now_ts),
+               updated_at=excluded.updated_at,
+               channel_hashes_json=excluded.channel_hashes_json,
+               synced_fingerprint=excluded.synced_fingerprint""",
+        (
+            next_gen,
+            json.dumps(clean_new, separators=(",", ":")),
+            1 if settings_dir_managed else 0,
+            now_ts,
+            json.dumps(clean_hashes, sort_keys=True, separators=(",", ":")),
+            str(synced_fingerprint or ""),
+        ),
     )
 
     targets_to_prune: set[str] = set()
@@ -1622,6 +1845,81 @@ def sync_channel_routing_state_in_tx(
         preserve_legacy_env_cli=True,
     )
     return next_gen, pruned
+
+
+def finalize_channel_sync_in_tx(
+    db,
+    *,
+    enabled_channel_ids: list[str],
+    channel_hashes: dict[str, str] | None = None,
+    synced_fingerprint: str = "",
+    settings_dir_managed: bool = True,
+    old_enabled_ids: list[str] | None = None,
+    prune_removed_ids: set[str] | None = None,
+    now: float | None = None,
+) -> tuple[int, int]:
+    """Tx2 of 2-phase channel publish: sync routing state, prune stale outbox, and clear pending intent."""
+    res = sync_channel_routing_state_in_tx(
+        db,
+        enabled_channel_ids=enabled_channel_ids,
+        channel_hashes=channel_hashes,
+        synced_fingerprint=synced_fingerprint,
+        settings_dir_managed=settings_dir_managed,
+        old_enabled_ids=old_enabled_ids,
+        prune_removed_ids=prune_removed_ids,
+        now=now,
+    )
+    db.execute("DELETE FROM pending_channel_sync WHERE id = 1")
+    return res
+
+
+def reconcile_channel_routing_state_from_dir(settings_dir: str | Path, db_path: str | Path | None) -> str:
+    """Reconcile any crash/commit-interrupted pending_channel_sync under strict 1 -> 2 -> 3 lock order.
+
+    Returns 'none', 'rolled_forward', or 'rolled_back'.
+    """
+    if not settings_dir or not db_path:
+        return "none"
+    from .monitor_accounts import read_settings_payload, settings_file_lock
+    from .notifiers import get_enabled_channels
+    from .platform_compat import outbox_dispatch_lock
+
+    with settings_file_lock(settings_dir, exclusive=True):
+        with outbox_dispatch_lock(db_path):
+            with closing(connect(str(db_path))) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    pending = read_pending_channel_sync(db)
+                    if pending is None:
+                        db.commit()
+                        return "none"
+                    try:
+                        data, _ = read_settings_payload(settings_dir, locked=False)
+                        disk_cfg = data.get("config", {}) if isinstance(data, dict) else {}
+                    except Exception:
+                        disk_cfg = {}
+                    disk_fp = settings_routing_fingerprint(disk_cfg)
+                    if disk_fp == pending["target_fingerprint"]:
+                        disk_enabled = [ch["id"] for ch in get_enabled_channels(disk_cfg) if ch.get("id")]
+                        disk_hashes = compute_channel_hashes(disk_cfg)
+                        finalize_channel_sync_in_tx(
+                            db,
+                            enabled_channel_ids=disk_enabled,
+                            channel_hashes=disk_hashes,
+                            synced_fingerprint=disk_fp,
+                            settings_dir_managed=True,
+                            old_enabled_ids=pending["old_enabled_ids"],
+                            prune_removed_ids=set(pending["removed_ids"]),
+                        )
+                        db.commit()
+                        return "rolled_forward"
+                    db.execute("DELETE FROM pending_channel_sync WHERE id = 1")
+                    db.commit()
+                    return "rolled_back"
+                except Exception:
+                    if db.in_transaction:
+                        db.rollback()
+                    raise
 
 
 def _ensure_outbox_columns(db):
@@ -1895,70 +2193,81 @@ def _enqueue_messages_in_tx(
     desktop_route="",
 ):
     """Transactional outbox + desktop_events insert using pre-resolved channel_ids (NEVER touches settings.lock)."""
-    routing_state = read_channel_routing_state(db)
-    channel_gen = 0
-    managed = False
-    if routing_state is not None:
-        channel_gen = int(routing_state["channel_config_gen"])
-        managed = bool(routing_state["settings_dir_managed"])
-    if channel_ids is None:
-        if managed and routing_state is not None:
-            resolved_ids = list(routing_state["enabled_channel_ids"])
-        else:
-            resolved_ids = [""]
-    else:
-        resolved_ids = list(channel_ids)
-    if managed and routing_state is not None:
-        # Authoritative SQLite routing state gate: reject late producers that resolved channels
-        # before a channel was disabled/deleted, and never enqueue unrouted '' under managed settings.
-        allowed_set = set(routing_state["enabled_channel_ids"])
-        resolved_ids = [cid for cid in resolved_ids if cid and cid in allowed_set]
-    eff_paper_id = str(paper_id or desktop_paper_id or "")
-    eff_lifecycle_id = int(lifecycle_id) if lifecycle_id is not None and int(lifecycle_id) > 0 else 0
-    rows = []
-    for body in messages:
-        for cid in resolved_ids:
-            if cid:
-                rsrc = "channel"
-            elif not managed and not os.getenv("MONITOR_SETTINGS_DIR"):
-                rsrc = "legacy_env_cli"
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        routing_state = read_channel_routing_state(db)
+        channel_gen = 0
+        managed = False
+        if routing_state is not None:
+            channel_gen = int(routing_state["channel_config_gen"])
+            managed = bool(routing_state["settings_dir_managed"])
+        if channel_ids is None:
+            if managed and routing_state is not None:
+                resolved_ids = list(routing_state["enabled_channel_ids"])
             else:
-                rsrc = "unrouted"
-            rows.append((body, cid, reminder_id, rsrc))
-    first_oid = None
-    for body, cid, rid, rsrc in rows:
-        try:
-            cur = db.execute(
-                "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token, paper_id, lifecycle_id, channel_config_gen, routing_source) "
-                "VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)",
-                (body, cid, rid, secrets.token_hex(16), eff_paper_id, eff_lifecycle_id, channel_gen, rsrc),
-            )
-        except sqlite3.OperationalError:
+                resolved_ids = [""]
+        else:
+            resolved_ids = list(channel_ids)
+        if managed and routing_state is not None:
+            # Authoritative SQLite routing state gate inside BEGIN IMMEDIATE: reject late producers that
+            # resolved channels before a channel was disabled/deleted, and never enqueue unrouted '' under managed settings.
+            allowed_set = set(routing_state["enabled_channel_ids"])
+            resolved_ids = [cid for cid in resolved_ids if cid and cid in allowed_set]
+        eff_paper_id = str(paper_id or desktop_paper_id or "")
+        eff_lifecycle_id = int(lifecycle_id) if lifecycle_id is not None and int(lifecycle_id) > 0 else 0
+        rows = []
+        for body in messages:
+            for cid in resolved_ids:
+                if cid:
+                    rsrc = "channel"
+                elif not managed and not os.getenv("MONITOR_SETTINGS_DIR"):
+                    rsrc = "legacy_env_cli"
+                else:
+                    rsrc = "unrouted"
+                rows.append((body, cid, reminder_id, rsrc))
+        first_oid = None
+        for body, cid, rid, rsrc in rows:
             try:
                 cur = db.execute(
-                    "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token, paper_id, lifecycle_id) "
-                    "VALUES (?, ?, ?, ?, '', ?, ?)",
-                    (body, cid, rid, secrets.token_hex(16), eff_paper_id, eff_lifecycle_id),
+                    "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token, paper_id, lifecycle_id, channel_config_gen, routing_source) "
+                    "VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)",
+                    (body, cid, rid, secrets.token_hex(16), eff_paper_id, eff_lifecycle_id, channel_gen, rsrc),
                 )
             except sqlite3.OperationalError:
-                cur = db.execute(
-                    "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token) VALUES (?, ?, ?, ?, '')",
-                    (body, cid, rid, secrets.token_hex(16)),
-                )
-        if first_oid is None:
-            first_oid = cur.lastrowid
-    if record_desktop and messages:
-        from .notifiers import record_desktop_event_from_message
-        record_desktop_event_from_message(
-            db,
-            messages[0],
-            paper_id=desktop_paper_id,
-            kind=desktop_kind,
-            route=desktop_route,
-            lifecycle_id=eff_lifecycle_id,
-            commit=False,
-        )
-    return first_oid
+                try:
+                    cur = db.execute(
+                        "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token, paper_id, lifecycle_id) "
+                        "VALUES (?, ?, ?, ?, '', ?, ?)",
+                        (body, cid, rid, secrets.token_hex(16), eff_paper_id, eff_lifecycle_id),
+                    )
+                except sqlite3.OperationalError:
+                    cur = db.execute(
+                        "INSERT INTO outbox(body, channel_id, reminder_id, msg_id, lease_token) VALUES (?, ?, ?, ?, '')",
+                        (body, cid, rid, secrets.token_hex(16)),
+                    )
+            if first_oid is None:
+                first_oid = cur.lastrowid
+        if record_desktop and messages:
+            from .notifiers import record_desktop_event_from_message
+            record_desktop_event_from_message(
+                db,
+                messages[0],
+                paper_id=desktop_paper_id,
+                kind=desktop_kind,
+                route=desktop_route,
+                lifecycle_id=eff_lifecycle_id,
+                commit=False,
+            )
+        if started_tx:
+            db.commit()
+        return first_oid
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def enqueue_messages(
@@ -2521,6 +2830,10 @@ def _claim_next_due_outbox_row(
         db.commit()
     db.execute("BEGIN IMMEDIATE")
     try:
+        if has_pending_channel_sync(db):
+            # Pending 2-phase channel publish/reconciliation: pause delivery cleanly.
+            db.commit()
+            return None
         after_id = 0
         for _ in range(500):
             try:
@@ -2559,13 +2872,18 @@ def _claim_next_due_outbox_row(
             routing_state = read_channel_routing_state(db)
             if routing_state is not None and routing_state["settings_dir_managed"]:
                 enabled_set = set(routing_state["enabled_channel_ids"])
+                is_legacy_cli_isolated = (
+                    enforce_unrouted_gate
+                    and (channel_id == "")
+                    and (str(row_routing_source or "") == "legacy_env_cli")
+                )
                 is_unrouted_stale = (
                     enforce_unrouted_gate
                     and (channel_id == "")
                     and (str(row_routing_source or "") != "legacy_env_cli")
                 )
                 is_channel_disabled = bool(channel_id) and (channel_id not in enabled_set)
-                if is_unrouted_stale or is_channel_disabled:
+                if is_legacy_cli_isolated or is_unrouted_stale or is_channel_disabled:
                     if is_unrouted_stale and _is_outbox_row_claimable(
                         next_try,
                         float(now),
@@ -2730,6 +3048,7 @@ def _verify_outbox_ready_for_transport(
     reminder_id: str | None = None,
     now: float | None = None,
     enforce_unrouted_gate: bool = True,
+    expected_channel_hash: str | None = None,
 ) -> tuple[bool, str]:
     """Pre-transport linearization gate executed immediately before EVERY send_fn() invocation.
 
@@ -2763,13 +3082,21 @@ def _verify_outbox_ready_for_transport(
     row_channel_id = str(row[5] or "")
     row_routing_source = str(row[6] or "")
 
+    if has_pending_channel_sync(db):
+        return False, "pending_channel_sync"
     routing_state = read_channel_routing_state(db)
     if routing_state is not None and routing_state["settings_dir_managed"]:
         enabled_set = set(routing_state["enabled_channel_ids"])
-        if enforce_unrouted_gate and row_channel_id == "" and row_routing_source != "legacy_env_cli":
+        if enforce_unrouted_gate and row_channel_id == "":
+            if row_routing_source == "legacy_env_cli":
+                return False, "legacy_cli_isolated"
             return False, "channel_revoked"
         if row_channel_id and row_channel_id not in enabled_set:
             return False, "channel_revoked"
+        if row_channel_id and expected_channel_hash:
+            current_hash = routing_state.get("channel_hashes", {}).get(row_channel_id, "")
+            if current_hash and current_hash != expected_channel_hash:
+                return False, "channel_config_changed"
 
     rem = None
     if eff_reminder_id:
@@ -2812,6 +3139,7 @@ def _deliver_single_channel(
     *,
     lease_seconds=_OUTBOX_CLAIM_LEASE_SECONDS,
     enforce_unrouted_gate: bool = True,
+    expected_channel_hash: str | None = None,
 ):
     from .milestone_reminders import mark_sent
     for _ in range(20):
@@ -2862,6 +3190,7 @@ def _deliver_single_channel(
                         reminder_id=reminder_id,
                         now=gate_now,
                         enforce_unrouted_gate=enforce_unrouted_gate,
+                        expected_channel_hash=expected_channel_hash,
                     )
                     if ready and not stop.is_set():
                         send_fn(body)
@@ -2889,7 +3218,13 @@ def _deliver_single_channel(
                         (oid, msg_id, lease_token),
                     )
                 continue
-            if cancelled_reason in {"stop", "pending_delete"}:
+            if cancelled_reason in {
+                "stop",
+                "pending_delete",
+                "pending_channel_sync",
+                "channel_config_changed",
+                "legacy_cli_isolated",
+            }:
                 with db:
                     db.execute(
                         """UPDATE outbox
@@ -2898,7 +3233,12 @@ def _deliver_single_channel(
                            WHERE id=? AND msg_id=? AND lease_token=?""",
                         (oid, msg_id, lease_token),
                     )
-                if cancelled_reason == "stop":
+                if cancelled_reason in {
+                    "stop",
+                    "pending_channel_sync",
+                    "channel_config_changed",
+                    "legacy_cli_isolated",
+                }:
                     break
                 continue
             # missing_or_revoked: row already purged/reclaimed elsewhere
@@ -2942,36 +3282,34 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
         return
 
     from .notifiers import load_runtime_channels, send_channel
+    settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
+    if settings_dir and has_pending_channel_sync(db):
+        # Strictly outside outbox_dispatch_lock (1: settings.lock -> 2: outbox_dispatch.lock -> 3: SQLite).
+        reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+    if has_pending_channel_sync(db):
+        return
+
     active_list = load_runtime_channels() if channels is None else [ch for ch in channels if ch.get("enabled", True)]
     active_by_id = {ch["id"]: ch for ch in active_list if ch.get("id")}
     env_feishu = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
+    routing_state = read_channel_routing_state(db)
+    is_managed_db = bool(settings_dir) or bool(routing_state and routing_state["settings_dir_managed"])
 
     for channel_id in distinct_channels:
         if stop.is_set():
             break
         if channel_id == "":
-            # Legacy outbox rows without channel_id: fan out to default/env Feishu or first enabled channel.
-            if env_feishu and (not active_by_id or not os.getenv("MONITOR_SETTINGS_DIR")):
+            # Strict legacy_env_cli isolation: channel_id == '' may ONLY deliver to an explicit
+            # FEISHU_WEBHOOK_URL in unmanaged CLI mode, NEVER forwarded to newly created managed channels!
+            if env_feishu and not is_managed_db:
                 _deliver_single_channel(db, channel_id, send_feishu, now, realtime, lease_seconds=eff_lease)
-            elif active_list:
-                ch = active_list[0]
-                if ch["type"] == "feishu" and env_feishu and not os.getenv("MONITOR_SETTINGS_DIR"):
-                    _deliver_single_channel(db, channel_id, send_feishu, now, realtime, lease_seconds=eff_lease)
-                else:
-                    _deliver_single_channel(
-                        db,
-                        channel_id,
-                        lambda body, _ch=ch: send_channel(_ch, body, urlopen_fn=urlopen, verify_dns=_ch["type"] in {"webhook", "bark", "email"}),
-                        now,
-                        realtime,
-                        lease_seconds=eff_lease,
-                    )
             continue
 
         ch = active_by_id.get(channel_id)
         if not ch:
             # Channel disabled or deleted; keep row untouched without blocking other channels.
             continue
+        ch_hash = channel_config_hash(ch)
         _deliver_single_channel(
             db,
             channel_id,
@@ -2979,6 +3317,7 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
             now,
             realtime,
             lease_seconds=eff_lease,
+            expected_channel_hash=ch_hash,
         )
 
 

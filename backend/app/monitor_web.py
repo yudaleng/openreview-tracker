@@ -25,21 +25,28 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .feishu_worker import (
     activate_paper_lifecycle,
     allocate_fetch_generation,
+    clear_pending_channel_sync,
     clear_pending_paper_delete,
     clear_silent_resync,
+    compute_channel_hashes,
     connect as connect_state_db,
+    finalize_channel_sync_in_tx,
     finalize_paper_delete,
     get_paper_lifecycle_map,
+    has_pending_channel_sync,
     hydrate_snapshot_timestamps,
     load_all_snapshots,
     load_snapshot,
+    mark_pending_channel_sync,
     mark_pending_paper_delete,
     paper_id,
     pending_silent_resyncs,
     prune_unrouted_outbox,
     read_channel_routing_state,
+    read_pending_channel_sync,
     read_transaction,
     set_silent_resync,
+    settings_routing_fingerprint,
     sync_channel_routing_state_in_tx,
     tombstone_paper_generation,
 )
@@ -389,22 +396,79 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
     return summary
 
 
+def reconcile_pending_channel_sync_unlocked(store: Store) -> str:
+    """Reconcile any crash/commit-interrupted 2-phase channel publish while caller holds settings.lock (Level 1).
+
+    Returns 'none', 'rolled_forward', or 'rolled_back'.
+    """
+    store.reload_unlocked()
+    dbfile = store.directory / "monitor.sqlite3"
+    if not dbfile.exists():
+        return "none"
+    with closing(connect_state_db(str(dbfile))) as probe_db:
+        if not has_pending_channel_sync(probe_db):
+            return "none"
+    cfg = store.data.get("config", {})
+    disk_fp = settings_routing_fingerprint(cfg)
+    disk_enabled = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
+    disk_hashes = compute_channel_hashes(cfg)
+    with outbox_dispatch_lock(dbfile):
+        with closing(connect_state_db(str(dbfile))) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                pending = read_pending_channel_sync(db)
+                if pending is None:
+                    db.commit()
+                    return "none"
+                if disk_fp == pending["target_fingerprint"]:
+                    finalize_channel_sync_in_tx(
+                        db,
+                        enabled_channel_ids=disk_enabled,
+                        channel_hashes=disk_hashes,
+                        synced_fingerprint=disk_fp,
+                        settings_dir_managed=True,
+                        old_enabled_ids=pending["old_enabled_ids"],
+                        prune_removed_ids=set(pending["removed_ids"]),
+                    )
+                    db.commit()
+                    return "rolled_forward"
+                db.execute("DELETE FROM pending_channel_sync WHERE id = 1")
+                db.commit()
+                return "rolled_back"
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+
+def reconcile_channel_routing_state(store: Store) -> str:
+    """Acquire Level 1 settings.lock and reconcile any interrupted 2-phase channel publish."""
+    with settings_file_lock(store.directory, exclusive=True):
+        return reconcile_pending_channel_sync_unlocked(store)
+
+
 def sync_channel_routing_state_from_store(store: Store) -> None:
     """Initialize/sync SQLite channel_routing_state with current settings under strict 1 -> 2 -> 3 lock order."""
     dbfile = store.directory / "monitor.sqlite3"
     with settings_file_lock(store.directory, exclusive=True):
+        reconcile_pending_channel_sync_unlocked(store)
         cfg = store.data.get("config", {})
         enabled_ids = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
-        # Fast steady-state path: if DB already exists, routing state matches, and no unrouted rows
-        # need startup pruning, avoid blocking FastAPI lifespan on an in-flight outbox_dispatch_lock.
+        channel_hashes = compute_channel_hashes(cfg)
+        current_fp = settings_routing_fingerprint(cfg)
+        # Fast steady-state path: if DB already exists, routing state + hashes + fingerprint match,
+        # and no unrouted rows need startup pruning, avoid blocking lifespan on outbox_dispatch_lock.
         if dbfile.exists():
             try:
                 with closing(connect_state_db(str(dbfile))) as db:
                     cur_state = read_channel_routing_state(db)
                     if (
                         cur_state is not None
+                        and not has_pending_channel_sync(db)
                         and cur_state["settings_dir_managed"]
                         and cur_state["enabled_channel_ids"] == enabled_ids
+                        and cur_state.get("channel_hashes", {}) == channel_hashes
+                        and cur_state.get("synced_fingerprint", "") == current_fp
                     ):
                         if enabled_ids:
                             return
@@ -422,6 +486,8 @@ def sync_channel_routing_state_from_store(store: Store) -> None:
                     sync_channel_routing_state_in_tx(
                         db,
                         enabled_channel_ids=enabled_ids,
+                        channel_hashes=channel_hashes,
+                        synced_fingerprint=current_fp,
                         settings_dir_managed=True,
                         old_enabled_ids=enabled_ids,
                     )
@@ -433,37 +499,63 @@ def sync_channel_routing_state_from_store(store: Store) -> None:
 
 
 def commit_channel_config_change(store: Store, mutate_fn, *, deleted_channel_ids: set[str] | None = None):
-    """Atomically publish channel settings + SQLite channel_config_gen + outbox pruning.
+    """2-phase crash- & commit-failure-recoverable channel publish protocol.
 
     Enforces universal lock hierarchy:
       Level 1: settings.lock (exclusive)
       Level 2: outbox_dispatch.lock (exclusive)
       Level 3: SQLite BEGIN IMMEDIATE
-    Writes settings.enc ONLY while holding all three locks inside uncommitted BEGIN IMMEDIATE,
-    so no worker can observe new channels before stale outbox rows are pruned, and any DB or
-    disk error rolls back cleanly without swallowing exceptions or returning HTTP 200.
+    Phase 1 (Tx1): persist pending_channel_sync intent BEFORE os.replace(settings.enc).
+    Commit point: store.save_unlocked() (atomic os.replace of settings.enc).
+      - On os.replace failure: compensating Tx removes pending_channel_sync and restores store.data.
+    Phase 2 (Tx2): bump channel_config_gen, persist enabled_channel_ids & channel_hashes,
+      prune stale/removed outbox rows, and delete pending_channel_sync.
+      - On Tx2 / db.commit() failure: keep pending_channel_sync (pausing deliver() until reconciled),
+        reload store from disk so memory matches settings.enc (no split-brain _disk_sig), and raise!
     """
     dbfile = store.directory / "monitor.sqlite3"
     with settings_file_lock(store.directory, exclusive=True):
+        reconcile_pending_channel_sync_unlocked(store)
         original_data = copy.deepcopy(store.data)
         old_cfg = original_data.get("config", {})
         old_enabled_ids = [ch["id"] for ch in get_enabled_channels(old_cfg) if ch.get("id")]
+        saved_to_disk = False
         try:
             result = mutate_fn(store.data)
             new_cfg = store.data.get("config", {})
             new_enabled_ids = [ch["id"] for ch in get_enabled_channels(new_cfg) if ch.get("id")]
+            new_hashes = compute_channel_hashes(new_cfg)
+            target_fp = settings_routing_fingerprint(new_cfg)
             with outbox_dispatch_lock(dbfile):
                 with closing(connect_state_db(str(dbfile))) as db:
+                    # Phase 1 (Tx1): durable pending_channel_sync intent BEFORE os.replace.
+                    mark_pending_channel_sync(
+                        db,
+                        target_fingerprint=target_fp,
+                        old_enabled_ids=old_enabled_ids,
+                        new_enabled_ids=new_enabled_ids,
+                        new_channel_hashes=new_hashes,
+                        removed_ids=deleted_channel_ids,
+                    )
+                    # Atomic file replace (commit point).
+                    try:
+                        store.save_unlocked()
+                        saved_to_disk = True
+                    except Exception:
+                        clear_pending_channel_sync(db)
+                        raise
+                    # Phase 2 (Tx2): sync routing state + hashes + prune outbox + clear pending intent.
                     db.execute("BEGIN IMMEDIATE")
                     try:
-                        sync_channel_routing_state_in_tx(
+                        finalize_channel_sync_in_tx(
                             db,
                             enabled_channel_ids=new_enabled_ids,
+                            channel_hashes=new_hashes,
+                            synced_fingerprint=target_fp,
                             settings_dir_managed=True,
                             old_enabled_ids=old_enabled_ids,
                             prune_removed_ids=deleted_channel_ids,
                         )
-                        store.save_unlocked()
                         db.commit()
                     except Exception:
                         if db.in_transaction:
@@ -471,7 +563,17 @@ def commit_channel_config_change(store: Store, mutate_fn, *, deleted_channel_ids
                         raise
             return result
         except Exception:
-            store.data = original_data
+            if saved_to_disk:
+                # settings.enc is already committed on disk and pending_channel_sync remains in SQLite
+                # for automatic roll-forward reconciliation: sync memory with disk instead of splitting.
+                store._disk_sig = None
+                try:
+                    store.reload_unlocked()
+                except Exception:
+                    pass
+            else:
+                store.data = original_data
+                store._disk_sig = settings_file_signature(store.path)
             raise
 
 
@@ -2093,13 +2195,19 @@ def create_app(directory=None, static_dir=None):
     @app.get("/api/events", dependencies=[Depends(require_admin)])
     def desktop_events(since_id: int = 0, limit: int = 50):
         dbfile = app.state.store.directory / "monitor.sqlite3"
+        safe_since = max(0, int(since_id))
         if not dbfile.exists():
-            return {"events": [], "latest_event_id": 0}
+            return {
+                "events": [],
+                "latest_event_id": safe_since,
+                "next_cursor": safe_since,
+                "high_watermark": 0,
+            }
         try:
             with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)) as db:
                 return fetch_desktop_events(db, since_id=since_id, limit=limit)
-        except sqlite3.OperationalError:
-            return {"events": [], "latest_event_id": 0}
+        except sqlite3.Error:
+            raise HTTPException(503, "Desktop events temporarily unavailable.")
 
     @app.get("/api/version/check", dependencies=[Depends(require_admin)])
     def version_check():
