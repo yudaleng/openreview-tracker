@@ -1,5 +1,6 @@
 """Saved OpenReview accounts, locked encrypted settings I/O, and per-paper credential selection."""
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -49,6 +50,37 @@ def settings_file_signature(path):
         return None
 
 
+def inspect_managed_directory_artifacts(directory) -> tuple[bool, bool, bool]:
+    """Inspect managed encryption/session files in `directory`.
+
+    Returns (has_settings_key, has_session_cache, stat_error):
+    - has_settings_key: True if `settings.key` exists on disk.
+    - has_session_cache: True if `openreview-sessions.enc` exists on disk.
+    - stat_error: True if stat'ing either file raised a non-ENOENT OSError (e.g. EIO/EACCES).
+    """
+    if not directory:
+        return False, False, False
+    root = Path(directory)
+    found = []
+    stat_error = False
+    for artifact in ("settings.key", "openreview-sessions.enc"):
+        try:
+            (root / artifact).stat()
+            found.append(True)
+        except FileNotFoundError:
+            found.append(False)
+        except OSError:
+            found.append(False)
+            stat_error = True
+    return found[0], found[1], stat_error
+
+
+def has_managed_directory_artifacts(directory) -> bool:
+    """Return True if managed encryption/session artifacts exist or fail to stat."""
+    has_key, has_sessions, stat_error = inspect_managed_directory_artifacts(directory)
+    return has_key or has_sessions or stat_error
+
+
 @contextmanager
 def settings_file_lock(directory, *, exclusive=True):
     """Cross-process advisory lock coordinating settings.enc reads and atomic writes."""
@@ -58,20 +90,39 @@ def settings_file_lock(directory, *, exclusive=True):
         yield
 
 
-def read_settings_payload(directory, *, cipher=None, locked=True):
-    """Read and decrypt settings.enc, returning (data_dict, stat_signature)."""
+def read_settings_payload(directory, *, cipher=None, locked=True, strict=False, return_digest=False):
+    """Read and decrypt settings.enc, returning (data_dict, stat_signature) — or
+    (data_dict, stat_signature, raw_sha256_hex) when return_digest=True.
+
+    When strict=True:
+    - Missing settings.enc returns (None, None) (or (None, None, None)) instead of folding to ({}, None).
+    - Non-dict decrypted JSON payloads (or non-dict config fields) raise ValueError
+      instead of silently folding to {}.
+    """
     root = Path(directory)
     enc_path = root / "settings.enc"
     key_path = root / "settings.key"
 
     def _read():
-        if not enc_path.exists():
-            return {}, None
+        try:
+            st = enc_path.stat()
+        except FileNotFoundError:
+            if return_digest:
+                return (None, None, None) if strict else ({}, None, None)
+            return (None, None) if strict else ({}, None)
         active_cipher = cipher or Fernet(key_path.read_bytes())
-        sig = settings_file_signature(enc_path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         raw = enc_path.read_bytes()
+        raw_digest = hashlib.sha256(raw).hexdigest() if return_digest else None
         data = json.loads(active_cipher.decrypt(raw))
-        return (data if isinstance(data, dict) else {}), sig
+        if not isinstance(data, dict):
+            if strict:
+                raise ValueError("settings.enc payload must be a JSON object")
+            return ({}, sig, raw_digest) if return_digest else ({}, sig)
+        if strict:
+            if "config" in data and not isinstance(data["config"], dict):
+                raise ValueError("settings.enc config must be a JSON object")
+        return (data, sig, raw_digest) if return_digest else (data, sig)
 
     if not locked:
         return _read()

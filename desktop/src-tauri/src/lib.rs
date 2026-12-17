@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,26 @@ struct DesktopEventsResponse {
     events: Vec<DesktopEventItem>,
     #[serde(default)]
     latest_event_id: i64,
+    #[serde(default)]
+    next_cursor: Option<i64>,
+    #[serde(default)]
+    bootstrap_cursor: Option<i64>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    high_watermark: Option<i64>,
+}
+
+impl DesktopEventsResponse {
+    fn confirmable_cursor(&self) -> i64 {
+        self.next_cursor.unwrap_or(self.latest_event_id)
+    }
+
+    fn bootstrap_cursor_value(&self) -> i64 {
+        // Respect the server's paused Tx1 barrier on initial startup bootstrap;
+        // NEVER jump directly to raw high_watermark when bootstrap_cursor is absent.
+        self.bootstrap_cursor
+            .unwrap_or_else(|| self.confirmable_cursor())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -428,6 +448,7 @@ struct DesktopState {
     locale: AppLocale,
     labels: Labels,
     last_popover_blur: Option<Instant>,
+    tray_epoch: u64,
 }
 
 struct ManagedSidecar {
@@ -539,11 +560,14 @@ impl DesktopState {
             locale,
             labels: labels_for(locale),
             last_popover_blur: None,
+            tray_epoch: 0,
         }
     }
 
-    fn tray_snapshot(&self) -> TraySnapshot {
+    fn tray_snapshot(&mut self) -> TraySnapshot {
+        self.tray_epoch = self.tray_epoch.saturating_add(1);
         TraySnapshot {
+            epoch: self.tray_epoch,
             open_label: self.open_menu_label(),
             sync_label: self.labels.sync_now,
             sync_enabled: self.active_count > 0,
@@ -705,6 +729,7 @@ impl DesktopState {
 
 #[derive(Debug, Clone)]
 struct TraySnapshot {
+    epoch: u64,
     open_label: String,
     sync_label: &'static str,
     sync_enabled: bool,
@@ -718,8 +743,28 @@ struct TraySnapshot {
     unread_count: usize,
 }
 
+#[derive(Clone, Default)]
+struct TrayMainThreadGate {
+    last_applied_epoch: Arc<AtomicU64>,
+}
+
+impl TrayMainThreadGate {
+    /// Lock-free monotonic epoch guard executed strictly on the Tauri main thread.
+    /// Holds ZERO mutexes across `apply_fn`, eliminating any AB-BA deadlock with main-thread UI callbacks.
+    fn try_apply_on_main_thread<F: FnOnce()>(&self, epoch: u64, apply_fn: F) -> bool {
+        let prev = self.last_applied_epoch.load(Ordering::Acquire);
+        if epoch <= prev {
+            return false;
+        }
+        self.last_applied_epoch.store(epoch, Ordering::Release);
+        apply_fn();
+        true
+    }
+}
+
 #[derive(Clone)]
 struct TrayHandles {
+    app: AppHandle,
     open_item: MenuItem<Wry>,
     sync_item: MenuItem<Wry>,
     toggle_item: MenuItem<Wry>,
@@ -727,28 +772,41 @@ struct TrayHandles {
     update_item: MenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     tray: TrayIcon<Wry>,
+    apply_gate: TrayMainThreadGate,
 }
 
 impl TrayHandles {
     fn apply_snapshot(&self, snap: &TraySnapshot) {
-        let _ = self.open_item.set_text(&snap.open_label);
-        let _ = self.sync_item.set_text(snap.sync_label);
-        let _ = self.sync_item.set_enabled(snap.sync_enabled);
-        let _ = self.toggle_item.set_text(snap.toggle_label);
-        let _ = self.toggle_item.set_enabled(snap.toggle_enabled);
-        let _ = self.autostart_item.set_text(snap.autostart_label);
-        let _ = self.autostart_item.set_checked(snap.autostart_checked);
-        let _ = self.update_item.set_text(snap.update_label);
-        let _ = self.quit_item.set_text(snap.quit_label);
-        let _ = self.tray.set_tooltip(Some(&snap.tooltip));
-        #[cfg(target_os = "macos")]
-        {
-            if snap.unread_count > 0 {
-                let _ = self.tray.set_title(Some(format!("{}", snap.unread_count)));
-            } else {
-                let _ = self.tray.set_title(Some(""));
-            }
-        }
+        let handles = self.clone();
+        let snap_owned = snap.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            handles
+                .apply_gate
+                .try_apply_on_main_thread(snap_owned.epoch, || {
+                    let _ = handles.open_item.set_text(&snap_owned.open_label);
+                    let _ = handles.sync_item.set_text(snap_owned.sync_label);
+                    let _ = handles.sync_item.set_enabled(snap_owned.sync_enabled);
+                    let _ = handles.toggle_item.set_text(snap_owned.toggle_label);
+                    let _ = handles.toggle_item.set_enabled(snap_owned.toggle_enabled);
+                    let _ = handles.autostart_item.set_text(snap_owned.autostart_label);
+                    let _ = handles
+                        .autostart_item
+                        .set_checked(snap_owned.autostart_checked);
+                    let _ = handles.update_item.set_text(snap_owned.update_label);
+                    let _ = handles.quit_item.set_text(snap_owned.quit_label);
+                    let _ = handles.tray.set_tooltip(Some(&snap_owned.tooltip));
+                    #[cfg(target_os = "macos")]
+                    {
+                        if snap_owned.unread_count > 0 {
+                            let _ = handles
+                                .tray
+                                .set_title(Some(format!("{}", snap_owned.unread_count)));
+                        } else {
+                            let _ = handles.tray.set_title(Some(""));
+                        }
+                    }
+                });
+        });
     }
 }
 
@@ -1252,6 +1310,24 @@ fn build_sidecar_command(
     cmd
 }
 
+fn mark_sidecar_exited_if_current(
+    shared: &Arc<Mutex<DesktopState>>,
+    generation: u64,
+) -> Option<TraySnapshot> {
+    shared.lock().ok().and_then(|mut guard| {
+        if guard.sidecar_generation == generation {
+            guard.base_url = None;
+            guard.running = false;
+            // Advance sidecar_generation immediately so any in-flight /api/state or /api/events
+            // response from the exited sidecar is strictly rejected and cannot flip running back to true.
+            guard.sidecar_generation = guard.sidecar_generation.saturating_add(1);
+            Some(guard.tray_snapshot())
+        } else {
+            None
+        }
+    })
+}
+
 async fn run_sidecar_lifecycle(
     sidecar_exe: PathBuf,
     data_dir_str: String,
@@ -1352,6 +1428,7 @@ async fn run_sidecar_lifecycle(
         return;
     };
     let mut reader = BufReader::new(stdout).lines();
+    let mut published_generation: Option<u64> = None;
 
     while let Ok(Some(line)) = reader.next_line().await {
         let trimmed = line.trim();
@@ -1360,6 +1437,7 @@ async fn run_sidecar_lifecycle(
                 let tray_snap = ready_shared.lock().ok().map(|mut guard| {
                     guard.base_url = Some(signal.url.clone());
                     guard.sidecar_generation = guard.sidecar_generation.saturating_add(1);
+                    published_generation = Some(guard.sidecar_generation);
                     guard.tray_snapshot()
                 });
                 if let Some(snap) = tray_snap {
@@ -1401,6 +1479,14 @@ async fn run_sidecar_lifecycle(
                     let _ = tx.send(Ok(signal.url.clone()));
                 }
             }
+        }
+    }
+
+    // If the sidecar exited unexpectedly while still the active generation, reflect the stopped
+    // state in the tray immediately instead of leaving stale "running" status behind.
+    if let Some(generation) = published_generation {
+        if let Some(snap) = mark_sidecar_exited_if_current(&ready_shared, generation) {
+            ready_handles.apply_snapshot(&snap);
         }
     }
 
@@ -1565,8 +1651,42 @@ async fn post_sidecar_action(
         .await;
 }
 
+fn apply_api_state_response(
+    shared: &Arc<Mutex<DesktopState>>,
+    request_generation: u64,
+    payload: &ApiStateResponse,
+) -> (Option<(PathBuf, AppLocale)>, Option<TraySnapshot>) {
+    let error_count = payload
+        .monitors
+        .iter()
+        .filter(|m| m.status != "archived" && m.failures > 0)
+        .count();
+    let Ok(mut guard) = shared.lock() else {
+        return (None, None);
+    };
+    if guard.sidecar_generation != request_generation || guard.base_url.is_none() {
+        return (None, None);
+    }
+    guard.active_count = payload.active_count;
+    guard.enabled = payload.enabled;
+    guard.running = payload.running;
+    guard.error_count = error_count;
+    let mut persist = None;
+    if let Some(raw_lang) = payload.language.as_deref() {
+        if let Some(loc) = match_supported_locale(raw_lang) {
+            if guard.locale != loc {
+                guard.set_locale(loc);
+                if let Some(dir) = guard.data_dir.clone() {
+                    persist = Some((dir, loc));
+                }
+            }
+        }
+    }
+    (persist, Some(guard.tray_snapshot()))
+}
+
 /// Atomically claim strictly-new desktop events under `shared` lock, verifying `sidecar_generation`
-/// and advancing `last_event_id` monotonically BEFORE any OS notifications are shown outside the lock.
+/// and active `base_url`, advancing `last_event_id` monotonically BEFORE OS notifications are shown.
 fn claim_desktop_events_from_payload(
     shared: &Arc<Mutex<DesktopState>>,
     request_generation: u64,
@@ -1577,16 +1697,17 @@ fn claim_desktop_events_from_payload(
     let Ok(mut guard) = shared.lock() else {
         return (Vec::new(), None);
     };
-    if guard.sidecar_generation != request_generation {
+    if guard.sidecar_generation != request_generation || guard.base_url.is_none() {
         return (Vec::new(), None);
     }
     if was_initial_sync || guard.last_event_id.is_none() {
         let current = guard.last_event_id.unwrap_or(0);
-        guard.last_event_id = Some(current.max(payload.latest_event_id));
+        guard.last_event_id = Some(current.max(payload.bootstrap_cursor_value()));
         return (Vec::new(), None);
     }
 
     let current_cursor = guard.last_event_id.unwrap_or(0);
+    let confirmable = payload.confirmable_cursor();
     let mut claimed: Vec<DesktopEventItem> = payload
         .events
         .into_iter()
@@ -1596,9 +1717,7 @@ fn claim_desktop_events_from_payload(
     claimed.dedup_by_key(|ev| ev.id);
 
     let max_claimed_id = claimed.last().map(|ev| ev.id).unwrap_or(current_cursor);
-    let next_cursor = current_cursor
-        .max(payload.latest_event_id)
-        .max(max_claimed_id);
+    let next_cursor = current_cursor.max(confirmable).max(max_claimed_id);
     guard.last_event_id = Some(next_cursor);
 
     let tray_snap = if !claimed.is_empty() && !main_focused {
@@ -1637,37 +1756,8 @@ async fn poll_sidecar_once(
     {
         if resp.status().is_success() {
             if let Ok(payload) = resp.json::<ApiStateResponse>().await {
-                let error_count = payload
-                    .monitors
-                    .iter()
-                    .filter(|m| m.status != "archived" && m.failures > 0)
-                    .count();
-                let (locale_to_save, tray_snap) = {
-                    if let Ok(mut guard) = shared.lock() {
-                        if guard.sidecar_generation != request_generation {
-                            (None, None)
-                        } else {
-                            guard.active_count = payload.active_count;
-                            guard.enabled = payload.enabled;
-                            guard.running = payload.running;
-                            guard.error_count = error_count;
-                            let mut persist = None;
-                            if let Some(raw_lang) = payload.language.as_deref() {
-                                if let Some(loc) = match_supported_locale(raw_lang) {
-                                    if guard.locale != loc {
-                                        guard.set_locale(loc);
-                                        if let Some(dir) = guard.data_dir.clone() {
-                                            persist = Some((dir, loc));
-                                        }
-                                    }
-                                }
-                            }
-                            (persist, Some(guard.tray_snapshot()))
-                        }
-                    } else {
-                        (None, None)
-                    }
-                };
+                let (locale_to_save, tray_snap) =
+                    apply_api_state_response(shared, request_generation, &payload);
                 if let Some((dir, loc)) = locale_to_save {
                     save_persisted_locale(&dir, loc);
                 }
@@ -2440,6 +2530,7 @@ pub fn run() {
 
             let tray = tray_builder.build(app)?;
             let handles = TrayHandles {
+                app: app.handle().clone(),
                 open_item,
                 sync_item,
                 toggle_item,
@@ -2447,8 +2538,9 @@ pub fn run() {
                 update_item,
                 quit_item,
                 tray: tray.clone(),
+                apply_gate: TrayMainThreadGate::default(),
             };
-            let init_snap = shared_setup.lock().ok().map(|guard| guard.tray_snapshot());
+            let init_snap = shared_setup.lock().ok().map(|mut guard| guard.tray_snapshot());
             if let Some(snap) = init_snap {
                 handles.apply_snapshot(&snap);
             }
@@ -3398,6 +3490,7 @@ mod tests {
             {
                 let mut guard = shared.lock().unwrap();
                 guard.sidecar_generation = 2;
+                guard.base_url = Some("http://127.0.0.1:18765".into());
                 guard.last_event_id = Some(41);
             }
 
@@ -3408,6 +3501,9 @@ mod tests {
                     body: "Reviewer A updated 8 -> 9".into(),
                 }],
                 latest_event_id: 42,
+                next_cursor: Some(42),
+                bootstrap_cursor: Some(42),
+                high_watermark: Some(42),
             };
 
             let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -3459,6 +3555,9 @@ mod tests {
                     body: "Already seen".into(),
                 }],
                 latest_event_id: 40,
+                next_cursor: Some(40),
+                bootstrap_cursor: Some(40),
+                high_watermark: Some(40),
             };
             let (ev_old, snap_old) =
                 claim_desktop_events_from_payload(&shared, 2, false, stale_cursor_payload, false);
@@ -3478,6 +3577,9 @@ mod tests {
                     body: "Should be ignored".into(),
                 }],
                 latest_event_id: 43,
+                next_cursor: Some(43),
+                bootstrap_cursor: Some(43),
+                high_watermark: Some(43),
             };
             let (ev_gen, snap_gen) =
                 claim_desktop_events_from_payload(&shared, 1, false, stale_gen_payload, false);
@@ -3497,5 +3599,201 @@ mod tests {
                 .await
                 .expect("stored notify permit must wake polling loop immediately");
         });
+    }
+
+    #[test]
+    fn mark_sidecar_exited_invalidates_generation_rejects_late_polls_and_orders_tray_epochs() {
+        let shared = Arc::new(Mutex::new(DesktopState::new("tok".into(), AppLocale::En)));
+        let earlier_running_snap = {
+            let mut guard = shared.lock().unwrap();
+            guard.sidecar_generation = 3;
+            guard.base_url = Some("http://127.0.0.1:18888".into());
+            guard.running = true;
+            guard.last_event_id = Some(10);
+            guard.tray_snapshot()
+        };
+
+        // Stale generation 2 exiting late must NOT clobber active generation 3.
+        assert!(mark_sidecar_exited_if_current(&shared, 2).is_none());
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.sidecar_generation, 3);
+            assert!(guard.running);
+            assert_eq!(guard.base_url.as_deref(), Some("http://127.0.0.1:18888"));
+        }
+
+        // Matching generation 3 exiting clears running & base_url AND advances sidecar_generation (3 -> 4).
+        let stopped_snap = mark_sidecar_exited_if_current(&shared, 3).expect("must emit stopped snapshot");
+        assert!(stopped_snap.epoch > earlier_running_snap.epoch);
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.sidecar_generation, 4);
+            assert!(!guard.running);
+            assert!(guard.base_url.is_none());
+        }
+
+        // Late in-flight /api/state response captured with generation=3 MUST be rejected (running stays false!).
+        let late_state = ApiStateResponse {
+            active_count: 2,
+            enabled: true,
+            running: true,
+            language: Some("en".into()),
+            monitors: Vec::new(),
+        };
+        let (persist_late, snap_late) = apply_api_state_response(&shared, 3, &late_state);
+        assert!(persist_late.is_none());
+        assert!(snap_late.is_none());
+        {
+            let guard = shared.lock().unwrap();
+            assert!(!guard.running);
+            assert!(guard.base_url.is_none());
+        }
+
+        // Late in-flight /api/events response captured with generation=3 MUST also be rejected.
+        let late_events = DesktopEventsResponse {
+            events: vec![DesktopEventItem {
+                id: 11,
+                title: "Late".into(),
+                body: "After exit".into(),
+            }],
+            latest_event_id: 11,
+            next_cursor: Some(11),
+            bootstrap_cursor: Some(11),
+            high_watermark: Some(11),
+        };
+        let (claimed_late, ev_snap_late) =
+            claim_desktop_events_from_payload(&shared, 3, false, late_events, false);
+        assert!(claimed_late.is_empty());
+        assert!(ev_snap_late.is_none());
+
+        // Lock-free main-thread gate drops out-of-order and duplicate epochs without holding any mutex.
+        let gate = TrayMainThreadGate::default();
+        let mut applied_epochs = Vec::new();
+        assert!(gate.try_apply_on_main_thread(stopped_snap.epoch, || {
+            applied_epochs.push(stopped_snap.epoch)
+        }));
+        assert!(!gate.try_apply_on_main_thread(earlier_running_snap.epoch, || {
+            applied_epochs.push(earlier_running_snap.epoch)
+        }));
+        assert!(!gate.try_apply_on_main_thread(stopped_snap.epoch, || {
+            applied_epochs.push(stopped_snap.epoch)
+        }));
+        assert_eq!(applied_epochs, vec![stopped_snap.epoch]);
+    }
+
+    #[test]
+    fn desktop_events_pagination_advances_to_next_cursor_and_bootstrap_respects_paused_barrier() {
+        let shared = Arc::new(Mutex::new(DesktopState::new("tok".into(), AppLocale::En)));
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.sidecar_generation = 1;
+            guard.base_url = Some("http://127.0.0.1:18889".into());
+            guard.last_event_id = None;
+        }
+        // 1) Startup bootstrap WITH a paused Tx1 event at id=1 (high_watermark=2, bootstrap_cursor=0):
+        //    MUST stop at 0 (NOT jump to 2!) so rollback later delivers both events 1 and 2.
+        let paused_boot = DesktopEventsResponse {
+            events: Vec::new(),
+            latest_event_id: 0,
+            next_cursor: Some(0),
+            bootstrap_cursor: Some(0),
+            high_watermark: Some(2),
+        };
+        let (pb_ev, _) = claim_desktop_events_from_payload(&shared, 1, true, paused_boot, false);
+        assert!(pb_ev.is_empty());
+        assert_eq!(shared.lock().unwrap().last_event_id, Some(0));
+
+        // 2) Startup bootstrap WITHOUT any paused Tx1 (bootstrap_cursor=25, high_watermark=25):
+        //    initializes cursor cleanly to 25 (skips historical backlog cleanly).
+        {
+            shared.lock().unwrap().last_event_id = None;
+        }
+        let boot_payload = DesktopEventsResponse {
+            events: vec![DesktopEventItem {
+                id: 1,
+                title: "Old".into(),
+                body: "Hist".into(),
+            }],
+            latest_event_id: 1,
+            next_cursor: Some(1),
+            bootstrap_cursor: Some(25),
+            high_watermark: Some(25),
+        };
+        let (boot_ev, _) = claim_desktop_events_from_payload(&shared, 1, true, boot_payload, false);
+        assert!(boot_ev.is_empty());
+        assert_eq!(shared.lock().unwrap().last_event_id, Some(25));
+
+        // 3) Paginated poll (25 new events 26..=50, limit=20 -> next_cursor=45, high_watermark=50):
+        //    MUST advance ONLY to 45, never skipping 46..=50!
+        let page1_events: Vec<DesktopEventItem> = (26..=45)
+            .map(|id| DesktopEventItem {
+                id,
+                title: format!("Ev {}", id),
+                body: "b".into(),
+            })
+            .collect();
+        let page1 = DesktopEventsResponse {
+            events: page1_events,
+            latest_event_id: 45,
+            next_cursor: Some(45),
+            bootstrap_cursor: Some(50),
+            high_watermark: Some(50),
+        };
+        let (c1, _) = claim_desktop_events_from_payload(&shared, 1, false, page1, true);
+        assert_eq!(c1.len(), 20);
+        assert_eq!(shared.lock().unwrap().last_event_id, Some(45));
+
+        let page2_events: Vec<DesktopEventItem> = (46..=50)
+            .map(|id| DesktopEventItem {
+                id,
+                title: format!("Ev {}", id),
+                body: "b".into(),
+            })
+            .collect();
+        let page2 = DesktopEventsResponse {
+            events: page2_events,
+            latest_event_id: 50,
+            next_cursor: Some(50),
+            bootstrap_cursor: Some(50),
+            high_watermark: Some(50),
+        };
+        let (c2, _) = claim_desktop_events_from_payload(&shared, 1, false, page2, true);
+        assert_eq!(c2.len(), 5);
+        assert_eq!(shared.lock().unwrap().last_event_id, Some(50));
+    }
+
+    #[test]
+    fn tray_main_thread_dispatch_never_deadlocks_between_background_enqueue_and_main_callback() {
+        // Model Tauri's main-thread queue: background thread posts a tray update while a main-thread
+        // UI callback (e.g. Focused / menu click) runs concurrently and applies a newer epoch.
+        // Because TrayMainThreadGate holds ZERO mutexes, neither thread can ever AB-BA deadlock.
+        let gate = TrayMainThreadGate::default();
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let applied = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let gate_bg = gate.clone();
+        let applied_bg = Arc::clone(&applied);
+        let bg_handle = std::thread::spawn(move || {
+            // Background thread enqueues epoch 3 asynchronously (zero locks held).
+            let g = gate_bg.clone();
+            let a = Arc::clone(&applied_bg);
+            tx.send(Box::new(move || {
+                g.try_apply_on_main_thread(3, || {
+                    a.lock().unwrap().push(3);
+                });
+            }))
+            .unwrap();
+        });
+        bg_handle.join().unwrap();
+
+        // Main thread handles a concurrent Focused/menu callback with newer epoch 5 FIRST,
+        // then drains the queued background closure (epoch 3) -> epoch 3 dropped cleanly, 0 deadlock!
+        gate.try_apply_on_main_thread(5, || {
+            applied.lock().unwrap().push(5);
+        });
+        while let Ok(task) = rx.try_recv() {
+            task();
+        }
+        assert_eq!(*applied.lock().unwrap(), vec![5]);
     }
 }

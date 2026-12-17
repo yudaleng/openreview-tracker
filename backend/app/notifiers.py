@@ -1260,9 +1260,22 @@ def initialize_desktop_events(db) -> None:
             kind TEXT NOT NULL,
             title TEXT NOT NULL,
             body TEXT NOT NULL,
-            route TEXT NOT NULL DEFAULT '/'
+            route TEXT NOT NULL DEFAULT '/',
+            lifecycle_id INTEGER NOT NULL DEFAULT 0,
+            revoked INTEGER NOT NULL DEFAULT 0
         )"""
     )
+    cols = {row[1] for row in db.execute("PRAGMA table_info(desktop_events)").fetchall()}
+    for col, ddl in (
+        ("lifecycle_id", "ALTER TABLE desktop_events ADD COLUMN lifecycle_id INTEGER NOT NULL DEFAULT 0"),
+        ("revoked", "ALTER TABLE desktop_events ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in cols:
+            try:
+                db.execute(ddl)
+            except Exception as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
     db.commit()
 
 
@@ -1274,15 +1287,24 @@ def record_desktop_event(
     title: str,
     body: str,
     route: str = "/",
+    lifecycle_id: int = 0,
     created_at: float | None = None,
     commit: bool = False,
 ) -> int:
     """Append a desktop event and retain only the latest DESKTOP_EVENTS_LIMIT rows."""
     ts = float(time.time() if created_at is None else created_at)
-    cur = db.execute(
-        "INSERT INTO desktop_events(created_at, paper_id, kind, title, body, route) VALUES (?, ?, ?, ?, ?, ?)",
-        (ts, str(paper_id or ""), str(kind or "update"), str(title)[:240], str(body)[:1200], str(route or "/")),
-    )
+    eff_lc = int(lifecycle_id) if lifecycle_id and int(lifecycle_id) > 0 else 0
+    try:
+        cur = db.execute(
+            "INSERT INTO desktop_events(created_at, paper_id, kind, title, body, route, lifecycle_id, revoked) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            (ts, str(paper_id or ""), str(kind or "update"), str(title)[:240], str(body)[:1200], str(route or "/"), eff_lc),
+        )
+    except Exception:
+        cur = db.execute(
+            "INSERT INTO desktop_events(created_at, paper_id, kind, title, body, route) VALUES (?, ?, ?, ?, ?, ?)",
+            (ts, str(paper_id or ""), str(kind or "update"), str(title)[:240], str(body)[:1200], str(route or "/")),
+        )
     event_id = int(cur.lastrowid)
     db.execute(
         "DELETE FROM desktop_events WHERE id NOT IN (SELECT id FROM desktop_events ORDER BY id DESC LIMIT ?)",
@@ -1293,7 +1315,17 @@ def record_desktop_event(
     return event_id
 
 
-def record_desktop_event_from_message(db, message: str | dict[str, Any], *, paper_id: str = "", kind: str = "", route: str = "", created_at: float | None = None, commit: bool = False) -> int:
+def record_desktop_event_from_message(
+    db,
+    message: str | dict[str, Any],
+    *,
+    paper_id: str = "",
+    kind: str = "",
+    route: str = "",
+    lifecycle_id: int = 0,
+    created_at: float | None = None,
+    commit: bool = False,
+) -> int:
     event = extract_event_from_message(message)
     pid = paper_id or event.get("paper_id") or ""
     ev_kind = kind or event.get("kind") or "update"
@@ -1305,24 +1337,94 @@ def record_desktop_event_from_message(db, message: str | dict[str, Any], *, pape
         title=event["title"],
         body=event["body"] or event["title"],
         route=ev_route,
+        lifecycle_id=lifecycle_id,
         created_at=created_at,
         commit=commit,
     )
 
 
 def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str, Any]:
+    """Read deliverable desktop events and confirmable cursor inside one atomic SQLite read snapshot.
+
+    - Never falls back to unfiltered queries on DB errors (revoked/inactive/paused events cannot leak).
+    - Separates `next_cursor` (safe confirmable cursor: stops at last returned row when page is full
+      and strictly before `min_paused_id` when a reversible Tx1 delete is pending) from `high_watermark`
+      (table MAX(id), used only on initial startup bootstrap).
+    """
     capped_limit = max(1, min(int(limit), DESKTOP_EVENTS_LIMIT))
     since = max(0, int(since_id))
+    started_tx = not bool(getattr(db, "in_transaction", False))
+    if started_tx:
+        db.execute("BEGIN")
     try:
+        tables = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "desktop_events" not in tables:
+            return {
+                "events": [],
+                "latest_event_id": since,
+                "next_cursor": since,
+                "bootstrap_cursor": 0,
+                "high_watermark": 0,
+            }
         latest_row = db.execute("SELECT COALESCE(MAX(id), 0) FROM desktop_events").fetchone()
-        latest_id = int(latest_row[0]) if latest_row else 0
-        rows = db.execute(
-            "SELECT id, created_at, paper_id, kind, title, body, route "
-            "FROM desktop_events WHERE id > ? ORDER BY id ASC LIMIT ?",
-            (since, capped_limit),
-        ).fetchall()
-    except Exception:
-        return {"events": [], "latest_event_id": 0}
+        high_watermark = int(latest_row[0]) if latest_row else 0
+
+        has_pending_table = "pending_paper_deletes" in tables
+        has_sync_meta = "paper_sync_meta" in tables
+
+        min_paused_id: int | None = None
+        min_paused_id_all: int | None = None
+        if has_pending_table:
+            paused_row = db.execute(
+                """SELECT MIN(e.id)
+                   FROM desktop_events e
+                   WHERE e.id > ?
+                     AND COALESCE(e.revoked, 0) = 0
+                     AND e.paper_id != ''
+                     AND EXISTS (SELECT 1 FROM pending_paper_deletes p WHERE p.paper = e.paper_id)""",
+                (since,),
+            ).fetchone()
+            if paused_row and paused_row[0] is not None:
+                min_paused_id = int(paused_row[0])
+            paused_all_row = db.execute(
+                """SELECT MIN(e.id)
+                   FROM desktop_events e
+                   WHERE COALESCE(e.revoked, 0) = 0
+                     AND e.paper_id != ''
+                     AND EXISTS (SELECT 1 FROM pending_paper_deletes p WHERE p.paper = e.paper_id)""",
+            ).fetchone()
+            if paused_all_row and paused_all_row[0] is not None:
+                min_paused_id_all = int(paused_all_row[0])
+
+        where_parts = ["e.id > ?", "COALESCE(e.revoked, 0) = 0"]
+        params: list[Any] = [since]
+        if min_paused_id is not None:
+            where_parts.append("e.id < ?")
+            params.append(min_paused_id)
+        if has_sync_meta:
+            where_parts.append(
+                "(e.paper_id = '' OR NOT EXISTS (SELECT 1 FROM paper_sync_meta m WHERE m.paper = e.paper_id) "
+                "OR EXISTS (SELECT 1 FROM paper_sync_meta m WHERE m.paper = e.paper_id AND m.active = 1 "
+                "AND (COALESCE(e.lifecycle_id, 0) = 0 OR e.lifecycle_id = m.lifecycle_id)))"
+            )
+        sql = (
+            "SELECT e.id, e.created_at, e.paper_id, e.kind, e.title, e.body, e.route, COALESCE(e.lifecycle_id, 0) "
+            "FROM desktop_events e "
+            f"WHERE {' AND '.join(where_parts)} "
+            "ORDER BY e.id ASC LIMIT ?"
+        )
+        params.append(capped_limit)
+        rows = db.execute(sql, tuple(params)).fetchall()
+    finally:
+        if started_tx and getattr(db, "in_transaction", False):
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
     events = [
         {
             "id": int(r[0]),
@@ -1332,23 +1434,66 @@ def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str,
             "title": r[4],
             "body": r[5],
             "route": r[6],
+            "lifecycle_id": int(r[7] or 0),
         }
         for r in rows
     ]
-    return {"events": events, "latest_event_id": latest_id}
+    if len(events) >= capped_limit:
+        # Page filled: advance confirmable cursor ONLY to the last returned row (never skip remaining rows).
+        next_cursor = max(since, events[-1]["id"])
+    elif min_paused_id is not None:
+        # Reversible Tx1 pending delete barrier: never cross min_paused_id.
+        last_ev = events[-1]["id"] if events else since
+        next_cursor = max(since, last_ev, min_paused_id - 1)
+    else:
+        # All deliverable rows returned and zero paused events in this consistent snapshot:
+        # safe to advance past permanently revoked/deleted rows up to high_watermark.
+        next_cursor = max(since, high_watermark)
+    bootstrap_cursor = max(0, min_paused_id_all - 1) if min_paused_id_all is not None else high_watermark
+    return {
+        "events": events,
+        "latest_event_id": next_cursor,
+        "next_cursor": next_cursor,
+        "bootstrap_cursor": bootstrap_cursor,
+        "high_watermark": high_watermark,
+    }
 
 
-def load_runtime_channels() -> list[dict[str, Any]]:
-    """Load enabled notification channels from MONITOR_SETTINGS_DIR or legacy env vars."""
-    directory = os.getenv("MONITOR_SETTINGS_DIR")
+class ManagedSettingsMissingError(FileNotFoundError):
+    """Raised in managed mode when settings.enc does not currently exist on disk."""
+
+
+def load_runtime_channels(
+    *,
+    raise_on_error: bool = False,
+    raise_on_missing: bool = False,
+) -> list[dict[str, Any]]:
+    """Load enabled notification channels from MONITOR_SETTINGS_DIR or legacy env vars.
+
+    In managed mode (MONITOR_SETTINGS_DIR set), NEVER fall back to startup FEISHU_WEBHOOK_URL env var
+    when settings.enc cannot be read or decrypted.
+    """
+    directory = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
     if directory:
         try:
             from .monitor_accounts import read_settings_payload
-            data, _ = read_settings_payload(directory)
-            cfg = data.get("config", {})
+            data, sig = read_settings_payload(directory, strict=True)
+            if sig is None:
+                if raise_on_missing:
+                    raise ManagedSettingsMissingError(f"Managed settings.enc missing in {directory}")
+                return []
+            if not isinstance(data, dict):
+                raise ValueError("Invalid settings payload")
+            if "config" in data and not isinstance(data["config"], dict):
+                raise ValueError("Invalid settings config")
+            cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
             return get_enabled_channels(cfg)
+        except ManagedSettingsMissingError:
+            raise
         except Exception:
-            pass
+            if raise_on_error:
+                raise
+            return []
     webhook = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
     if webhook:
         return [{

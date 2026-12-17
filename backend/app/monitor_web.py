@@ -25,19 +25,30 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .feishu_worker import (
     activate_paper_lifecycle,
     allocate_fetch_generation,
+    clear_pending_channel_sync,
     clear_pending_paper_delete,
     clear_silent_resync,
+    compute_channel_hashes,
     connect as connect_state_db,
+    finalize_channel_sync_in_tx,
     finalize_paper_delete,
     get_paper_lifecycle_map,
+    has_pending_channel_sync,
+    has_prior_managed_state,
     hydrate_snapshot_timestamps,
     load_all_snapshots,
     load_snapshot,
+    mark_pending_channel_sync,
     mark_pending_paper_delete,
     paper_id,
     pending_silent_resyncs,
+    prune_unrouted_outbox,
+    read_channel_routing_state,
+    read_pending_channel_sync,
     read_transaction,
     set_silent_resync,
+    settings_routing_fingerprint,
+    sync_channel_routing_state_in_tx,
     tombstone_paper_generation,
 )
 from .paper_probe import metadata_from_note
@@ -82,6 +93,7 @@ from .notifiers import (
     ensure_channels_list,
     fetch_desktop_events,
     get_channels,
+    get_enabled_channels,
     make_test_message,
     mask_channel,
     new_channel_id,
@@ -146,20 +158,46 @@ class Store:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        keyfile = self.directory / "settings.key"
-        if not keyfile.exists():
-            atomic_write(keyfile, Fernet.generate_key())
-        self.cipher = Fernet(keyfile.read_bytes())
+        self.key_path = self.directory / "settings.key"
         self.path = self.directory / "settings.enc"
+        self._key_bytes: bytes | None = None
+        self._cipher: Fernet | None = None
+        self._key_loaded_from_disk = False
+        # Load existing settings.key if present, but NEVER eagerly create settings.key on disk
+        # before the first save() so pre-v0.1.6 managed directories remain unambiguously distinct
+        # from brand-new or unmanaged CLI directories.
+        try:
+            self._load_existing_key()
+        except (OSError, ValueError):
+            self._key_bytes = None
+            self._cipher = None
+            self._key_loaded_from_disk = False
         self.lock = _StoreLock(self)
         self._disk_sig = None
         self._loaded_paper_accounts = {}
         self._loaded_paper_failovers = {}
         self.data = {}
-        if self.path.exists():
-            self.data, self._disk_sig = read_settings_payload(self.directory, cipher=self.cipher, locked=True)
-            self._snapshot_worker_fields()
-        if "config" in self.data:
+        try:
+            if self.path.exists():
+                if not self._key_loaded_from_disk:
+                    self._load_existing_key()
+                loaded, sig = read_settings_payload(
+                    self.directory,
+                    cipher=(self._cipher if self._key_loaded_from_disk else None),
+                    locked=True,
+                    strict=True,
+                )
+                if sig is not None and isinstance(loaded, dict):
+                    self.data = loaded
+                    self._disk_sig = sig
+                    self._snapshot_worker_fields()
+        except (OSError, ValueError, InvalidToken):
+            # Temporarily unreadable/corrupt/non-dict settings.enc or settings.key (including stat() EIO/EACCES):
+            # leave self.data={} and _disk_sig=None so startup does not crash or cache a bad signature
+            # and later file restoration hot-reloads cleanly.
+            self.data = {}
+            self._disk_sig = None
+        if isinstance(self.data.get("config"), dict):
             changed = migrate_accounts(self.data["config"])
             if normalize_paper_states(self.data["config"]):
                 changed = True
@@ -169,6 +207,38 @@ class Store:
                 changed = True
             if changed:
                 self.save()
+
+    def _load_existing_key(self) -> bool:
+        """Load settings.key from disk if it already exists; returns True if loaded."""
+        try:
+            self.key_path.stat()
+        except FileNotFoundError:
+            return False
+        key_bytes = self.key_path.read_bytes()
+        self._cipher = Fernet(key_bytes)
+        self._key_bytes = key_bytes
+        self._key_loaded_from_disk = True
+        return True
+
+    @property
+    def cipher(self) -> Fernet:
+        if not self._key_loaded_from_disk:
+            try:
+                self._load_existing_key()
+            except (OSError, ValueError):
+                pass
+        if self._cipher is None:
+            self._key_bytes = Fernet.generate_key()
+            self._cipher = Fernet(self._key_bytes)
+        return self._cipher
+
+    def _read_cipher_or_none(self) -> Fernet | None:
+        if not self._key_loaded_from_disk:
+            try:
+                self._load_existing_key()
+            except (OSError, ValueError):
+                return None
+        return self._cipher if self._key_loaded_from_disk else None
 
     def _snapshot_worker_fields(self):
         cfg = self.data.get("config") if isinstance(self.data, dict) else None
@@ -188,7 +258,14 @@ class Store:
         live_sig = settings_file_signature(self.path)
         if live_sig is None or live_sig == self._disk_sig:
             return False
-        data, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
+        try:
+            data, sig = read_settings_payload(
+                self.directory, cipher=self._read_cipher_or_none(), locked=False, strict=True
+            )
+        except Exception:
+            return False
+        if sig is None or not isinstance(data, dict):
+            return False
         self.data = data
         self._disk_sig = sig
         self._snapshot_worker_fields()
@@ -202,7 +279,10 @@ class Store:
         if current_sig is None:
             return False
         with settings_file_lock(self.directory, exclusive=False):
-            return self.reload_unlocked()
+            reloaded = self.reload_unlocked()
+        if reloaded and _sqlite_routing_needs_sync(self.directory, self.data):
+            sync_channel_routing_state_from_store(self)
+        return reloaded
 
     def _merge_external_worker_updates(self, disk_data):
         """Preserve concurrent worker account-failover updates for untouched papers."""
@@ -242,19 +322,47 @@ class Store:
 
     def save_unlocked(self):
         """Atomically persist settings.enc when caller already holds settings_file_lock(exclusive=True)."""
-        current_sig = settings_file_signature(self.path)
-        if current_sig is not None and current_sig != self._disk_sig:
-            try:
-                disk_data, _ = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
-                self._merge_external_worker_updates(disk_data)
-            except Exception:
-                pass
-        if "config" in self.data:
-            migrate_accounts(self.data["config"])
-            normalize_paper_states(self.data["config"])
-            normalize_paper_failovers(self.data["config"])
-            normalize_config_language(self.data["config"])
-        atomic_write(self.path, self.cipher.encrypt(json.dumps(self.data).encode()))
+        # Persist settings.key (0o600) lazily on first save; if settings.key already exists on disk,
+        # load it instead of ever overwriting an existing encryption key!
+        created_key_now = False
+        try:
+            self.key_path.stat()
+            if not self._key_loaded_from_disk:
+                self._load_existing_key()
+        except FileNotFoundError:
+            if self._key_bytes is None:
+                self._key_bytes = Fernet.generate_key()
+                self._cipher = Fernet(self._key_bytes)
+            atomic_write(self.key_path, self._key_bytes)
+            self._key_loaded_from_disk = True
+            created_key_now = True
+        try:
+            current_sig = settings_file_signature(self.path)
+            if current_sig is not None and current_sig != self._disk_sig:
+                try:
+                    disk_data, _ = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
+                    self._merge_external_worker_updates(disk_data)
+                except Exception:
+                    pass
+            if "config" in self.data:
+                migrate_accounts(self.data["config"])
+                normalize_paper_states(self.data["config"])
+                normalize_paper_failovers(self.data["config"])
+                normalize_config_language(self.data["config"])
+            atomic_write(self.path, self.cipher.encrypt(json.dumps(self.data).encode()))
+        except Exception:
+            if created_key_now:
+                try:
+                    enc_exists = self.path.exists()
+                except OSError:
+                    enc_exists = True
+                if not enc_exists:
+                    try:
+                        self.key_path.unlink()
+                    except OSError:
+                        pass
+                    self._key_loaded_from_disk = False
+            raise
         self._disk_sig = settings_file_signature(self.path)
         self._snapshot_worker_fields()
 
@@ -371,6 +479,22 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
             rows = db.execute("SELECT paper, purge_snapshot FROM pending_paper_deletes").fetchall()
         except sqlite3.OperationalError:
             rows = []
+        if rows:
+            try:
+                disk_data, disk_sig = read_settings_payload(
+                    store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
+                )
+            except Exception:
+                return summary
+            if disk_sig is None or not isinstance(disk_data, dict):
+                return summary
+            if "config" in disk_data and not isinstance(disk_data["config"], dict):
+                return summary
+            raw_cfg = disk_data.get("config")
+            store.data = disk_data
+            store._disk_sig = disk_sig
+            store._snapshot_worker_fields()
+            monitored = set((raw_cfg if isinstance(raw_cfg, dict) else {}).get("papers", []))
         for pid, purge_flag in rows:
             if pid in monitored:
                 clear_pending_paper_delete(db, pid)
@@ -385,6 +509,285 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
     return summary
 
 
+def reconcile_pending_channel_sync_unlocked(store: Store) -> str:
+    """Reconcile any crash/commit-interrupted 2-phase channel publish while caller holds settings.lock (Level 1).
+
+    Strict decision:
+    - Missing (sig is None), unreadable, undecryptable, or non-dict settings.enc -> 'deferred_unreadable' (KEEP pending!)
+    - Verified disk config matching target_fingerprint -> 'rolled_forward' (Tx2 + clear pending)
+    - Verified disk config matching previous_fingerprint (or empty legacy previous_fingerprint) -> 'rolled_back' (clear pending)
+    - Verified disk config differing from both previous and target -> 'rolled_forward' (sync SQLite to live disk config)
+    Returns 'none', 'rolled_forward', 'rolled_back', or 'deferred_unreadable'.
+    """
+    dbfile = store.directory / "monitor.sqlite3"
+    if not dbfile.exists():
+        store.reload_unlocked()
+        return "none"
+    with closing(connect_state_db(str(dbfile))) as probe_db:
+        if not has_pending_channel_sync(probe_db):
+            store.reload_unlocked()
+            return "none"
+    try:
+        disk_data, disk_sig = read_settings_payload(
+            store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
+        )
+    except Exception:
+        return "deferred_unreadable"
+    if disk_sig is None or not isinstance(disk_data, dict):
+        return "deferred_unreadable"
+    if "config" in disk_data and not isinstance(disk_data["config"], dict):
+        return "deferred_unreadable"
+    raw_cfg = disk_data.get("config")
+    store.data = disk_data
+    store._disk_sig = disk_sig
+    store._snapshot_worker_fields()
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+    disk_fp = settings_routing_fingerprint(cfg)
+    disk_enabled = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
+    disk_hashes = compute_channel_hashes(cfg)
+    with outbox_dispatch_lock(dbfile):
+        with closing(connect_state_db(str(dbfile))) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                pending = read_pending_channel_sync(db)
+                if pending is None:
+                    db.commit()
+                    return "none"
+                if disk_fp == pending["target_fingerprint"]:
+                    finalize_channel_sync_in_tx(
+                        db,
+                        enabled_channel_ids=disk_enabled,
+                        channel_hashes=disk_hashes,
+                        synced_fingerprint=disk_fp,
+                        settings_dir_managed=True,
+                        old_enabled_ids=pending["old_enabled_ids"],
+                        prune_removed_ids=set(pending["removed_ids"]),
+                    )
+                    db.commit()
+                    return "rolled_forward"
+                prev_fp = pending.get("previous_fingerprint", "")
+                if not prev_fp or disk_fp == prev_fp:
+                    db.execute("DELETE FROM pending_channel_sync WHERE id = 1")
+                    db.commit()
+                    return "rolled_back"
+                # Verified live settings.enc has a newer valid config differing from both previous and target:
+                # safely sync SQLite routing state to live disk config so routing never deadlocks.
+                finalize_channel_sync_in_tx(
+                    db,
+                    enabled_channel_ids=disk_enabled,
+                    channel_hashes=disk_hashes,
+                    synced_fingerprint=disk_fp,
+                    settings_dir_managed=True,
+                    old_enabled_ids=pending["old_enabled_ids"],
+                    prune_removed_ids=set(pending["removed_ids"]),
+                )
+                db.commit()
+                return "rolled_forward"
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+
+def reconcile_channel_routing_state(store: Store) -> str:
+    """Acquire Level 1 settings.lock and reconcile any interrupted 2-phase channel publish."""
+    with settings_file_lock(store.directory, exclusive=True):
+        return reconcile_pending_channel_sync_unlocked(store)
+
+
+def sync_channel_routing_state_from_store(store: Store) -> str:
+    """Initialize/sync SQLite channel_routing_state with current settings under strict 1 -> 2 -> 3 lock order.
+
+    Strictly verifies settings.enc before mutating SQLite channel_routing_state:
+    - Unreadable, undecryptable, unparseable, or non-dict settings.enc -> 'deferred_unreadable'
+      (preserves any previously verified SQLite routing state completely intact).
+    - Missing settings.enc (sig is None):
+        * If SQLite ALREADY has a synced managed routing state (channel_config_gen > 0, non-empty
+          synced_fingerprint, non-empty enabled_channel_ids, or pending_channel_sync) -> 'deferred_unreadable'.
+        * If SQLite has NO prior synced managed state -> initializes first-run managed state with [] ('synced').
+    - Verified readable settings.enc (sig is not None and valid dict, including valid 0-channel config) ->
+      syncs Store memory and SQLite channel_routing_state normally ('synced').
+    """
+    dbfile = store.directory / "monitor.sqlite3"
+    with settings_file_lock(store.directory, exclusive=True):
+        if reconcile_pending_channel_sync_unlocked(store) == "deferred_unreadable":
+            return "deferred_unreadable"
+        try:
+            disk_data, disk_sig = read_settings_payload(
+                store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
+            )
+        except Exception:
+            # Unreadable, undecryptable, unparseable, or non-dict settings.enc: NEVER wipe verified SQLite routing!
+            return "deferred_unreadable"
+
+        if disk_sig is None:
+            # Missing settings.enc: if prior managed artifacts (settings.key / openreview-sessions.enc)
+            # or prior verified SQLite routing state exist, preserve directory state and defer cleanly!
+            if _has_prior_managed_state(store.directory):
+                return "deferred_unreadable"
+            with outbox_dispatch_lock(dbfile):
+                with closing(connect_state_db(str(dbfile))) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        if _has_prior_managed_state(store.directory, db=db):
+                            db.commit()
+                            return "deferred_unreadable"
+                        # Brand-new unconfigured directory (no settings.enc yet): record an unconfigured
+                        # managed placeholder with channel_config_gen=0 and synced_fingerprint='' so
+                        # first-run /api/setup and desktop auto-init can distinguish it from a previously
+                        # configured directory whose settings.enc is temporarily missing!
+                        db.execute(
+                            """INSERT OR IGNORE INTO channel_routing_state(
+                                   id, channel_config_gen, enabled_channel_ids_json, settings_dir_managed,
+                                   updated_at, channel_hashes_json, synced_fingerprint
+                               ) VALUES (1, 0, '[]', 1, ?, '{}', '')""",
+                            (time.time(),),
+                        )
+                        db.commit()
+                        return "synced"
+                    except Exception:
+                        if db.in_transaction:
+                            db.rollback()
+                        raise
+
+        if not isinstance(disk_data, dict):
+            return "deferred_unreadable"
+        if "config" in disk_data and not isinstance(disk_data["config"], dict):
+            return "deferred_unreadable"
+        raw_cfg = disk_data.get("config")
+
+        store.data = disk_data
+        store._disk_sig = disk_sig
+        store._snapshot_worker_fields()
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+        enabled_ids = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
+        channel_hashes = compute_channel_hashes(cfg)
+        current_fp = settings_routing_fingerprint(cfg)
+        # Fast steady-state path: if DB already exists, routing state + hashes + fingerprint match,
+        # and no unrouted rows need startup pruning, avoid blocking lifespan on outbox_dispatch_lock.
+        if dbfile.exists():
+            try:
+                with closing(connect_state_db(str(dbfile))) as db:
+                    cur_state = read_channel_routing_state(db)
+                    if (
+                        cur_state is not None
+                        and not has_pending_channel_sync(db)
+                        and cur_state["settings_dir_managed"]
+                        and cur_state["enabled_channel_ids"] == enabled_ids
+                        and cur_state.get("channel_hashes", {}) == channel_hashes
+                        and cur_state.get("synced_fingerprint", "") == current_fp
+                    ):
+                        if enabled_ids:
+                            return "synced"
+                        unrouted_count = db.execute(
+                            "SELECT count(*) FROM outbox WHERE channel_id='' AND COALESCE(routing_source, '') != 'legacy_env_cli'"
+                        ).fetchone()[0]
+                        if unrouted_count == 0:
+                            return "synced"
+            except sqlite3.Error:
+                pass
+        with outbox_dispatch_lock(dbfile):
+            with closing(connect_state_db(str(dbfile))) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    sync_channel_routing_state_in_tx(
+                        db,
+                        enabled_channel_ids=enabled_ids,
+                        channel_hashes=channel_hashes,
+                        synced_fingerprint=current_fp,
+                        settings_dir_managed=True,
+                        old_enabled_ids=None,
+                    )
+                    db.commit()
+                    return "synced"
+                except Exception:
+                    if db.in_transaction:
+                        db.rollback()
+                    raise
+
+
+def commit_channel_config_change(store: Store, mutate_fn, *, deleted_channel_ids: set[str] | None = None):
+    """2-phase crash- & commit-failure-recoverable channel publish protocol.
+
+    Enforces universal lock hierarchy:
+      Level 1: settings.lock (exclusive)
+      Level 2: outbox_dispatch.lock (exclusive)
+      Level 3: SQLite BEGIN IMMEDIATE
+    Phase 1 (Tx1): persist pending_channel_sync intent BEFORE os.replace(settings.enc).
+    Commit point: store.save_unlocked() (atomic os.replace of settings.enc).
+      - On os.replace failure: compensating Tx removes pending_channel_sync and restores store.data.
+    Phase 2 (Tx2): bump channel_config_gen, persist enabled_channel_ids & channel_hashes,
+      prune stale/removed outbox rows, and delete pending_channel_sync.
+      - On Tx2 / db.commit() failure: keep pending_channel_sync (pausing deliver() until reconciled),
+        reload store from disk so memory matches settings.enc (no split-brain _disk_sig), and raise!
+    """
+    dbfile = store.directory / "monitor.sqlite3"
+    with settings_file_lock(store.directory, exclusive=True):
+        if reconcile_pending_channel_sync_unlocked(store) == "deferred_unreadable":
+            raise RuntimeError("Settings file unavailable while reconciling pending channel sync")
+        original_data = copy.deepcopy(store.data)
+        old_cfg = original_data.get("config", {})
+        old_enabled_ids = [ch["id"] for ch in get_enabled_channels(old_cfg) if ch.get("id")]
+        previous_fp = settings_routing_fingerprint(old_cfg)
+        saved_to_disk = False
+        try:
+            result = mutate_fn(store.data)
+            new_cfg = store.data.get("config", {})
+            new_enabled_ids = [ch["id"] for ch in get_enabled_channels(new_cfg) if ch.get("id")]
+            new_hashes = compute_channel_hashes(new_cfg)
+            target_fp = settings_routing_fingerprint(new_cfg)
+            with outbox_dispatch_lock(dbfile):
+                with closing(connect_state_db(str(dbfile))) as db:
+                    # Phase 1 (Tx1): durable pending_channel_sync intent BEFORE os.replace.
+                    mark_pending_channel_sync(
+                        db,
+                        target_fingerprint=target_fp,
+                        previous_fingerprint=previous_fp,
+                        old_enabled_ids=old_enabled_ids,
+                        new_enabled_ids=new_enabled_ids,
+                        new_channel_hashes=new_hashes,
+                        removed_ids=deleted_channel_ids,
+                    )
+                    # Atomic file replace (commit point).
+                    try:
+                        store.save_unlocked()
+                        saved_to_disk = True
+                    except Exception:
+                        clear_pending_channel_sync(db)
+                        raise
+                    # Phase 2 (Tx2): sync routing state + hashes + prune outbox + clear pending intent.
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        finalize_channel_sync_in_tx(
+                            db,
+                            enabled_channel_ids=new_enabled_ids,
+                            channel_hashes=new_hashes,
+                            synced_fingerprint=target_fp,
+                            settings_dir_managed=True,
+                            old_enabled_ids=old_enabled_ids,
+                            prune_removed_ids=deleted_channel_ids,
+                        )
+                        db.commit()
+                    except Exception:
+                        if db.in_transaction:
+                            db.rollback()
+                        raise
+            return result
+        except Exception:
+            if saved_to_disk:
+                # settings.enc is already committed on disk and pending_channel_sync remains in SQLite
+                # for automatic roll-forward reconciliation: sync memory with disk instead of splitting.
+                store._disk_sig = None
+                try:
+                    store.reload_unlocked()
+                except Exception:
+                    pass
+            else:
+                store.data = original_data
+                store._disk_sig = settings_file_signature(store.path)
+            raise
+
+
 def reconcile_pending_deletes(store: Store) -> dict[str, list[str]]:
     """Acquire Level 1 settings.lock and reconcile any crash-interrupted delete intent."""
     with settings_file_lock(store.directory, exclusive=True):
@@ -395,6 +798,7 @@ class Supervisor:
     def __init__(self, store, *, defer_start_seconds: float = 0.0):
         self.store = store
         self.process = None
+        self._capture_thread: threading.Thread | None = None
         self.logs = deque(maxlen=150)
         self.log_lock = threading.Lock()
         self.halt = threading.Event()
@@ -408,8 +812,21 @@ class Supervisor:
             self.logs.append(message)
 
     def capture(self, process):
-        for line in process.stdout:
-            self.record(line.rstrip()[:1000])
+        stdout = process.stdout
+        if stdout is None:
+            return
+        try:
+            for line in stdout:
+                self.record(line.rstrip()[:1000])
+        except (OSError, ValueError):
+            pass
+        finally:
+            close_fn = getattr(stdout, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except OSError:
+                    pass
 
     def start(self):
         state_db_path = (self.store.directory / "monitor.sqlite3").resolve()
@@ -492,12 +909,14 @@ class Supervisor:
             build_subcommand("worker", "app.feishu_worker", "--state-db", str(state_db_path)), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
-        threading.Thread(target=self.capture, args=(self.process,), daemon=True).start()
+        self._capture_thread = threading.Thread(target=self.capture, args=(self.process,), daemon=True)
+        self._capture_thread.start()
         self.record("监控进程已启动；正在读取 OpenReview。")
         return True
 
     def stop_process(self, *, grace: float = 5.0):
         proc = self.process
+        cap = self._capture_thread
         if proc and proc.poll() is None:
             try:
                 proc.terminate()
@@ -508,7 +927,17 @@ class Supervisor:
                     proc.wait(timeout=2.0)
             except OSError:
                 pass
+        if cap is not None and cap.is_alive():
+            cap.join(timeout=1.0)
+        if proc is not None and proc.stdout is not None:
+            close_fn = getattr(proc.stdout, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except OSError:
+                    pass
         self.process = None
+        self._capture_thread = None
 
     def restart(self):
         # Caller holds store.lock, serializing save/restart/watch operations.
@@ -785,21 +1214,154 @@ def _valid_desktop_token(candidate: str | None) -> bool:
     return hmac.compare_digest(candidate.strip(), expected)
 
 
+def _has_prior_managed_state(directory: Path, db=None) -> bool:
+    """Delegate to the canonical 3-condition prior-managed-state predicate in feishu_worker."""
+    return has_prior_managed_state(directory, db=db)
+
+
+def _sqlite_routing_needs_sync(directory: Path, data: dict | None = None) -> bool:
+    """Return True if SQLite channel_routing_state is absent, unsynced, or drifted from `data` (with no pending sync)."""
+    dbfile = Path(directory) / "monitor.sqlite3"
+    if not dbfile.exists():
+        return True
+    expected_fp = ""
+    if isinstance(data, dict):
+        raw_cfg = data.get("config")
+        if raw_cfg is None or isinstance(raw_cfg, dict):
+            expected_fp = settings_routing_fingerprint(raw_cfg if isinstance(raw_cfg, dict) else {})
+    try:
+        with closing(connect_state_db(str(dbfile))) as db:
+            if has_pending_channel_sync(db):
+                return False
+            cur_state = read_channel_routing_state(db)
+            if (
+                cur_state is None
+                or not cur_state["settings_dir_managed"]
+                or not cur_state.get("synced_fingerprint", "")
+            ):
+                return True
+            if expected_fp and cur_state.get("synced_fingerprint", "") != expected_fp:
+                return True
+            return False
+    except sqlite3.Error:
+        return False
+
+
+def _strict_verify_settings_unlocked(store: Store) -> tuple[dict | None, tuple | None]:
+    """Strictly read and verify settings.enc while caller holds settings_file_lock.
+
+    - Valid readable settings.enc -> updates store.data / store._disk_sig and returns (data, sig).
+    - Genuinely absent settings.enc (ENOENT) with NO prior managed artifacts/SQLite state -> returns (None, None).
+    - ANY read/decrypt/JSON/non-dict error (incl. EIO/EACCES and explicit config: null) OR temporarily
+      missing settings.enc when prior managed state exists -> raises HTTPException(503) fail-closed!
+    """
+    try:
+        disk_data, disk_sig = read_settings_payload(
+            store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
+        )
+    except Exception as exc:
+        raise HTTPException(
+            503,
+            "Settings file is temporarily unreadable; please retry shortly.",
+        ) from exc
+
+    if disk_sig is not None:
+        if not isinstance(disk_data, dict):
+            raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
+        if "config" in disk_data and not isinstance(disk_data["config"], dict):
+            raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
+        if store._disk_sig != disk_sig:
+            store.data = disk_data
+            store._disk_sig = disk_sig
+            store._snapshot_worker_fields()
+        return store.data, disk_sig
+
+    # Verify ENOENT directly so stat errors (EIO/EACCES) or race conditions never masquerade as absent.
+    try:
+        store.path.stat()
+        raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise HTTPException(
+            503,
+            "Settings file is temporarily unreadable; please retry shortly.",
+        ) from exc
+
+    if _has_prior_managed_state(store.directory):
+        raise HTTPException(
+            503,
+            "Settings file is temporarily missing while existing data is present; please retry shortly.",
+        )
+    return None, None
+
+
+def _sync_initial_routing_state_unlocked(store: Store) -> None:
+    """Sync SQLite channel_routing_state under Level 2 -> Level 3 after writing initial settings.enc."""
+    dbfile = store.directory / "monitor.sqlite3"
+    cfg = store.data.get("config", {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    enabled_ids = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
+    channel_hashes = compute_channel_hashes(cfg)
+    current_fp = settings_routing_fingerprint(cfg)
+    with outbox_dispatch_lock(dbfile):
+        with closing(connect_state_db(str(dbfile))) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                sync_channel_routing_state_in_tx(
+                    db,
+                    enabled_channel_ids=enabled_ids,
+                    channel_hashes=channel_hashes,
+                    synced_fingerprint=current_fp,
+                    settings_dir_managed=True,
+                    old_enabled_ids=None,
+                )
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+
 def ensure_desktop_initialized(store: Store) -> bool:
-    """Ensure minimal store state exists in passwordless local desktop mode."""
-    changed = False
-    if "admin" not in store.data:
-        store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
-        changed = True
-    if "config" not in store.data or not isinstance(store.data.get("config"), dict):
-        store.data["config"] = {}
-        changed = True
-    if "enabled" not in store.data:
-        store.data["enabled"] = False
-        changed = True
-    if changed:
-        store.save()
-    return changed
+    """Ensure minimal store state exists in passwordless local desktop mode.
+
+    Fail-closed: strictly verifies settings.enc under exclusive settings.lock BEFORE
+    writing initial defaults so transient EIO/unreadable/temporarily-missing settings.enc
+    NEVER overwrites an existing user's settings.enc with a blank desktop configuration!
+    """
+    with settings_file_lock(store.directory, exclusive=True):
+        _disk_data, disk_sig = _strict_verify_settings_unlocked(store)
+        prev_data = copy.deepcopy(store.data)
+        changed = False
+        if disk_sig is None:
+            store.data = {
+                "admin": {"mode": "desktop", "initialized_at": time.time()},
+                "config": {},
+                "enabled": False,
+            }
+            changed = True
+        else:
+            if "admin" not in store.data:
+                store.data["admin"] = {"mode": "desktop", "initialized_at": time.time()}
+                changed = True
+            if "config" not in store.data or not isinstance(store.data.get("config"), dict):
+                store.data["config"] = {}
+                changed = True
+            if "enabled" not in store.data:
+                store.data["enabled"] = False
+                changed = True
+        if changed:
+            try:
+                store.save_unlocked()
+            except Exception:
+                store.data = prev_data
+                raise
+            _sync_initial_routing_state_unlocked(store)
+        elif disk_sig is not None and _sqlite_routing_needs_sync(store.directory, store.data):
+            _sync_initial_routing_state_unlocked(store)
+        return changed
 
 
 def should_set_secure_cookie(request: Request) -> bool:
@@ -953,6 +1515,7 @@ def create_app(directory=None, static_dir=None):
         store = Store(directory or os.getenv("MONITOR_DATA_DIR", "/data"))
         with store.lock:
             reconcile_pending_deletes(store)
+            sync_channel_routing_state_from_store(store)
         app.state.store = store
         defer = 0.3 if is_desktop_mode() else 0.0
         app.state.supervisor = Supervisor(store, defer_start_seconds=defer)
@@ -1004,9 +1567,15 @@ def create_app(directory=None, static_dir=None):
                     ensure_desktop_initialized(store)
                 return
             raise HTTPException(401, "桌面令牌无效")
+        with store.lock:
+            with settings_file_lock(store.directory, exclusive=False):
+                _disk_data, disk_sig = _strict_verify_settings_unlocked(store)
+            if disk_sig is not None and _sqlite_routing_needs_sync(store.directory, store.data):
+                sync_channel_routing_state_from_store(store)
+            has_admin = "admin" in store.data
         cookie = request.cookies.get("monitor_session", "")
         try:
-            if store.cipher.decrypt(cookie.encode(), ttl=86400) != b"admin" or "admin" not in store.data:
+            if store.cipher.decrypt(cookie.encode(), ttl=86400) != b"admin" or not has_admin:
                 raise InvalidToken
         except (InvalidToken, ValueError):
             raise HTTPException(401, "请先登录管理后台") from None
@@ -1076,7 +1645,9 @@ def create_app(directory=None, static_dir=None):
         try:
             require_admin(request)
             authenticated = True
-        except HTTPException:
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                raise
             authenticated = False
         return {
             "initialized": "admin" in app.state.store.data,
@@ -1102,12 +1673,20 @@ def create_app(directory=None, static_dir=None):
     def setup(data: PasswordInput, request: Request, response: Response):
         store = app.state.store
         with store.lock:
-            if "admin" in store.data:
-                raise HTTPException(409, "管理员密码已设置，请登录")
-            salt = secrets.token_hex(16)
-            store.data["admin"] = {"salt": salt, "hash": hashlib.pbkdf2_hmac(
-                "sha256", data.password.encode(), salt.encode(), 600000).hex()}
-            store.save()
+            with settings_file_lock(store.directory, exclusive=True):
+                _strict_verify_settings_unlocked(store)
+                if "admin" in store.data:
+                    raise HTTPException(409, "管理员密码已设置，请登录")
+                prev_data = copy.deepcopy(store.data)
+                salt = secrets.token_hex(16)
+                store.data["admin"] = {"salt": salt, "hash": hashlib.pbkdf2_hmac(
+                    "sha256", data.password.encode(), salt.encode(), 600000).hex()}
+                try:
+                    store.save_unlocked()
+                except Exception:
+                    store.data = prev_data
+                    raise
+                _sync_initial_routing_state_unlocked(store)
         issue_cookie(request, response)
         return {"message": "管理员已创建"}
 
@@ -1118,7 +1697,12 @@ def create_app(directory=None, static_dir=None):
         with app.state.attempt_lock:
             if not _record_login_attempt(app.state.attempts, ip, now):
                 raise HTTPException(429, "登录尝试过多，请 5 分钟后重试")
-        admin = app.state.store.data.get("admin")
+        with app.state.store.lock:
+            with settings_file_lock(app.state.store.directory, exclusive=False):
+                _disk_data, disk_sig = _strict_verify_settings_unlocked(app.state.store)
+            if disk_sig is not None and _sqlite_routing_needs_sync(app.state.store.directory, app.state.store.data):
+                sync_channel_routing_state_from_store(app.state.store)
+            admin = app.state.store.data.get("admin")
         if (
             not isinstance(admin, dict)
             or not admin.get("hash")
@@ -1976,13 +2560,20 @@ def create_app(directory=None, static_dir=None):
     @app.get("/api/events", dependencies=[Depends(require_admin)])
     def desktop_events(since_id: int = 0, limit: int = 50):
         dbfile = app.state.store.directory / "monitor.sqlite3"
+        safe_since = max(0, int(since_id))
         if not dbfile.exists():
-            return {"events": [], "latest_event_id": 0}
+            return {
+                "events": [],
+                "latest_event_id": safe_since,
+                "next_cursor": safe_since,
+                "bootstrap_cursor": 0,
+                "high_watermark": 0,
+            }
         try:
             with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=2)) as db:
                 return fetch_desktop_events(db, since_id=since_id, limit=limit)
-        except sqlite3.OperationalError:
-            return {"events": [], "latest_event_id": 0}
+        except sqlite3.Error:
+            raise HTTPException(503, "Desktop events temporarily unavailable.")
 
     @app.get("/api/version/check", dependencies=[Depends(require_admin)])
     def version_check():
@@ -2012,68 +2603,76 @@ def create_app(directory=None, static_dir=None):
         name = data.name.strip() or CHANNEL_TYPE_LABELS.get(ctype, ctype)
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            channels = ensure_channels_list(cfg)
-            if len(channels) >= MAX_CHANNELS:
-                raise HTTPException(400, f"最多配置 {MAX_CHANNELS} 个通知渠道。")
-            entry = {
-                "id": new_channel_id(ctype),
-                "type": ctype,
-                "name": name,
-                "enabled": bool(data.enabled),
-                "config": normalized_cfg,
-                "created_at": now,
-                "updated_at": now,
-            }
-            channels.append(entry)
-            sync_legacy_feishu_fields(cfg)
-            store.save()
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                channels = ensure_channels_list(cfg)
+                if len(channels) >= MAX_CHANNELS:
+                    raise HTTPException(400, f"最多配置 {MAX_CHANNELS} 个通知渠道。")
+                entry = {
+                    "id": new_channel_id(ctype),
+                    "type": ctype,
+                    "name": name,
+                    "enabled": bool(data.enabled),
+                    "config": normalized_cfg,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                channels.append(entry)
+                sync_legacy_feishu_fields(cfg)
+                return mask_channel(entry)
+
+            masked = commit_channel_config_change(store, _mutate)
             app.state.supervisor.restart()
-        return {"message": "通知渠道已添加。", "channel": mask_channel(entry)}
+        return {"message": "通知渠道已添加。", "channel": masked}
 
     @app.put("/api/notifications/channels/{channel_id}", dependencies=[Depends(require_admin)])
     def update_notification_channel(channel_id: str, data: NotificationChannelUpdate):
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            channels = ensure_channels_list(cfg)
-            target = next((ch for ch in channels if ch.get("id") == channel_id), None)
-            if target is None:
-                raise HTTPException(404, "通知渠道不存在。")
-            ctype = target["type"]
-            try:
-                normalized_cfg = validate_and_normalize_channel_config(
-                    ctype,
-                    data.config,
-                    existing=target.get("config") or {},
-                    clear_secrets=data.clear_secrets,
-                )
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from None
-            if data.name is not None:
-                target["name"] = data.name.strip() or CHANNEL_TYPE_LABELS.get(ctype, ctype)
-            if data.enabled is not None:
-                target["enabled"] = bool(data.enabled)
-            target["config"] = normalized_cfg
-            target["updated_at"] = time.time()
-            sync_legacy_feishu_fields(cfg)
-            store.save()
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                channels = ensure_channels_list(cfg)
+                target = next((ch for ch in channels if ch.get("id") == channel_id), None)
+                if target is None:
+                    raise HTTPException(404, "通知渠道不存在。")
+                ctype = target["type"]
+                try:
+                    normalized_cfg = validate_and_normalize_channel_config(
+                        ctype,
+                        data.config,
+                        existing=target.get("config") or {},
+                        clear_secrets=data.clear_secrets,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from None
+                if data.name is not None:
+                    target["name"] = data.name.strip() or CHANNEL_TYPE_LABELS.get(ctype, ctype)
+                if data.enabled is not None:
+                    target["enabled"] = bool(data.enabled)
+                target["config"] = normalized_cfg
+                target["updated_at"] = time.time()
+                sync_legacy_feishu_fields(cfg)
+                return mask_channel(target)
+
+            masked = commit_channel_config_change(store, _mutate)
             app.state.supervisor.restart()
-            masked = mask_channel(target)
         return {"message": "通知渠道已更新。", "channel": masked}
 
     @app.delete("/api/notifications/channels/{channel_id}", dependencies=[Depends(require_admin)])
     def delete_notification_channel(channel_id: str):
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            channels = ensure_channels_list(cfg)
-            remaining = [ch for ch in channels if ch.get("id") != channel_id]
-            if len(remaining) == len(channels):
-                raise HTTPException(404, "通知渠道不存在。")
-            cfg["notification_channels"] = remaining
-            sync_legacy_feishu_fields(cfg)
-            store.save()
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                channels = ensure_channels_list(cfg)
+                remaining = [ch for ch in channels if ch.get("id") != channel_id]
+                if len(remaining) == len(channels):
+                    raise HTTPException(404, "通知渠道不存在。")
+                cfg["notification_channels"] = remaining
+                sync_legacy_feishu_fields(cfg)
+                return channel_id
+
+            commit_channel_config_change(store, _mutate, deleted_channel_ids={channel_id})
             app.state.supervisor.restart()
         return {"message": "通知渠道已删除。", "id": channel_id}
 
@@ -2108,14 +2707,16 @@ def create_app(directory=None, static_dir=None):
     def notifications(data: NotificationInput):
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            webhook = data.webhook.strip() or cfg.get("webhook", "")
-            if (webhook and not valid_webhook(webhook)) or (data.enabled and not webhook):
-                raise HTTPException(400, "请填写有效的飞书自定义机器人 Webhook。")
-            feishu_secret = "" if data.clear_feishu_secret else (data.feishu_secret or cfg.get("feishu_secret", ""))
-            cfg.update(webhook=webhook, feishu_enabled=data.enabled, feishu_secret=feishu_secret)
-            sync_legacy_feishu_into_channels(cfg, webhook, feishu_secret, data.enabled)
-            store.save()
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                webhook = data.webhook.strip() or cfg.get("webhook", "")
+                if (webhook and not valid_webhook(webhook)) or (data.enabled and not webhook):
+                    raise HTTPException(400, "请填写有效的飞书自定义机器人 Webhook。")
+                feishu_secret = "" if data.clear_feishu_secret else (data.feishu_secret or cfg.get("feishu_secret", ""))
+                cfg.update(webhook=webhook, feishu_enabled=data.enabled, feishu_secret=feishu_secret)
+                sync_legacy_feishu_into_channels(cfg, webhook, feishu_secret, data.enabled)
+
+            commit_channel_config_change(store, _mutate)
             app.state.supervisor.restart()
         return {"message": "通知设置已保存。"}
 
@@ -2254,13 +2855,18 @@ def create_app(directory=None, static_dir=None):
             password = "" if data.clear_credentials else (data.password or old.get("password", ""))
             if bool(username) != bool(password):
                 raise HTTPException(400, "OpenReview 账号和密码必须同时填写，或同时清除")
-            cfg = {**old, "papers": papers, "interval": data.interval, "webhook": webhook,
-                   "feishu_secret": "" if data.clear_feishu_secret else (data.feishu_secret or old.get("feishu_secret", "")),
-                   "username": username, "password": password}
-            if data.language is not None:
-                cfg["language"] = data.language
-            store.data.update(config=cfg, enabled=True)
-            store.save()
+            def _mutate_legacy_settings(store_data):
+                cur_old = store_data.get("config", {})
+                feishu_secret = "" if data.clear_feishu_secret else (data.feishu_secret or cur_old.get("feishu_secret", ""))
+                cfg = {**cur_old, "papers": papers, "interval": data.interval, "webhook": webhook,
+                       "feishu_secret": feishu_secret,
+                       "username": username, "password": password}
+                if data.language is not None:
+                    cfg["language"] = data.language
+                sync_legacy_feishu_into_channels(cfg, webhook, feishu_secret, bool(cfg.get("feishu_enabled", True)))
+                store_data.update(config=cfg, enabled=True)
+
+            commit_channel_config_change(store, _mutate_legacy_settings)
             app.state.supervisor.restart()
         return {"message": "设置已保存，监控已启动"}
 

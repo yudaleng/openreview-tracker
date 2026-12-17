@@ -199,13 +199,24 @@ def score_change_blocks(before, after, *, schemas=None, venue_prefs=None, lang=N
 
 VOLATILE_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "mdate", "tmdate"))
 EXTRA_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "tmdate"))
+_NULLABLE_OPTIONAL_NOTE_KEYS = frozenset(("ddate", "replyto", "invitation"))
 _BACKFILL_TIMESTAMP_KEYS = VOLATILE_TIMESTAMP_KEYS
 
 
-def _semantic_note(note):
+def semantic_note(note):
+    """Canonical semantic note view ignoring volatile timestamps and nullable optional metadata."""
     if not isinstance(note, dict):
         return note
-    return {k: v for k, v in note.items() if k not in VOLATILE_TIMESTAMP_KEYS}
+    return {
+        k: v
+        for k, v in note.items()
+        if k not in VOLATILE_TIMESTAMP_KEYS
+        and not (k in _NULLABLE_OPTIONAL_NOTE_KEYS and v is None)
+    }
+
+
+def _semantic_note(note):
+    return semantic_note(note)
 
 
 def notes_semantically_equal(old, new):
@@ -387,10 +398,16 @@ def test_card(*, lang=None):
     ])
 
 
-def encode_card(value, *, lang=None):
+def encode_card(value, *, lang=None, event_kind=None, reminder_id=None, paper_id=None):
     payload = {"kind": "feishu_card_v2", "card": value}
     if lang is not None:
         payload["lang"] = normalize_locale(lang)
+    if event_kind:
+        payload["event_kind"] = str(event_kind)
+    if reminder_id:
+        payload["reminder_id"] = str(reminder_id)
+    if paper_id:
+        payload["paper_id"] = str(paper_id)
     return json.dumps(payload, ensure_ascii=False)
 
 
