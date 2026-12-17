@@ -37,8 +37,10 @@ from .feishu_worker import (
     paper_id,
     pending_silent_resyncs,
     prune_unrouted_outbox,
+    read_channel_routing_state,
     read_transaction,
     set_silent_resync,
+    sync_channel_routing_state_in_tx,
     tombstone_paper_generation,
 )
 from .paper_probe import metadata_from_note
@@ -387,6 +389,92 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
     return summary
 
 
+def sync_channel_routing_state_from_store(store: Store) -> None:
+    """Initialize/sync SQLite channel_routing_state with current settings under strict 1 -> 2 -> 3 lock order."""
+    dbfile = store.directory / "monitor.sqlite3"
+    with settings_file_lock(store.directory, exclusive=True):
+        cfg = store.data.get("config", {})
+        enabled_ids = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
+        # Fast steady-state path: if DB already exists, routing state matches, and no unrouted rows
+        # need startup pruning, avoid blocking FastAPI lifespan on an in-flight outbox_dispatch_lock.
+        if dbfile.exists():
+            try:
+                with closing(connect_state_db(str(dbfile))) as db:
+                    cur_state = read_channel_routing_state(db)
+                    if (
+                        cur_state is not None
+                        and cur_state["settings_dir_managed"]
+                        and cur_state["enabled_channel_ids"] == enabled_ids
+                    ):
+                        if enabled_ids:
+                            return
+                        unrouted_count = db.execute(
+                            "SELECT count(*) FROM outbox WHERE channel_id='' AND COALESCE(routing_source, '') != 'legacy_env_cli'"
+                        ).fetchone()[0]
+                        if unrouted_count == 0:
+                            return
+            except sqlite3.Error:
+                pass
+        with outbox_dispatch_lock(dbfile):
+            with closing(connect_state_db(str(dbfile))) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    sync_channel_routing_state_in_tx(
+                        db,
+                        enabled_channel_ids=enabled_ids,
+                        settings_dir_managed=True,
+                        old_enabled_ids=enabled_ids,
+                    )
+                    db.commit()
+                except Exception:
+                    if db.in_transaction:
+                        db.rollback()
+                    raise
+
+
+def commit_channel_config_change(store: Store, mutate_fn, *, deleted_channel_ids: set[str] | None = None):
+    """Atomically publish channel settings + SQLite channel_config_gen + outbox pruning.
+
+    Enforces universal lock hierarchy:
+      Level 1: settings.lock (exclusive)
+      Level 2: outbox_dispatch.lock (exclusive)
+      Level 3: SQLite BEGIN IMMEDIATE
+    Writes settings.enc ONLY while holding all three locks inside uncommitted BEGIN IMMEDIATE,
+    so no worker can observe new channels before stale outbox rows are pruned, and any DB or
+    disk error rolls back cleanly without swallowing exceptions or returning HTTP 200.
+    """
+    dbfile = store.directory / "monitor.sqlite3"
+    with settings_file_lock(store.directory, exclusive=True):
+        original_data = copy.deepcopy(store.data)
+        old_cfg = original_data.get("config", {})
+        old_enabled_ids = [ch["id"] for ch in get_enabled_channels(old_cfg) if ch.get("id")]
+        try:
+            result = mutate_fn(store.data)
+            new_cfg = store.data.get("config", {})
+            new_enabled_ids = [ch["id"] for ch in get_enabled_channels(new_cfg) if ch.get("id")]
+            with outbox_dispatch_lock(dbfile):
+                with closing(connect_state_db(str(dbfile))) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        sync_channel_routing_state_in_tx(
+                            db,
+                            enabled_channel_ids=new_enabled_ids,
+                            settings_dir_managed=True,
+                            old_enabled_ids=old_enabled_ids,
+                            prune_removed_ids=deleted_channel_ids,
+                        )
+                        store.save_unlocked()
+                        db.commit()
+                    except Exception:
+                        if db.in_transaction:
+                            db.rollback()
+                        raise
+            return result
+        except Exception:
+            store.data = original_data
+            raise
+
+
 def reconcile_pending_deletes(store: Store) -> dict[str, list[str]]:
     """Acquire Level 1 settings.lock and reconcile any crash-interrupted delete intent."""
     with settings_file_lock(store.directory, exclusive=True):
@@ -397,6 +485,7 @@ class Supervisor:
     def __init__(self, store, *, defer_start_seconds: float = 0.0):
         self.store = store
         self.process = None
+        self._capture_thread: threading.Thread | None = None
         self.logs = deque(maxlen=150)
         self.log_lock = threading.Lock()
         self.halt = threading.Event()
@@ -410,8 +499,21 @@ class Supervisor:
             self.logs.append(message)
 
     def capture(self, process):
-        for line in process.stdout:
-            self.record(line.rstrip()[:1000])
+        stdout = process.stdout
+        if stdout is None:
+            return
+        try:
+            for line in stdout:
+                self.record(line.rstrip()[:1000])
+        except (OSError, ValueError):
+            pass
+        finally:
+            close_fn = getattr(stdout, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except OSError:
+                    pass
 
     def start(self):
         state_db_path = (self.store.directory / "monitor.sqlite3").resolve()
@@ -494,12 +596,14 @@ class Supervisor:
             build_subcommand("worker", "app.feishu_worker", "--state-db", str(state_db_path)), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
-        threading.Thread(target=self.capture, args=(self.process,), daemon=True).start()
+        self._capture_thread = threading.Thread(target=self.capture, args=(self.process,), daemon=True)
+        self._capture_thread.start()
         self.record("监控进程已启动；正在读取 OpenReview。")
         return True
 
     def stop_process(self, *, grace: float = 5.0):
         proc = self.process
+        cap = self._capture_thread
         if proc and proc.poll() is None:
             try:
                 proc.terminate()
@@ -510,7 +614,17 @@ class Supervisor:
                     proc.wait(timeout=2.0)
             except OSError:
                 pass
+        if cap is not None and cap.is_alive():
+            cap.join(timeout=1.0)
+        if proc is not None and proc.stdout is not None:
+            close_fn = getattr(proc.stdout, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except OSError:
+                    pass
         self.process = None
+        self._capture_thread = None
 
     def restart(self):
         # Caller holds store.lock, serializing save/restart/watch operations.
@@ -955,6 +1069,7 @@ def create_app(directory=None, static_dir=None):
         store = Store(directory or os.getenv("MONITOR_DATA_DIR", "/data"))
         with store.lock:
             reconcile_pending_deletes(store)
+            sync_channel_routing_state_from_store(store)
         app.state.store = store
         defer = 0.3 if is_desktop_mode() else 0.0
         app.state.supervisor = Supervisor(store, defer_start_seconds=defer)
@@ -2003,32 +2118,6 @@ def create_app(directory=None, static_dir=None):
             ],
         }
 
-    def _prune_outbox_after_channel_change(
-        store: Store,
-        *,
-        prune_unrouted: bool = False,
-        deleted_channel_id: str | None = None,
-    ) -> None:
-        """Clean up stale unrouted or deleted-channel outbox rows strictly obeying Level 2 -> Level 3 locks."""
-        if not prune_unrouted and not deleted_channel_id:
-            return
-        dbfile = store.directory / "monitor.sqlite3"
-        if not dbfile.is_file():
-            return
-        try:
-            with outbox_dispatch_lock(dbfile):
-                with closing(connect_state_db(str(dbfile))) as db:
-                    if prune_unrouted:
-                        prune_unrouted_outbox(db)
-                    if deleted_channel_id:
-                        with db:
-                            db.execute(
-                                "DELETE FROM outbox WHERE channel_id = ? AND COALESCE(lease_token, '') = ''",
-                                (deleted_channel_id,),
-                            )
-        except Exception:
-            pass
-
     @app.post("/api/notifications/channels", dependencies=[Depends(require_admin)])
     def create_notification_channel(data: NotificationChannelCreate):
         ctype = data.type.strip().lower()
@@ -2040,77 +2129,76 @@ def create_app(directory=None, static_dir=None):
         name = data.name.strip() or CHANNEL_TYPE_LABELS.get(ctype, ctype)
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            had_enabled = bool(get_enabled_channels(cfg))
-            channels = ensure_channels_list(cfg)
-            if len(channels) >= MAX_CHANNELS:
-                raise HTTPException(400, f"最多配置 {MAX_CHANNELS} 个通知渠道。")
-            entry = {
-                "id": new_channel_id(ctype),
-                "type": ctype,
-                "name": name,
-                "enabled": bool(data.enabled),
-                "config": normalized_cfg,
-                "created_at": now,
-                "updated_at": now,
-            }
-            channels.append(entry)
-            sync_legacy_feishu_fields(cfg)
-            has_enabled_after = bool(get_enabled_channels(cfg))
-            store.save()
-            if not had_enabled and has_enabled_after:
-                _prune_outbox_after_channel_change(store, prune_unrouted=True)
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                channels = ensure_channels_list(cfg)
+                if len(channels) >= MAX_CHANNELS:
+                    raise HTTPException(400, f"最多配置 {MAX_CHANNELS} 个通知渠道。")
+                entry = {
+                    "id": new_channel_id(ctype),
+                    "type": ctype,
+                    "name": name,
+                    "enabled": bool(data.enabled),
+                    "config": normalized_cfg,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                channels.append(entry)
+                sync_legacy_feishu_fields(cfg)
+                return mask_channel(entry)
+
+            masked = commit_channel_config_change(store, _mutate)
             app.state.supervisor.restart()
-        return {"message": "通知渠道已添加。", "channel": mask_channel(entry)}
+        return {"message": "通知渠道已添加。", "channel": masked}
 
     @app.put("/api/notifications/channels/{channel_id}", dependencies=[Depends(require_admin)])
     def update_notification_channel(channel_id: str, data: NotificationChannelUpdate):
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            had_enabled = bool(get_enabled_channels(cfg))
-            channels = ensure_channels_list(cfg)
-            target = next((ch for ch in channels if ch.get("id") == channel_id), None)
-            if target is None:
-                raise HTTPException(404, "通知渠道不存在。")
-            ctype = target["type"]
-            try:
-                normalized_cfg = validate_and_normalize_channel_config(
-                    ctype,
-                    data.config,
-                    existing=target.get("config") or {},
-                    clear_secrets=data.clear_secrets,
-                )
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from None
-            if data.name is not None:
-                target["name"] = data.name.strip() or CHANNEL_TYPE_LABELS.get(ctype, ctype)
-            if data.enabled is not None:
-                target["enabled"] = bool(data.enabled)
-            target["config"] = normalized_cfg
-            target["updated_at"] = time.time()
-            sync_legacy_feishu_fields(cfg)
-            has_enabled_after = bool(get_enabled_channels(cfg))
-            store.save()
-            if not had_enabled and has_enabled_after:
-                _prune_outbox_after_channel_change(store, prune_unrouted=True)
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                channels = ensure_channels_list(cfg)
+                target = next((ch for ch in channels if ch.get("id") == channel_id), None)
+                if target is None:
+                    raise HTTPException(404, "通知渠道不存在。")
+                ctype = target["type"]
+                try:
+                    normalized_cfg = validate_and_normalize_channel_config(
+                        ctype,
+                        data.config,
+                        existing=target.get("config") or {},
+                        clear_secrets=data.clear_secrets,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from None
+                if data.name is not None:
+                    target["name"] = data.name.strip() or CHANNEL_TYPE_LABELS.get(ctype, ctype)
+                if data.enabled is not None:
+                    target["enabled"] = bool(data.enabled)
+                target["config"] = normalized_cfg
+                target["updated_at"] = time.time()
+                sync_legacy_feishu_fields(cfg)
+                return mask_channel(target)
+
+            masked = commit_channel_config_change(store, _mutate)
             app.state.supervisor.restart()
-            masked = mask_channel(target)
         return {"message": "通知渠道已更新。", "channel": masked}
 
     @app.delete("/api/notifications/channels/{channel_id}", dependencies=[Depends(require_admin)])
     def delete_notification_channel(channel_id: str):
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            channels = ensure_channels_list(cfg)
-            remaining = [ch for ch in channels if ch.get("id") != channel_id]
-            if len(remaining) == len(channels):
-                raise HTTPException(404, "通知渠道不存在。")
-            cfg["notification_channels"] = remaining
-            sync_legacy_feishu_fields(cfg)
-            store.save()
-            _prune_outbox_after_channel_change(store, deleted_channel_id=channel_id)
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                channels = ensure_channels_list(cfg)
+                remaining = [ch for ch in channels if ch.get("id") != channel_id]
+                if len(remaining) == len(channels):
+                    raise HTTPException(404, "通知渠道不存在。")
+                cfg["notification_channels"] = remaining
+                sync_legacy_feishu_fields(cfg)
+                return channel_id
+
+            commit_channel_config_change(store, _mutate, deleted_channel_ids={channel_id})
             app.state.supervisor.restart()
         return {"message": "通知渠道已删除。", "id": channel_id}
 
@@ -2145,18 +2233,16 @@ def create_app(directory=None, static_dir=None):
     def notifications(data: NotificationInput):
         store = app.state.store
         with store.lock:
-            cfg = store.data.setdefault("config", {})
-            had_enabled = bool(get_enabled_channels(cfg))
-            webhook = data.webhook.strip() or cfg.get("webhook", "")
-            if (webhook and not valid_webhook(webhook)) or (data.enabled and not webhook):
-                raise HTTPException(400, "请填写有效的飞书自定义机器人 Webhook。")
-            feishu_secret = "" if data.clear_feishu_secret else (data.feishu_secret or cfg.get("feishu_secret", ""))
-            cfg.update(webhook=webhook, feishu_enabled=data.enabled, feishu_secret=feishu_secret)
-            sync_legacy_feishu_into_channels(cfg, webhook, feishu_secret, data.enabled)
-            has_enabled_after = bool(get_enabled_channels(cfg))
-            store.save()
-            if not had_enabled and has_enabled_after:
-                _prune_outbox_after_channel_change(store, prune_unrouted=True)
+            def _mutate(store_data):
+                cfg = store_data.setdefault("config", {})
+                webhook = data.webhook.strip() or cfg.get("webhook", "")
+                if (webhook and not valid_webhook(webhook)) or (data.enabled and not webhook):
+                    raise HTTPException(400, "请填写有效的飞书自定义机器人 Webhook。")
+                feishu_secret = "" if data.clear_feishu_secret else (data.feishu_secret or cfg.get("feishu_secret", ""))
+                cfg.update(webhook=webhook, feishu_enabled=data.enabled, feishu_secret=feishu_secret)
+                sync_legacy_feishu_into_channels(cfg, webhook, feishu_secret, data.enabled)
+
+            commit_channel_config_change(store, _mutate)
             app.state.supervisor.restart()
         return {"message": "通知设置已保存。"}
 
@@ -2295,13 +2381,18 @@ def create_app(directory=None, static_dir=None):
             password = "" if data.clear_credentials else (data.password or old.get("password", ""))
             if bool(username) != bool(password):
                 raise HTTPException(400, "OpenReview 账号和密码必须同时填写，或同时清除")
-            cfg = {**old, "papers": papers, "interval": data.interval, "webhook": webhook,
-                   "feishu_secret": "" if data.clear_feishu_secret else (data.feishu_secret or old.get("feishu_secret", "")),
-                   "username": username, "password": password}
-            if data.language is not None:
-                cfg["language"] = data.language
-            store.data.update(config=cfg, enabled=True)
-            store.save()
+            def _mutate_legacy_settings(store_data):
+                cur_old = store_data.get("config", {})
+                feishu_secret = "" if data.clear_feishu_secret else (data.feishu_secret or cur_old.get("feishu_secret", ""))
+                cfg = {**cur_old, "papers": papers, "interval": data.interval, "webhook": webhook,
+                       "feishu_secret": feishu_secret,
+                       "username": username, "password": password}
+                if data.language is not None:
+                    cfg["language"] = data.language
+                sync_legacy_feishu_into_channels(cfg, webhook, feishu_secret, bool(cfg.get("feishu_enabled", True)))
+                store_data.update(config=cfg, enabled=True)
+
+            commit_channel_config_change(store, _mutate_legacy_settings)
             app.state.supervisor.restart()
         return {"message": "设置已保存，监控已启动"}
 

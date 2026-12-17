@@ -1260,9 +1260,22 @@ def initialize_desktop_events(db) -> None:
             kind TEXT NOT NULL,
             title TEXT NOT NULL,
             body TEXT NOT NULL,
-            route TEXT NOT NULL DEFAULT '/'
+            route TEXT NOT NULL DEFAULT '/',
+            lifecycle_id INTEGER NOT NULL DEFAULT 0,
+            revoked INTEGER NOT NULL DEFAULT 0
         )"""
     )
+    cols = {row[1] for row in db.execute("PRAGMA table_info(desktop_events)").fetchall()}
+    for col, ddl in (
+        ("lifecycle_id", "ALTER TABLE desktop_events ADD COLUMN lifecycle_id INTEGER NOT NULL DEFAULT 0"),
+        ("revoked", "ALTER TABLE desktop_events ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in cols:
+            try:
+                db.execute(ddl)
+            except Exception as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
     db.commit()
 
 
@@ -1274,15 +1287,24 @@ def record_desktop_event(
     title: str,
     body: str,
     route: str = "/",
+    lifecycle_id: int = 0,
     created_at: float | None = None,
     commit: bool = False,
 ) -> int:
     """Append a desktop event and retain only the latest DESKTOP_EVENTS_LIMIT rows."""
     ts = float(time.time() if created_at is None else created_at)
-    cur = db.execute(
-        "INSERT INTO desktop_events(created_at, paper_id, kind, title, body, route) VALUES (?, ?, ?, ?, ?, ?)",
-        (ts, str(paper_id or ""), str(kind or "update"), str(title)[:240], str(body)[:1200], str(route or "/")),
-    )
+    eff_lc = int(lifecycle_id) if lifecycle_id and int(lifecycle_id) > 0 else 0
+    try:
+        cur = db.execute(
+            "INSERT INTO desktop_events(created_at, paper_id, kind, title, body, route, lifecycle_id, revoked) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            (ts, str(paper_id or ""), str(kind or "update"), str(title)[:240], str(body)[:1200], str(route or "/"), eff_lc),
+        )
+    except Exception:
+        cur = db.execute(
+            "INSERT INTO desktop_events(created_at, paper_id, kind, title, body, route) VALUES (?, ?, ?, ?, ?, ?)",
+            (ts, str(paper_id or ""), str(kind or "update"), str(title)[:240], str(body)[:1200], str(route or "/")),
+        )
     event_id = int(cur.lastrowid)
     db.execute(
         "DELETE FROM desktop_events WHERE id NOT IN (SELECT id FROM desktop_events ORDER BY id DESC LIMIT ?)",
@@ -1293,7 +1315,17 @@ def record_desktop_event(
     return event_id
 
 
-def record_desktop_event_from_message(db, message: str | dict[str, Any], *, paper_id: str = "", kind: str = "", route: str = "", created_at: float | None = None, commit: bool = False) -> int:
+def record_desktop_event_from_message(
+    db,
+    message: str | dict[str, Any],
+    *,
+    paper_id: str = "",
+    kind: str = "",
+    route: str = "",
+    lifecycle_id: int = 0,
+    created_at: float | None = None,
+    commit: bool = False,
+) -> int:
     event = extract_event_from_message(message)
     pid = paper_id or event.get("paper_id") or ""
     ev_kind = kind or event.get("kind") or "update"
@@ -1305,6 +1337,7 @@ def record_desktop_event_from_message(db, message: str | dict[str, Any], *, pape
         title=event["title"],
         body=event["body"] or event["title"],
         route=ev_route,
+        lifecycle_id=lifecycle_id,
         created_at=created_at,
         commit=commit,
     )
@@ -1316,11 +1349,48 @@ def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str,
     try:
         latest_row = db.execute("SELECT COALESCE(MAX(id), 0) FROM desktop_events").fetchone()
         latest_id = int(latest_row[0]) if latest_row else 0
-        rows = db.execute(
-            "SELECT id, created_at, paper_id, kind, title, body, route "
-            "FROM desktop_events WHERE id > ? ORDER BY id ASC LIMIT ?",
-            (since, capped_limit),
-        ).fetchall()
+        try:
+            # Cap cursor strictly below any event paused by reversible Tx1 pending_paper_deletes so
+            # an OSError rollback can still deliver that event on the next poll.
+            paused_row = db.execute(
+                """SELECT MIN(e.id)
+                   FROM desktop_events e
+                   INNER JOIN pending_paper_deletes p ON p.paper = e.paper_id
+                   WHERE e.id > ? AND COALESCE(e.revoked, 0) = 0""",
+                (since,),
+            ).fetchone()
+            if paused_row and paused_row[0] is not None:
+                latest_id = min(latest_id, max(since, int(paused_row[0]) - 1))
+            rows = db.execute(
+                """SELECT e.id, e.created_at, e.paper_id, e.kind, e.title, e.body, e.route
+                   FROM desktop_events e
+                   LEFT JOIN paper_sync_meta m ON m.paper = e.paper_id
+                   LEFT JOIN pending_paper_deletes p ON p.paper = e.paper_id
+                   WHERE e.id > ?
+                     AND e.id <= ?
+                     AND COALESCE(e.revoked, 0) = 0
+                     AND (
+                         e.paper_id = ''
+                         OR (
+                             p.paper IS NULL
+                             AND (
+                                 m.paper IS NULL
+                                 OR (
+                                     m.active = 1
+                                     AND (COALESCE(e.lifecycle_id, 0) = 0 OR e.lifecycle_id = m.lifecycle_id)
+                                 )
+                             )
+                         )
+                     )
+                   ORDER BY e.id ASC LIMIT ?""",
+                (since, latest_id, capped_limit),
+            ).fetchall()
+        except Exception:
+            rows = db.execute(
+                "SELECT id, created_at, paper_id, kind, title, body, route "
+                "FROM desktop_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (since, capped_limit),
+            ).fetchall()
     except Exception:
         return {"events": [], "latest_event_id": 0}
     events = [

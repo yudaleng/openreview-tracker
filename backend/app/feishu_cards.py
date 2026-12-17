@@ -203,7 +203,8 @@ _NULLABLE_OPTIONAL_NOTE_KEYS = frozenset(("ddate", "replyto", "invitation"))
 _BACKFILL_TIMESTAMP_KEYS = VOLATILE_TIMESTAMP_KEYS
 
 
-def _semantic_note(note):
+def semantic_note(note):
+    """Canonical semantic note view ignoring volatile timestamps and nullable optional metadata."""
     if not isinstance(note, dict):
         return note
     return {
@@ -212,6 +213,10 @@ def _semantic_note(note):
         if k not in VOLATILE_TIMESTAMP_KEYS
         and not (k in _NULLABLE_OPTIONAL_NOTE_KEYS and v is None)
     }
+
+
+def _semantic_note(note):
+    return semantic_note(note)
 
 
 def notes_semantically_equal(old, new):

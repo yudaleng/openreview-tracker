@@ -106,14 +106,19 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
     from .paper_progress import load_progress
     from .feishu_cards import encode_card
     from .feishu_worker import (
+        _db_file_path,
         _enqueue_messages_in_tx,
         _has_pending_paper_delete,
+        _is_outbox_row_claimable,
         _is_paper_irreversibly_inactive,
         _target_channel_ids,
         load_all_snapshots,
+        read_channel_routing_state,
         read_transaction,
     )
     from .notifiers import get_enabled_channels
+    from .platform_compat import get_system_boot_id, outbox_dispatch_lock
+    import time as _time
 
     config = runtime.get("config", {})
     prefs = settings(config)
@@ -154,126 +159,179 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                 lang=lang,
             )
 
-    started_tx = False
-    if not db.in_transaction:
-        db.execute("BEGIN IMMEDIATE")
-        started_tx = True
-    try:
-        # Check live lifecycle/active/pending-delete state inside BEGIN IMMEDIATE!
-        paper_pending_delete_cache: dict[str, bool] = {}
-        paper_allowed_cache: dict[str, bool] = {}
+    db_path = _db_file_path(db)
+    # Acquire Level 2 outbox_dispatch_lock BEFORE Level 3 SQLite BEGIN IMMEDIATE when revoking/updating
+    # reminder outbox rows, so we NEVER overlap with a transport that already passed the pre-transport gate.
+    with outbox_dispatch_lock(db_path):
+        started_tx = False
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            # Check live lifecycle/active/pending-delete state inside BEGIN IMMEDIATE!
+            paper_pending_delete_cache: dict[str, bool] = {}
+            paper_allowed_cache: dict[str, bool] = {}
+            routing_state = read_channel_routing_state(db)
+            auth_enabled_channels = (
+                list(routing_state["enabled_channel_ids"])
+                if (routing_state is not None and routing_state["settings_dir_managed"])
+                else [ch["id"] for ch in enabled_channels if ch.get("id")]
+            )
+            cur_boot_id = get_system_boot_id()
+            now_mono = _time.monotonic()
 
-        def _paper_has_pending_delete(pid: str) -> bool:
-            if pid not in paper_pending_delete_cache:
-                paper_pending_delete_cache[pid] = _has_pending_paper_delete(db, pid)
-            return paper_pending_delete_cache[pid]
-
-        def _paper_is_current(pid: str) -> bool:
-            if pid not in paper_allowed_cache:
-                expected_lc = lc_map.get(pid)
-                if expected_lc is not None and int(expected_lc) <= 0:
-                    paper_allowed_cache[pid] = False
+            def _delete_claimable_reminder_outbox(rem_key: str, rem_oid) -> int:
+                """Delete claimable (unleased/expired-lease) outbox rows for a reminder; return remaining count."""
+                if rem_oid is not None:
+                    q_rows = db.execute(
+                        """SELECT id, next_try, lease_token, lease_boot_id, lease_pid,
+                                  lease_mono_until, lease_owner_start
+                           FROM outbox WHERE id=? OR reminder_id=?""",
+                        (rem_oid, rem_key),
+                    ).fetchall()
                 else:
-                    paper_allowed_cache[pid] = not _is_paper_irreversibly_inactive(
+                    q_rows = db.execute(
+                        """SELECT id, next_try, lease_token, lease_boot_id, lease_pid,
+                                  lease_mono_until, lease_owner_start
+                           FROM outbox WHERE reminder_id=?""",
+                        (rem_key,),
+                    ).fetchall()
+                remaining = 0
+                for q_oid, q_nt, q_tok, q_boot, q_pid, q_mono, q_start in q_rows:
+                    if (not q_tok) or _is_outbox_row_claimable(
+                        q_nt,
+                        float(now),
+                        q_tok or "",
+                        q_boot or "",
+                        int(q_pid or 0),
+                        float(q_mono or 0.0),
+                        cur_boot_id=cur_boot_id,
+                        now_mono=now_mono,
+                        lease_owner_start=q_start or "",
+                    ):
+                        db.execute(
+                            "DELETE FROM outbox WHERE id=? AND COALESCE(lease_token, '')=?",
+                            (q_oid, q_tok or ""),
+                        )
+                    else:
+                        remaining += 1
+                return remaining
+
+            def _paper_has_pending_delete(pid: str) -> bool:
+                if pid not in paper_pending_delete_cache:
+                    paper_pending_delete_cache[pid] = _has_pending_paper_delete(db, pid)
+                return paper_pending_delete_cache[pid]
+
+            def _paper_is_current(pid: str) -> bool:
+                if pid not in paper_allowed_cache:
+                    expected_lc = lc_map.get(pid)
+                    if expected_lc is not None and int(expected_lc) <= 0:
+                        paper_allowed_cache[pid] = False
+                    else:
+                        paper_allowed_cache[pid] = not _is_paper_irreversibly_inactive(
+                            db,
+                            pid,
+                            expected_lifecycle_id=expected_lc,
+                        )
+                return paper_allowed_cache[pid]
+
+            rows = {
+                row[0]: row[1:]
+                for row in db.execute(
+                    "SELECT id,paper,due,expires,status,outbox_id,updated_at FROM milestone_reminders"
+                ).fetchall()
+            }
+            for key, row in rows.items():
+                pid, due, expires, status, oid, updated = row
+                if _paper_has_pending_delete(pid):
+                    # Reversible Tx1 delete intent in progress: pause/defer without deleting outbox
+                    # or marking reminders skipped so OSError rollback preserves 100% of reminders.
+                    continue
+                paper_ok = _paper_is_current(pid)
+                if key in active and paper_ok and status in {"pending", "queued"}:
+                    expires = active[key][2]
+                    db.execute("UPDATE milestone_reminders SET expires=? WHERE id=?", (expires, key))
+                # Always evaluate expiry / deactivation / cancellation BEFORE desktop-only revocation!
+                if status in {"pending", "queued"} and (key not in active or not paper_ok or now >= expires):
+                    rem_left = _delete_claimable_reminder_outbox(key, oid)
+                    if rem_left == 0:
+                        db.execute(
+                            "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
+                            (now, key),
+                        )
+                    continue
+                if status == "queued" and key in active and paper_ok and not auth_enabled_channels and oid is not None:
+                    # External channels are now disabled while desktop mode remains active: retract any
+                    # non-in-flight outbox rows under dispatch lock; if an active transport is already
+                    # running, let its settlement update status cleanly.
+                    rem_left = _delete_claimable_reminder_outbox(key, oid)
+                    if rem_left == 0:
+                        db.execute(
+                            "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? WHERE id=?",
+                            (now, key),
+                        )
+            for key, value in active.items():
+                pid, due, expires, metadata, progress, event, target, minutes = value
+                if _paper_has_pending_delete(pid) or not _paper_is_current(pid):
+                    continue
+                row = rows.get(key)
+                if row is None:
+                    # Start watching future thresholds only; enabling never replays missed alerts.
+                    db.execute(
+                        "INSERT INTO milestone_reminders VALUES (?,?,?,?,?,NULL,?)",
+                        (key, pid, due, expires, "pending" if due > now else "skipped", now),
+                    )
+                elif row[3] == "skipped" and due > now:
+                    db.execute(
+                        "UPDATE milestone_reminders SET status='pending',expires=?,updated_at=? WHERE id=?",
+                        (expires, now, key),
+                    )
+                elif row[3] == "pending" and due <= now < expires:
+                    # Atomically claim the still-pending row BEFORE inserting into outbox / desktop_events!
+                    cur = db.execute(
+                        "UPDATE milestone_reminders SET status='queued',updated_at=? "
+                        "WHERE id=? AND paper=? AND status='pending'",
+                        (now, key, pid),
+                    )
+                    if cur.rowcount != 1:
+                        continue
+                    body = rendered_cards[key]
+                    eff_channel_ids = list(auth_enabled_channels) if (routing_state is not None and routing_state["settings_dir_managed"]) else pre_channel_ids
+                    oid = _enqueue_messages_in_tx(
                         db,
-                        pid,
-                        expected_lifecycle_id=expected_lc,
+                        [body],
+                        channel_ids=eff_channel_ids,
+                        reminder_id=key,
+                        paper_id=pid,
+                        lifecycle_id=lc_map.get(pid),
+                        record_desktop=True,
+                        desktop_paper_id=pid,
+                        desktop_kind="milestone_reminder",
+                        desktop_route=f"/papers/{pid}",
                     )
-            return paper_allowed_cache[pid]
-
-        rows = {
-            row[0]: row[1:]
-            for row in db.execute(
-                "SELECT id,paper,due,expires,status,outbox_id,updated_at FROM milestone_reminders"
-            ).fetchall()
-        }
-        for key, row in rows.items():
-            pid, due, expires, status, oid, updated = row
-            if _paper_has_pending_delete(pid):
-                # Reversible Tx1 delete intent in progress: pause/defer without deleting outbox
-                # or marking reminders skipped so OSError rollback preserves 100% of reminders.
-                continue
-            paper_ok = _paper_is_current(pid)
-            if key in active and paper_ok and status in {"pending", "queued"}:
-                expires = active[key][2]
-                db.execute("UPDATE milestone_reminders SET expires=? WHERE id=?", (expires, key))
-                if status == "queued" and not enabled_channels and oid is not None:
-                    db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, key))
-                    db.execute(
-                        "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? WHERE id=?",
-                        (now, key),
-                    )
-                    continue
-            if status in {"pending", "queued"} and (key not in active or not paper_ok or now >= expires):
-                if oid is not None:
-                    db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, key))
-                else:
-                    db.execute("DELETE FROM outbox WHERE reminder_id=?", (key,))
-                db.execute(
-                    "UPDATE milestone_reminders SET status='skipped',outbox_id=NULL,updated_at=? WHERE id=?",
-                    (now, key),
-                )
-        for key, value in active.items():
-            pid, due, expires, metadata, progress, event, target, minutes = value
-            if _paper_has_pending_delete(pid) or not _paper_is_current(pid):
-                continue
-            row = rows.get(key)
-            if row is None:
-                # Start watching future thresholds only; enabling never replays missed alerts.
-                db.execute(
-                    "INSERT INTO milestone_reminders VALUES (?,?,?,?,?,NULL,?)",
-                    (key, pid, due, expires, "pending" if due > now else "skipped", now),
-                )
-            elif row[3] == "skipped" and due > now:
-                db.execute(
-                    "UPDATE milestone_reminders SET status='pending',expires=?,updated_at=? WHERE id=?",
-                    (expires, now, key),
-                )
-            elif row[3] == "pending" and due <= now < expires:
-                # Atomically claim the still-pending row BEFORE inserting into outbox / desktop_events!
-                cur = db.execute(
-                    "UPDATE milestone_reminders SET status='queued',updated_at=? "
-                    "WHERE id=? AND paper=? AND status='pending'",
-                    (now, key, pid),
-                )
-                if cur.rowcount != 1:
-                    continue
-                body = rendered_cards[key]
-                oid = _enqueue_messages_in_tx(
-                    db,
-                    [body],
-                    channel_ids=pre_channel_ids,
-                    reminder_id=key,
-                    paper_id=pid,
-                    lifecycle_id=lc_map.get(pid),
-                    record_desktop=True,
-                    desktop_paper_id=pid,
-                    desktop_kind="milestone_reminder",
-                    desktop_route=f"/papers/{pid}",
-                )
-                if oid is None and not pre_channel_ids:
-                    # Desktop-only mode with 0 external channels: already recorded in desktop_events.
-                    db.execute(
-                        "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
-                        "WHERE id=? AND status='queued'",
-                        (now, key),
-                    )
-                else:
-                    db.execute(
-                        "UPDATE milestone_reminders SET outbox_id=? WHERE id=? AND status='queued'",
-                        (oid, key),
-                    )
-        # Sent/skipped records are only needed while their events could recur in this window.
-        db.execute(
-            "DELETE FROM milestone_reminders WHERE status IN ('sent','skipped') AND expires < ?",
-            (now - 90 * 86400,),
-        )
-        if started_tx:
-            db.commit()
-    except Exception:
-        if started_tx and db.in_transaction:
-            db.rollback()
-        raise
+                    if oid is None and not eff_channel_ids:
+                        # Desktop-only mode with 0 external channels: already recorded in desktop_events.
+                        db.execute(
+                            "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
+                            "WHERE id=? AND status='queued'",
+                            (now, key),
+                        )
+                    else:
+                        db.execute(
+                            "UPDATE milestone_reminders SET outbox_id=? WHERE id=? AND status='queued'",
+                            (oid, key),
+                        )
+            # Sent/skipped records are only needed while their events could recur in this window.
+            db.execute(
+                "DELETE FROM milestone_reminders WHERE status IN ('sent','skipped') AND expires < ?",
+                (now - 90 * 86400,),
+            )
+            if started_tx:
+                db.commit()
+        except Exception:
+            if started_tx and db.in_transaction:
+                db.rollback()
+            raise
 
 
 def expire_before_send(db, oid, now, *, reminder_id=None, commit=True):
