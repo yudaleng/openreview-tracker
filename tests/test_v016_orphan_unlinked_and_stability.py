@@ -2297,6 +2297,188 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_r5_p1_1_startup_sync_preserves_verified_routing_on_missing_or_corrupt_settings_and_recovers(self):
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+        from app import monitor_web as mw
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r5p11testsecret"
+        pid = "P_R5P11"
+        base_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R5P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "5: Borderline"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        updated_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R5P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+
+        for fault_mode in ("missing_file", "encrypted_list", "encrypted_bad_config"):
+            with self.subTest(fault_mode=fault_mode), tempfile.TemporaryDirectory() as td:
+                db_file = Path(td) / "monitor.sqlite3"
+                enc_path = Path(td) / "settings.enc"
+                backup_path = Path(td) / "settings.enc.backup"
+                key_path = Path(td) / "settings.key"
+
+                # 1) Initial lifespan: setup admin, create Slack channel, seed baseline=5 + 1 queued Slack outbox row.
+                app1 = create_app(td)
+                with TestClient(app1, raise_server_exceptions=False) as client1:
+                    self.assertEqual(
+                        client1.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                        200,
+                    )
+                    r_create = client1.post(
+                        "/api/notifications/channels",
+                        json={"type": "slack", "name": "Slack R5", "enabled": True, "config": {"webhook_url": slack_url}},
+                        headers=CSRF,
+                    )
+                    self.assertEqual(r_create.status_code, 200)
+                    slack_ch_id = r_create.json()["channel"]["id"]
+
+                    con_seed = w.connect(str(db_file))
+                    try:
+                        w.activate_paper_lifecycle(con_seed, pid)
+                        with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False):
+                            w.observe(con_seed, pid, base_snap, silent=True)
+                        with con_seed:
+                            con_seed.execute("DELETE FROM outbox")
+                            con_seed.execute("DELETE FROM desktop_events")
+                        w.enqueue_messages(
+                            con_seed,
+                            ["queued-before-restart"],
+                            channel_ids=[slack_ch_id],
+                            record_desktop=False,
+                        )
+                        state_before = w.read_channel_routing_state(con_seed)
+                        self.assertEqual(state_before["enabled_channel_ids"], [slack_ch_id])
+                        self.assertTrue(state_before["synced_fingerprint"])
+                        self.assertFalse(w.has_pending_channel_sync(con_seed))
+                    finally:
+                        con_seed.close()
+
+                # 2) Lifespan 1 is shut down. Inject startup fault before starting Lifespan 2!
+                key_bytes = key_path.read_bytes()
+                enc_path.rename(backup_path)
+                if fault_mode == "encrypted_list":
+                    enc_path.write_bytes(Fernet(key_bytes).encrypt(json.dumps([]).encode()))
+                elif fault_mode == "encrypted_bad_config":
+                    enc_path.write_bytes(Fernet(key_bytes).encrypt(json.dumps({"config": []}).encode()))
+
+                app2 = create_app(td)
+                with TestClient(app2, raise_server_exceptions=False) as client2:
+                    con_check = w.connect(str(db_file))
+                    try:
+                        # SQLite verified routing state MUST remain intact (NEVER overwritten to []!).
+                        state_during_fault = w.read_channel_routing_state(con_check)
+                        self.assertEqual(state_during_fault["enabled_channel_ids"], [slack_ch_id])
+                        self.assertEqual(state_during_fault["channel_hashes"], state_before["channel_hashes"])
+                        self.assertEqual(state_during_fault["synced_fingerprint"], state_before["synced_fingerprint"])
+                        self.assertFalse(w.has_pending_channel_sync(con_check))
+                        self.assertEqual(con_check.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+
+                        # 3) Restore original settings.enc inside the SAME running Lifespan 2!
+                        if enc_path.exists():
+                            enc_path.unlink()
+                        backup_path.rename(enc_path)
+
+                        # Web Store hot-reloads cleanly on login + GET channels in the same lifespan!
+                        r_login = client2.post("/api/login", json={"password": "test-password-123"}, headers=CSRF)
+                        self.assertEqual(r_login.status_code, 200)
+                        r_list = client2.get("/api/notifications/channels")
+                        self.assertEqual(r_list.status_code, 200)
+                        self.assertEqual([c["id"] for c in r_list.json()["channels"]], [slack_ch_id])
+
+                        # Real deliver() MUST deliver the 1 historical queued Slack message!
+                        sent = []
+                        with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch(
+                            "app.notifiers.send_channel",
+                            side_effect=lambda ch, body, **kw: sent.append((ch["config"].get("webhook_url"), body)),
+                        ), patch.object(w.stop, "wait"):
+                            w.deliver(con_check, now=time.time() + 1000)
+                        self.assertEqual(sent, [(slack_url, "queued-before-restart")])
+                        self.assertEqual(con_check.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+                        # Real check_paper_once() for score 5 -> 8 updates snapshot AND enqueues 1 new Slack row!
+                        with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch.object(
+                            w, "fetch_snapshot", return_value=(updated_snap, MagicMock(), updated_snap[pid])
+                        ):
+                            res = w.check_paper_once(con_check, pid, refresh_calendar=False)
+                        self.assertTrue(res["changed"])
+                        self.assertTrue(res["notified"])
+                        stored = json.loads(
+                            con_check.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                        )
+                        self.assertEqual(stored["R1"]["content"]["rating"]["value"], "8: Strong Accept")
+                        self.assertEqual(
+                            con_check.execute("SELECT channel_id FROM outbox").fetchall(),
+                            [(slack_ch_id,)],
+                        )
+                    finally:
+                        con_check.close()
+
+        # Control 1: Brand-new first-run directory without settings.enc initializes cleanly with enabled_channel_ids=[].
+        with tempfile.TemporaryDirectory() as td_fresh:
+            db_fresh = Path(td_fresh) / "monitor.sqlite3"
+            with TestClient(create_app(td_fresh), raise_server_exceptions=False):
+                con_fresh = w.connect(str(db_fresh))
+                try:
+                    st_fresh = w.read_channel_routing_state(con_fresh)
+                    self.assertIsNotNone(st_fresh)
+                    self.assertTrue(st_fresh["settings_dir_managed"])
+                    self.assertEqual(st_fresh["enabled_channel_ids"], [])
+                finally:
+                    con_fresh.close()
+
+        # Control 2: Confirmed valid on-disk settings.enc with 0 enabled channels syncs enabled_channel_ids=[] cleanly!
+        with tempfile.TemporaryDirectory() as td_zero:
+            db_zero = Path(td_zero) / "monitor.sqlite3"
+            enc_zero = Path(td_zero) / "settings.enc"
+            key_zero = Path(td_zero) / "settings.key"
+            with TestClient(create_app(td_zero), raise_server_exceptions=False) as c_zero:
+                self.assertEqual(
+                    c_zero.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                    200,
+                )
+                r_ch = c_zero.post(
+                    "/api/notifications/channels",
+                    json={"type": "slack", "name": "Temp Slack", "enabled": True, "config": {"webhook_url": slack_url}},
+                    headers=CSRF,
+                )
+                self.assertEqual(r_ch.status_code, 200)
+                cid_zero = r_ch.json()["channel"]["id"]
+            # Replace on-disk settings.enc with a CONFIRMED valid dict having 0 enabled channels.
+            cipher_zero = Fernet(key_zero.read_bytes())
+            payload_zero = json.loads(cipher_zero.decrypt(enc_zero.read_bytes()))
+            payload_zero["config"]["notification_channels"] = []
+            payload_zero["config"]["feishu_enabled"] = False
+            payload_zero["config"]["webhook"] = ""
+            enc_zero.write_bytes(cipher_zero.encrypt(json.dumps(payload_zero).encode()))
+
+            with TestClient(create_app(td_zero), raise_server_exceptions=False):
+                con_zero = w.connect(str(db_zero))
+                try:
+                    st_zero = w.read_channel_routing_state(con_zero)
+                    self.assertEqual(st_zero["enabled_channel_ids"], [])
+                    self.assertNotIn(cid_zero, st_zero["channel_hashes"])
+                    self.assertEqual(
+                        st_zero["synced_fingerprint"],
+                        w.settings_routing_fingerprint(payload_zero["config"]),
+                    )
+                finally:
+                    con_zero.close()
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
