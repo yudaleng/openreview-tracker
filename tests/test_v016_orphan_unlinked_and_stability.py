@@ -2479,6 +2479,191 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
                 finally:
                     con_zero.close()
 
+    def test_r6_desktop_eio_and_missing_settings_never_overwrite_existing_settings_enc_or_lose_notifications(self):
+        import errno
+        from fastapi.testclient import TestClient
+        from app import monitor_web as mw
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r6eiotestsecret"
+        desktop_token = "r6-desktop-token-0123456789abcdef"
+        desktop_headers = {**CSRF, "X-Monitor-Desktop-Token": desktop_token}
+        pid = "P_R6EIO"
+        base_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R6 EIO"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "5: Borderline"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        updated_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R6 EIO"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            enc_path = Path(td) / "settings.enc"
+            away_path = Path(td) / "settings.enc.away"
+
+            with patch.dict(
+                os.environ,
+                {"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token, "MONITOR_SETTINGS_DIR": td},
+                clear=False,
+            ):
+                # 1) Brand-new desktop first run: GET /api/state auto-initializes cleanly -> HTTP 200.
+                with TestClient(create_app(td), raise_server_exceptions=False) as client1:
+                    r_init = client1.get("/api/state", headers=desktop_headers)
+                    self.assertEqual(r_init.status_code, 200)
+                    self.assertTrue(enc_path.exists())
+
+                    # 2) Add Slack channel, seed score-5 baseline + 1 queued Slack outbox row, snapshot raw bytes.
+                    r_ch = client1.post(
+                        "/api/notifications/channels",
+                        json={"type": "slack", "name": "Desktop Slack", "enabled": True, "config": {"webhook_url": slack_url}},
+                        headers=desktop_headers,
+                    )
+                    self.assertEqual(r_ch.status_code, 200)
+                    slack_ch_id = r_ch.json()["channel"]["id"]
+
+                    con_seed = w.connect(str(db_file))
+                    try:
+                        w.activate_paper_lifecycle(con_seed, pid)
+                        w.observe(con_seed, pid, base_snap, silent=True)
+                        with con_seed:
+                            con_seed.execute("DELETE FROM outbox")
+                            con_seed.execute("DELETE FROM desktop_events")
+                        w.enqueue_messages(
+                            con_seed,
+                            ["queued-desktop-before-eio"],
+                            channel_ids=[slack_ch_id],
+                            record_desktop=False,
+                        )
+                        orig_routing = w.read_channel_routing_state(con_seed)
+                        self.assertEqual(orig_routing["enabled_channel_ids"], [slack_ch_id])
+                    finally:
+                        con_seed.close()
+
+                    orig_enc_bytes = enc_path.read_bytes()
+
+                # 3) Start a new desktop lifespan under transient EIO on settings.enc read (matching Codex's exact tray probe!):
+                #    GET /api/state, POST /api/desktop/bootstrap, GET /api/session, POST /api/setup MUST return 503
+                #    and NEVER overwrite settings.enc or wipe SQLite routing; clearing EIO in the SAME lifespan
+                #    immediately hot-reloads intact settings.enc -> HTTP 200 with Slack channel!
+                eio_active = {"on": True}
+                real_read_bytes = Path.read_bytes
+
+                def _flaky_read_bytes(self_path):
+                    if eio_active["on"] and self_path.name == "settings.enc":
+                        raise OSError(errno.EIO, "Input/output error")
+                    return real_read_bytes(self_path)
+
+                with patch.object(Path, "read_bytes", _flaky_read_bytes):
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client_eio:
+                        self.assertEqual(client_eio.get("/api/state", headers=desktop_headers).status_code, 503)
+                        self.assertEqual(
+                            client_eio.post("/api/desktop/bootstrap", headers=desktop_headers).status_code,
+                            503,
+                        )
+                        self.assertEqual(client_eio.get("/api/session", headers=desktop_headers).status_code, 503)
+                        self.assertEqual(
+                            client_eio.post("/api/setup", json={"password": "overwrite-attempt-123"}, headers=CSRF).status_code,
+                            503,
+                        )
+                        # settings.enc MUST be byte-for-byte unchanged!
+                        self.assertEqual(real_read_bytes(enc_path), orig_enc_bytes)
+
+                        con_eio = w.connect(str(db_file))
+                        try:
+                            st_eio = w.read_channel_routing_state(con_eio)
+                            self.assertEqual(st_eio["enabled_channel_ids"], [slack_ch_id])
+                            self.assertEqual(st_eio["synced_fingerprint"], orig_routing["synced_fingerprint"])
+                            self.assertEqual(con_eio.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
+                        finally:
+                            con_eio.close()
+
+                        # Clear EIO inside the SAME running lifespan -> immediate hot-reload & HTTP 200!
+                        eio_active["on"] = False
+                        r_same_ok = client_eio.get("/api/state", headers=desktop_headers)
+                        self.assertEqual(r_same_ok.status_code, 200)
+                        self.assertEqual(
+                            [ch["id"] for ch in r_same_ok.json()["notification_channels"]],
+                            [slack_ch_id],
+                        )
+                        self.assertEqual(enc_path.read_bytes(), orig_enc_bytes)
+
+                # 4) Test temporarily missing settings.enc while SQLite already has prior verified Slack routing:
+                #    GET /api/state and POST /api/setup MUST return 503 and MUST NOT create a blank settings.enc!
+                enc_path.rename(away_path)
+                try:
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client_missing:
+                        self.assertEqual(client_missing.get("/api/state", headers=desktop_headers).status_code, 503)
+                        self.assertEqual(
+                            client_missing.post("/api/setup", json={"password": "overwrite-missing-123"}, headers=CSRF).status_code,
+                            503,
+                        )
+                        self.assertFalse(enc_path.exists(), "Missing settings.enc MUST NOT be recreated blank!")
+                finally:
+                    away_path.rename(enc_path)
+
+                # 5) Clear EIO / restore settings.enc: same lifespan or restarted lifespan returns 200 with intact
+                #    Slack channel, delivers the historical queued row, and enqueues the new score 5 -> 8 update!
+                with TestClient(create_app(td), raise_server_exceptions=False) as client_ok:
+                    r_ok = client_ok.get("/api/state", headers=desktop_headers)
+                    self.assertEqual(r_ok.status_code, 200)
+                    self.assertEqual(
+                        [ch["id"] for ch in r_ok.json()["notification_channels"]],
+                        [slack_ch_id],
+                    )
+                    self.assertEqual(enc_path.read_bytes(), orig_enc_bytes)
+
+                    con_ok = w.connect(str(db_file))
+                    try:
+                        sent = []
+                        with patch(
+                            "app.notifiers.send_channel",
+                            side_effect=lambda ch, body, **kw: sent.append((ch["config"].get("webhook_url"), body)),
+                        ), patch.object(w.stop, "wait"):
+                            w.deliver(con_ok, now=time.time() + 1000)
+                        self.assertEqual(sent, [(slack_url, "queued-desktop-before-eio")])
+
+                        with patch.object(
+                            w, "fetch_snapshot", return_value=(updated_snap, MagicMock(), updated_snap[pid])
+                        ):
+                            res = w.check_paper_once(con_ok, pid, refresh_calendar=False)
+                        self.assertTrue(res["changed"])
+                        self.assertTrue(res["notified"])
+                        self.assertEqual(
+                            con_ok.execute("SELECT channel_id FROM outbox").fetchall(),
+                            [(slack_ch_id,)],
+                        )
+                    finally:
+                        con_ok.close()
+
+                # 6) Subsequent lifespan restart MUST preserve routing and MUST NOT prune the new valid Slack outbox row!
+                with TestClient(create_app(td), raise_server_exceptions=False) as client_restart:
+                    self.assertEqual(client_restart.get("/api/state", headers=desktop_headers).status_code, 200)
+                    con_restart = w.connect(str(db_file))
+                    try:
+                        self.assertEqual(
+                            w.read_channel_routing_state(con_restart)["enabled_channel_ids"],
+                            [slack_ch_id],
+                        )
+                        self.assertEqual(
+                            con_restart.execute("SELECT channel_id FROM outbox").fetchall(),
+                            [(slack_ch_id,)],
+                        )
+                    finally:
+                        con_restart.close()
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
