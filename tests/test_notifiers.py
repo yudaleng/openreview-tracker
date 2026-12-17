@@ -393,7 +393,10 @@ class NotificationChannelsWebApiTests(unittest.TestCase):
         # Empty DB initially
         r0 = self.client.get("/api/events")
         self.assertEqual(r0.status_code, 200)
-        self.assertEqual(r0.json(), {"events": [], "latest_event_id": 0})
+        self.assertEqual(
+            r0.json(),
+            {"events": [], "latest_event_id": 0, "next_cursor": 0, "high_watermark": 0},
+        )
 
         # Insert events into monitor.sqlite3
         db = w.connect(str(Path(self.tmp.name) / "monitor.sqlite3"))
