@@ -11,6 +11,7 @@ import ntpath
 import os
 from pathlib import Path
 import plistlib
+import posixpath
 import re
 import signal
 import struct
@@ -798,6 +799,8 @@ def _normalize_compare_path(raw: str | Path | None, *, platform_name: str | None
         text = _expand_windows_long_path(text)
         text = ntpath.normpath(text)
         return text.rstrip("\\").lower()
+    if os.name == "nt":
+        return posixpath.normpath(text.replace("\\", "/"))
     try:
         return str(Path(text).expanduser().resolve())
     except OSError:
