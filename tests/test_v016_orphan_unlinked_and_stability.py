@@ -1887,6 +1887,416 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
                 finally:
                     con.close()
 
+    def test_r4_p1_1_transient_settings_read_error_never_commits_snapshot_or_drops_external_notification(self):
+        from fastapi.testclient import TestClient
+        from app import monitor_web as mw
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r4p11testsecret"
+        pid = "P_R4P11"
+        base_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R4P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "6: Weak Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        updated_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R4P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        third_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R4P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "9: Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            app = create_app(td)
+
+            with TestClient(app, raise_server_exceptions=False) as client:
+                self.assertEqual(
+                    client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                    200,
+                )
+                r_create = client.post(
+                    "/api/notifications/channels",
+                    json={"type": "slack", "name": "Slack R4", "enabled": True, "config": {"webhook_url": slack_url}},
+                    headers=CSRF,
+                )
+                self.assertEqual(r_create.status_code, 200)
+                slack_ch_id = r_create.json()["channel"]["id"]
+
+                con = w.connect(str(db_file))
+                try:
+                    self.assertFalse(w.has_pending_channel_sync(con))
+                    w.activate_paper_lifecycle(con, pid)
+                    # Establish baseline snapshot (rating 6).
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False):
+                        w.observe(con, pid, base_snap, silent=True)
+                    with con:
+                        con.execute("DELETE FROM outbox")
+                        con.execute("DELETE FROM desktop_events")
+
+                    # 1) Inject transient OSError on reading managed settings during production check_paper_once():
+                    #    MUST defer (NOT commit rating 8 snapshot, 0 desktop_events, 0 outbox rows).
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch.object(
+                        w, "fetch_snapshot", return_value=(updated_snap, MagicMock(), updated_snap[pid])
+                    ), patch(
+                        "app.monitor_accounts.read_settings_payload",
+                        side_effect=OSError("transient settings read failure"),
+                    ):
+                        with self.assertRaises(RuntimeError):
+                            w.check_paper_once(con, pid, refresh_calendar=False)
+
+                    stored_after_err = json.loads(
+                        con.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                    )
+                    self.assertEqual(stored_after_err["R1"]["content"]["rating"]["value"], "6: Weak Accept")
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                    self.assertEqual(con.execute("SELECT count(*) FROM desktop_events").fetchone()[0], 0)
+
+                    # 2) Temporarily move settings.enc away while Slack channel is active in SQLite (no pending sync):
+                    #    MUST ALSO defer and preserve rating 6 snapshot!
+                    enc_path = Path(td) / "settings.enc"
+                    away_path = Path(td) / "settings.enc.away"
+                    enc_path.rename(away_path)
+                    try:
+                        with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch.object(
+                            w, "fetch_snapshot", return_value=(updated_snap, MagicMock(), updated_snap[pid])
+                        ):
+                            with self.assertRaises(RuntimeError):
+                                w.check_paper_once(con, pid, refresh_calendar=False)
+                        stored_after_missing = json.loads(
+                            con.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                        )
+                        self.assertEqual(stored_after_missing["R1"]["content"]["rating"]["value"], "6: Weak Accept")
+                        self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                    finally:
+                        away_path.rename(enc_path)
+
+                    # 3) Re-run production check_paper_once() with SAME snapshot after settings recover:
+                    #    snapshot updates to rating 8 AND exactly 1 Slack outbox row is created!
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch.object(
+                        w, "fetch_snapshot", return_value=(updated_snap, MagicMock(), updated_snap[pid])
+                    ):
+                        res = w.check_paper_once(con, pid, refresh_calendar=False)
+                    self.assertTrue(res["changed"])
+                    self.assertTrue(res["notified"])
+                    stored_recovered = json.loads(
+                        con.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                    )
+                    self.assertEqual(stored_recovered["R1"]["content"]["rating"]["value"], "8: Strong Accept")
+                    outbox_rows = con.execute("SELECT channel_id FROM outbox").fetchall()
+                    self.assertEqual(outbox_rows, [(slack_ch_id,)])
+                    self.assertEqual(con.execute("SELECT count(*) FROM desktop_events").fetchone()[0], 1)
+
+                    # 4) Control: confirmed 0 external channels (readable settings.enc) STILL commits snapshot
+                    #    and writes desktop_events with 0 outbox rows!
+                    r_del = client.delete(f"/api/notifications/channels/{slack_ch_id}", headers=CSRF)
+                    self.assertEqual(r_del.status_code, 200)
+                    with con:
+                        con.execute("DELETE FROM outbox")
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch.object(
+                        w, "fetch_snapshot", return_value=(third_snap, MagicMock(), third_snap[pid])
+                    ):
+                        res_zero = w.check_paper_once(con, pid, refresh_calendar=False)
+                    self.assertTrue(res_zero["changed"])
+                    self.assertTrue(res_zero["notified"])
+                    stored_zero = json.loads(
+                        con.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                    )
+                    self.assertEqual(stored_zero["R1"]["content"]["rating"]["value"], "9: Accept")
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                    self.assertEqual(con.execute("SELECT count(*) FROM desktop_events").fetchone()[0], 2)
+                finally:
+                    con.close()
+
+    def test_r4_p1_2_missing_and_nondict_settings_preserve_pending_channel_sync_until_restored(self):
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+        from app import monitor_accounts as ma
+        from app import monitor_web as mw
+
+        old_url = "https://open.feishu.cn/open-apis/bot/v2/hook/r4p12-old-hook"
+        new_url = "https://open.feishu.cn/open-apis/bot/v2/hook/r4p12-new-hook"
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            app = create_app(td)
+
+            with TestClient(app, raise_server_exceptions=False) as client:
+                self.assertEqual(
+                    client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                    200,
+                )
+                r_create = client.post(
+                    "/api/notifications/channels",
+                    json={"type": "feishu", "name": "Feishu R4", "enabled": True, "config": {"webhook": old_url, "secret": ""}},
+                    headers=CSRF,
+                )
+                self.assertEqual(r_create.status_code, 200)
+                ch_id = r_create.json()["channel"]["id"]
+                store = mw.Store(td)
+
+                con_seed = w.connect(str(db_file))
+                try:
+                    w.enqueue_messages(con_seed, ["msg-r4p12"], channel_ids=[ch_id], record_desktop=False)
+                finally:
+                    con_seed.close()
+
+                # Real PUT updates URL from old -> new, injecting Tx2 db.commit() failure -> HTTP 500!
+                orig_connect = mw.connect_state_db
+                commit_calls = {"count": 0}
+
+                class _FailTx2:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def commit(self):
+                        commit_calls["count"] += 1
+                        if commit_calls["count"] >= 2:
+                            raise sqlite3.OperationalError("tx2 commit fail")
+                        return self._inner.commit()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                with patch.object(mw, "connect_state_db", side_effect=lambda p: _FailTx2(orig_connect(p))):
+                    r_put = client.put(
+                        f"/api/notifications/channels/{ch_id}",
+                        json={"enabled": True, "config": {"webhook": new_url, "secret": ""}},
+                        headers=CSRF,
+                    )
+                self.assertEqual(r_put.status_code, 500)
+
+                enc_path = Path(td) / "settings.enc"
+                away_path = Path(td) / "settings.enc.moved"
+                key_bytes = (Path(td) / "settings.key").read_bytes()
+
+                con = w.connect(str(db_file))
+                try:
+                    pending = w.read_pending_channel_sync(con)
+                    self.assertIsNotNone(pending)
+                    self.assertTrue(pending["previous_fingerprint"])
+                    self.assertNotEqual(pending["previous_fingerprint"], pending["target_fingerprint"])
+
+                    sent_urls = []
+                    # 1) Temporarily move settings.enc away -> deliver() AND both reconcilers MUST preserve pending!
+                    enc_path.rename(away_path)
+                    try:
+                        with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch(
+                            "app.notifiers.send_channel",
+                            side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook"), body)),
+                        ), patch.object(w.stop, "wait"):
+                            w.deliver(con, now=time.time() + 1000)
+                        self.assertEqual(w.reconcile_channel_routing_state_from_dir(td, str(db_file)), "deferred_unreadable")
+                        self.assertEqual(mw.reconcile_channel_routing_state(store), "deferred_unreadable")
+                        self.assertTrue(w.has_pending_channel_sync(con), "Missing settings.enc MUST keep pending_channel_sync!")
+                        self.assertEqual(sent_urls, [])
+
+                        # 2) Non-dict JSON in settings.enc -> strict read raises ValueError, NEVER folds to {}!
+                        enc_path.write_bytes(Fernet(key_bytes).encrypt(json.dumps(["not", "a", "dict"]).encode()))
+                        with self.assertRaises(ValueError):
+                            ma.read_settings_payload(td, strict=True)
+                        with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch(
+                            "app.notifiers.send_channel",
+                            side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook"), body)),
+                        ), patch.object(w.stop, "wait"):
+                            w.deliver(con, now=time.time() + 1005)
+                        self.assertEqual(w.reconcile_channel_routing_state_from_dir(td, str(db_file)), "deferred_unreadable")
+                        self.assertEqual(mw.reconcile_channel_routing_state(store), "deferred_unreadable")
+                        self.assertTrue(w.has_pending_channel_sync(con), "Non-dict settings.enc MUST keep pending_channel_sync!")
+                        self.assertEqual(sent_urls, [])
+                    finally:
+                        if enc_path.exists():
+                            enc_path.unlink()
+                        away_path.rename(enc_path)
+
+                    # 3) Once committed settings.enc returns -> deliver() auto-rolls forward and sends 1x to NEW URL!
+                    with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False), patch(
+                        "app.notifiers.send_channel",
+                        side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook"), body)),
+                    ), patch.object(w.stop, "wait"):
+                        w.deliver(con, now=time.time() + 1010)
+                    self.assertFalse(w.has_pending_channel_sync(con))
+                    self.assertEqual(sent_urls, [(new_url, "msg-r4p12")])
+                finally:
+                    con.close()
+
+    def test_r4_p2_1_legacy_migration_never_rebinds_real_score_update_card_reusing_rowid(self):
+        from app import feishu_cards as fc
+
+        pid = "P_SCORE_R4"
+        before_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper Score R4"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "5: Borderline"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        after_snap = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper Score R4"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        score_cards = fc.update_cards(pid, before_snap, after_snap, lang="zh-CN")
+        self.assertEqual(len(score_cards), 1)
+        self.assertEqual(score_cards[0]["header"]["template"], "orange")
+        score_body = fc.encode_card(score_cards[0], lang="zh-CN")
+        self.assertIn(f"forum?id={pid}", score_body)
+
+        for case_name, expires_ts in (("expired_old_reminder", 100.0), ("unexpired_old_reminder", 9999999999.0)):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                db_file = Path(td) / "monitor.sqlite3"
+                raw = sqlite3.connect(str(db_file))
+                try:
+                    raw.executescript(
+                        """
+                        CREATE TABLE outbox (
+                            id INTEGER PRIMARY KEY,
+                            body TEXT NOT NULL,
+                            attempts INTEGER NOT NULL DEFAULT 0,
+                            next_try REAL NOT NULL DEFAULT 0,
+                            channel_id TEXT NOT NULL DEFAULT '',
+                            reminder_id TEXT,
+                            msg_id TEXT NOT NULL DEFAULT '',
+                            lease_token TEXT NOT NULL DEFAULT ''
+                        );
+                        CREATE TABLE milestone_reminders (
+                            id TEXT PRIMARY KEY,
+                            paper TEXT NOT NULL,
+                            due REAL NOT NULL,
+                            expires REAL NOT NULL,
+                            status TEXT NOT NULL,
+                            outbox_id INTEGER,
+                            updated_at REAL NOT NULL
+                        );
+                        """
+                    )
+                    # Old reminder pointed to outbox_id=1; row 1 was consumed and reused by a REAL orange score card!
+                    raw.execute(
+                        "INSERT INTO milestone_reminders VALUES ('rem-score-collision', ?, 50.0, ?, 'queued', 1, 50.0)",
+                        (pid, expires_ts),
+                    )
+                    raw.execute(
+                        "INSERT INTO outbox(id, body, channel_id, reminder_id, msg_id, lease_token) "
+                        "VALUES (1, ?, '', NULL, 'msg-score-1', '')",
+                        (score_body,),
+                    )
+                    raw.commit()
+                finally:
+                    raw.close()
+
+                con = w.connect(str(db_file))
+                try:
+                    # Migration MUST NOT rebind real score-update card to old reminder!
+                    self.assertIsNone(con.execute("SELECT reminder_id FROM outbox WHERE id=1").fetchone()[0])
+                    self.assertIsNone(
+                        con.execute("SELECT outbox_id FROM milestone_reminders WHERE id='rem-score-collision'").fetchone()[0]
+                    )
+                    delivered = []
+                    with patch.object(w.stop, "wait"):
+                        w.deliver(con, delivered.append, now=500.0)
+                    self.assertEqual(delivered, [score_body])
+                    self.assertEqual(
+                        con.execute("SELECT status FROM milestone_reminders WHERE id='rem-score-collision'").fetchone()[0],
+                        "queued",
+                    )
+                finally:
+                    con.close()
+
+        # Positive control: genuine legacy milestone reminder card (v0.1.0-v0.1.5 without envelope metadata)
+        # IS accurately rebound during connect() migration!
+        legacy_rem_card = mr.reminder_card(
+            pid,
+            {"title": "Paper Score R4", "venue": "ICLR 2027"},
+            {"label": "Rebuttal", "venue_id": "ICLR.cc/2027/Conference"},
+            {"key": "rebuttal_end", "label": "Rebuttal Deadline", "precision": "timestamp", "at": 1_800_000_000.0},
+            1_800_000_000.0,
+            60,
+            lang="zh-CN",
+        )
+        legacy_rem_body = fc.encode_card(legacy_rem_card, lang="zh-CN")
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            raw = sqlite3.connect(str(db_file))
+            try:
+                raw.executescript(
+                    """
+                    CREATE TABLE outbox (
+                        id INTEGER PRIMARY KEY,
+                        body TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        next_try REAL NOT NULL DEFAULT 0,
+                        channel_id TEXT NOT NULL DEFAULT '',
+                        reminder_id TEXT,
+                        msg_id TEXT NOT NULL DEFAULT '',
+                        lease_token TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE milestone_reminders (
+                        id TEXT PRIMARY KEY,
+                        paper TEXT NOT NULL,
+                        due REAL NOT NULL,
+                        expires REAL NOT NULL,
+                        status TEXT NOT NULL,
+                        outbox_id INTEGER,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                raw.execute(
+                    "INSERT INTO milestone_reminders VALUES ('rem-genuine-legacy', ?, 50.0, 9999999999.0, 'queued', 1, 50.0)",
+                    (pid,),
+                )
+                raw.execute(
+                    "INSERT INTO outbox(id, body, channel_id, reminder_id, msg_id, lease_token) "
+                    "VALUES (1, ?, '', NULL, 'msg-rem-1', '')",
+                    (legacy_rem_body,),
+                )
+                raw.commit()
+            finally:
+                raw.close()
+
+            con = w.connect(str(db_file))
+            try:
+                self.assertEqual(
+                    con.execute("SELECT reminder_id FROM outbox WHERE id=1").fetchone()[0],
+                    "rem-genuine-legacy",
+                )
+                delivered = []
+                with patch.object(w.stop, "wait"):
+                    w.deliver(con, delivered.append, now=500.0)
+                self.assertEqual(delivered, [legacy_rem_body])
+                self.assertEqual(
+                    con.execute("SELECT status FROM milestone_reminders WHERE id='rem-genuine-legacy'").fetchone()[0],
+                    "sent",
+                )
+            finally:
+                con.close()
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
