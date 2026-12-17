@@ -3187,6 +3187,184 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
                     )
                     self.assertFalse((Path(td_sess) / "settings.enc").exists())
 
+    def test_r10_p1_1_external_settings_restore_auto_resyncs_drifted_sqlite_routing_and_blocks_stale_sender(self):
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r10p11orig"
+        new_slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r10p11new"
+        desktop_token = "r10p11-desktop-token-0123456789abcdef"
+        desktop_headers = {**CSRF, "X-Monitor-Desktop-Token": desktop_token}
+        pid = "P_R10_RESTORE"
+        snap_5 = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R10"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "5: Borderline"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        snap_8 = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R10"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+
+        for mode in ("web_first", "desktop_first", "worker_first"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                db_file = Path(td) / "monitor.sqlite3"
+                enc_path = Path(td) / "settings.enc"
+                away_path = Path(td) / "settings.enc.orig"
+                key_path = Path(td) / "settings.key"
+
+                env_vars = {"MONITOR_SETTINGS_DIR": td}
+                if mode == "desktop_first":
+                    env_vars.update({"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token})
+
+                with patch.dict(os.environ, env_vars, clear=False):
+                    # 1) Simulate origin/main configured dir: Slack enabled, 0 papers, NO SQLite DB, NO sessions file!
+                    with TestClient(create_app(td), raise_server_exceptions=False) as c_seed:
+                        if mode == "desktop_first":
+                            self.assertEqual(c_seed.get("/api/state", headers=desktop_headers).status_code, 200)
+                            hdrs = desktop_headers
+                        else:
+                            self.assertEqual(
+                                c_seed.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                                200,
+                            )
+                            hdrs = CSRF
+                        r_ch = c_seed.post(
+                            "/api/notifications/channels",
+                            json={"type": "slack", "name": "Slack R10", "enabled": True, "config": {"webhook_url": slack_url}},
+                            headers=hdrs,
+                        )
+                        self.assertEqual(r_ch.status_code, 200)
+                        slack_ch_id = r_ch.json()["channel"]["id"]
+
+                    # Remove SQLite files to exactly match origin/main with 0 papers (only settings.key + settings.enc).
+                    for f in Path(td).glob("monitor.sqlite3*"):
+                        f.unlink()
+                    self.assertTrue(key_path.exists())
+                    self.assertTrue(enc_path.exists())
+                    orig_bytes = enc_path.read_bytes()
+
+                    # 2) Move settings.enc away (leaving only settings.key), boot lifespan, initialize empty config -> 200!
+                    enc_path.rename(away_path)
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client_live:
+                        if mode == "desktop_first":
+                            self.assertEqual(client_live.get("/api/state", headers=desktop_headers).status_code, 200)
+                        else:
+                            self.assertEqual(
+                                client_live.post("/api/setup", json={"password": "temp-password-123"}, headers=CSRF).status_code,
+                                200,
+                            )
+                        con_empty = w.connect(str(db_file))
+                        try:
+                            st_empty = w.read_channel_routing_state(con_empty)
+                            self.assertEqual(st_empty["enabled_channel_ids"], [])
+                            self.assertTrue(st_empty["synced_fingerprint"])
+                        finally:
+                            con_empty.close()
+
+                        # 3) Restore original settings.enc (with Slack) into the SAME running lifespan!
+                        away_path.replace(enc_path)
+                        self.assertEqual(enc_path.read_bytes(), orig_bytes)
+
+                        if mode == "desktop_first":
+                            r_st = client_live.get("/api/state", headers=desktop_headers)
+                            self.assertEqual(r_st.status_code, 200)
+                            self.assertEqual([c["id"] for c in r_st.json()["notification_channels"]], [slack_ch_id])
+                            con_chk = w.connect(str(db_file))
+                            try:
+                                self.assertEqual(w.read_channel_routing_state(con_chk)["enabled_channel_ids"], [slack_ch_id])
+                            finally:
+                                con_chk.close()
+                        elif mode == "web_first":
+                            self.assertEqual(
+                                client_live.post("/api/login", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                                200,
+                            )
+                            r_ch_list = client_live.get("/api/notifications/channels")
+                            self.assertEqual(r_ch_list.status_code, 200)
+                            self.assertEqual([c["id"] for c in r_ch_list.json()["channels"]], [slack_ch_id])
+                            con_chk = w.connect(str(db_file))
+                            try:
+                                self.assertEqual(w.read_channel_routing_state(con_chk)["enabled_channel_ids"], [slack_ch_id])
+                            finally:
+                                con_chk.close()
+                        # (In worker_first, skip Web requests completely and verify worker auto-resyncs!)
+
+                        # 4) Establish score-5 baseline and run real check_paper_once() for score 5 -> 8:
+                        #    MUST commit score 8 AND create 1 Slack outbox notification!
+                        con_w = w.connect(str(db_file))
+                        try:
+                            w.activate_paper_lifecycle(con_w, pid)
+                            w.observe(con_w, pid, snap_5, silent=True)
+                            with con_w:
+                                con_w.execute("DELETE FROM outbox")
+                            with patch.object(w, "fetch_snapshot", return_value=(snap_8, MagicMock(), snap_8[pid])):
+                                res = w.check_paper_once(con_w, pid, refresh_calendar=False)
+                            self.assertTrue(res["changed"])
+                            self.assertTrue(res["notified"])
+                            stored = json.loads(con_w.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0])
+                            self.assertEqual(stored["R1"]["content"]["rating"]["value"], "8: Strong Accept")
+                            self.assertEqual(w.read_channel_routing_state(con_w)["enabled_channel_ids"], [slack_ch_id])
+                            self.assertEqual(con_w.execute("SELECT channel_id FROM outbox").fetchall(), [(slack_ch_id,)])
+                        finally:
+                            con_w.close()
+
+        # 5) External backup restore changing Slack webhook URL while sender holds stale pre-restore channel object:
+        #    drift resync updates SQLite channel_hashes -> 0 sends to old URL, 1 send to new URL!
+        with tempfile.TemporaryDirectory() as td_ext:
+            db_ext = Path(td_ext) / "monitor.sqlite3"
+            enc_ext = Path(td_ext) / "settings.enc"
+            key_ext = Path(td_ext) / "settings.key"
+            with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td_ext}, clear=False):
+                with TestClient(create_app(td_ext), raise_server_exceptions=False) as c_ext:
+                    self.assertEqual(
+                        c_ext.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                        200,
+                    )
+                    r_ch = c_ext.post(
+                        "/api/notifications/channels",
+                        json={"type": "slack", "name": "Ext Slack", "enabled": True, "config": {"webhook_url": slack_url}},
+                        headers=CSRF,
+                    )
+                    self.assertEqual(r_ch.status_code, 200)
+                    cid = r_ch.json()["channel"]["id"]
+
+                con_ext = w.connect(str(db_ext))
+                try:
+                    w.enqueue_messages(con_ext, ["msg-ext-restore"], channel_ids=[cid], record_desktop=False)
+                    stale_channels = n.load_runtime_channels(raise_on_error=True)
+
+                    # Externally replace settings.enc with a backup carrying new_slack_url (no HTTP PUT).
+                    cipher_ext = Fernet(key_ext.read_bytes())
+                    payload_ext = json.loads(cipher_ext.decrypt(enc_ext.read_bytes()))
+                    payload_ext["config"]["notification_channels"][0]["config"]["webhook_url"] = new_slack_url
+                    enc_ext.write_bytes(cipher_ext.encrypt(json.dumps(payload_ext).encode()))
+
+                    sent_urls = []
+                    with patch(
+                        "app.notifiers.send_channel",
+                        side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook_url"), body)),
+                    ), patch.object(w.stop, "wait"):
+                        # Stale pre-restore channel object MUST send 0 times (aborted by updated SQLite hash!).
+                        w.deliver(con_ext, channels=stale_channels, now=time.time() + 1000)
+                        self.assertEqual(sent_urls, [])
+                        # Live deliver() sends 1x to new_slack_url!
+                        w.deliver(con_ext, now=time.time() + 1005)
+                        self.assertEqual(sent_urls, [(new_slack_url, "msg-ext-restore")])
+                finally:
+                    con_ext.close()
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
