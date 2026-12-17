@@ -3365,6 +3365,205 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
                 finally:
                     con_ext.close()
 
+    def test_r11_p1_1_drift_sync_single_eio_preserves_snapshot_until_routing_syncs(self):
+        import errno
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+        from app import monitor_accounts as ma
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r11p11"
+        pid = "P_R11P11"
+        snap_5 = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R11P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "5: Borderline"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        snap_8 = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R11P11"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            db_file = Path(td) / "monitor.sqlite3"
+            enc_path = Path(td) / "settings.enc"
+            key_path = Path(td) / "settings.key"
+
+            with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False):
+                # 1) Create verified zero-channel state + score-5 baseline.
+                with TestClient(create_app(td), raise_server_exceptions=False) as client:
+                    self.assertEqual(
+                        client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                        200,
+                    )
+                con = w.connect(str(db_file))
+                try:
+                    w.activate_paper_lifecycle(con, pid)
+                    w.observe(con, pid, snap_5, silent=True)
+                    with con:
+                        con.execute("DELETE FROM outbox")
+                    self.assertEqual(w.read_channel_routing_state(con)["enabled_channel_ids"], [])
+                    self.assertFalse(w.has_pending_channel_sync(con))
+
+                    # 2) Atomically restore settings.enc carrying a valid Slack channel (no pending_channel_sync).
+                    cipher = Fernet(key_path.read_bytes())
+                    payload = json.loads(cipher.decrypt(enc_path.read_bytes()))
+                    slack_ch_id = "ch-r11-slack"
+                    payload["config"] = {
+                        "papers": [pid],
+                        "notification_channels": [
+                            {
+                                "id": slack_ch_id,
+                                "type": "slack",
+                                "name": "Restored Slack",
+                                "enabled": True,
+                                "config": {"webhook_url": slack_url},
+                            }
+                        ],
+                        "feishu_enabled": False,
+                        "webhook": "",
+                    }
+                    ma.atomic_write_bytes(enc_path, cipher.encrypt(json.dumps(payload).encode()))
+
+                    # 3) Inject ONE transient OSError(EIO) ONLY on the first read inside
+                    #    sync_managed_channel_routing_if_drifted() (so observe()'s 1st read succeeds,
+                    #    drift sync returns 'deferred_unreadable', and any subsequent read succeeds!).
+                    real_read = ma.read_settings_payload
+                    call_count = {"n": 0}
+
+                    def _eio_on_second_read(*args, **kwargs):
+                        call_count["n"] += 1
+                        if call_count["n"] == 2:
+                            raise OSError(errno.EIO, "Input/output error during drift sync")
+                        return real_read(*args, **kwargs)
+
+                    with patch.object(ma, "read_settings_payload", side_effect=_eio_on_second_read), patch.object(
+                        w, "fetch_snapshot", return_value=(snap_8, MagicMock(), snap_8[pid])
+                    ):
+                        with self.assertRaises(RuntimeError):
+                            w.check_paper_once(con, pid, refresh_calendar=False)
+                    self.assertGreaterEqual(call_count["n"], 2)
+
+                    # Score-5 snapshot MUST remain intact (NOT overwritten to 8!), 0 dropped notifications!
+                    stored_after_eio = json.loads(
+                        con.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                    )
+                    self.assertEqual(stored_after_eio["R1"]["content"]["rating"]["value"], "5: Borderline")
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+                    # 4) Re-run check_paper_once() after EIO clears -> syncs Slack, commits score 8, creates 1 outbox!
+                    with patch.object(w, "fetch_snapshot", return_value=(snap_8, MagicMock(), snap_8[pid])):
+                        res = w.check_paper_once(con, pid, refresh_calendar=False)
+                    self.assertTrue(res["changed"])
+                    self.assertTrue(res["notified"])
+                    stored_final = json.loads(
+                        con.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                    )
+                    self.assertEqual(stored_final["R1"]["content"]["rating"]["value"], "8: Strong Accept")
+                    self.assertEqual(w.read_channel_routing_state(con)["enabled_channel_ids"], [slack_ch_id])
+                    self.assertEqual(con.execute("SELECT channel_id FROM outbox").fetchall(), [(slack_ch_id,)])
+                finally:
+                    con.close()
+
+    def test_r11_p1_2_mid_deliver_external_restore_after_claim_aborts_old_url_and_delivers_to_new_url(self):
+        from cryptography.fernet import Fernet
+        from fastapi.testclient import TestClient
+        from app import monitor_accounts as ma
+        from app import platform_compat as pc
+
+        old_url = "https://hooks.slack.com/services/T00000000/B00000000/r11p12old"
+        new_url = "https://hooks.slack.com/services/T00000000/B00000000/r11p12new"
+
+        for restore_timing in ("mid_deliver_after_claim", "before_deliver_control"):
+            with self.subTest(restore_timing=restore_timing), tempfile.TemporaryDirectory() as td:
+                db_file = Path(td) / "monitor.sqlite3"
+                enc_path = Path(td) / "settings.enc"
+                key_path = Path(td) / "settings.key"
+
+                with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td}, clear=False):
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client:
+                        self.assertEqual(
+                            client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                            200,
+                        )
+                        r_ch = client.post(
+                            "/api/notifications/channels",
+                            json={"type": "slack", "name": "Slack R11P12", "enabled": True, "config": {"webhook_url": old_url}},
+                            headers=CSRF,
+                        )
+                        self.assertEqual(r_ch.status_code, 200)
+                        ch_id = r_ch.json()["channel"]["id"]
+
+                    # Prepare encrypted external backup carrying new_url (same channel ID).
+                    cipher = Fernet(key_path.read_bytes())
+                    backup_payload = json.loads(cipher.decrypt(enc_path.read_bytes()))
+                    backup_payload["config"]["notification_channels"][0]["config"]["webhook_url"] = new_url
+                    new_enc_bytes = cipher.encrypt(json.dumps(backup_payload).encode())
+
+                    def _restore_external_backup():
+                        with ma.settings_file_lock(td, exclusive=True):
+                            with pc.outbox_dispatch_lock(db_file):
+                                ma.atomic_write_bytes(enc_path, new_enc_bytes)
+
+                    con = w.connect(str(db_file))
+                    try:
+                        w.enqueue_messages(con, ["msg-r11p12"], channel_ids=[ch_id], record_desktop=False)
+                        sent_urls = []
+
+                        if restore_timing == "before_deliver_control":
+                            _restore_external_backup()
+                            with patch(
+                                "app.notifiers.send_channel",
+                                side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook_url"), body)),
+                            ), patch.object(w.stop, "wait"):
+                                w.deliver(con, now=time.time() + 1000)
+                            self.assertEqual(sent_urls, [(new_url, "msg-r11p12")])
+                            self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                        else:
+                            # Hook right after _claim_next_due_outbox_row commits and BEFORE outbox_dispatch_lock!
+                            orig_claim = w._claim_next_due_outbox_row
+                            restored = {"done": False}
+
+                            def _claim_then_restore(*args, **kwargs):
+                                claimed = orig_claim(*args, **kwargs)
+                                if claimed is not None and not restored["done"]:
+                                    restored["done"] = True
+                                    _restore_external_backup()
+                                return claimed
+
+                            with patch.object(w, "_claim_next_due_outbox_row", side_effect=_claim_then_restore), patch(
+                                "app.notifiers.send_channel",
+                                side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook_url"), body)),
+                            ), patch.object(w.stop, "wait"):
+                                w.deliver(con, now=time.time() + 1000)
+
+                            self.assertTrue(restored["done"])
+                            # Mid-deliver restore MUST abort send_fn with 0 sends to old_url and preserve outbox row!
+                            self.assertEqual(sent_urls, [])
+                            row = con.execute("SELECT channel_id, lease_token FROM outbox").fetchone()
+                            self.assertEqual(row, (ch_id, ""))
+
+                            # Next deliver() syncs SQLite to new_url and delivers 1x to new_url, 0x to old_url!
+                            with patch(
+                                "app.notifiers.send_channel",
+                                side_effect=lambda ch, body, **kw: sent_urls.append((ch["config"].get("webhook_url"), body)),
+                            ), patch.object(w.stop, "wait"):
+                                w.deliver(con, now=time.time() + 1005)
+                            self.assertEqual(sent_urls, [(new_url, "msg-r11p12")])
+                            self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                    finally:
+                        con.close()
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
