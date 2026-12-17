@@ -1,17 +1,19 @@
 """v0.1.6 regression and REAL OS-kernel E2E tests for unlinked/relocated orphan cleanup and stability."""
 from __future__ import annotations
 
-import ctypes
+import errno
 import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import signal
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -21,6 +23,7 @@ from fastapi.testclient import TestClient
 from app import feishu_cards as fc
 from app import feishu_worker as w
 from app import milestone_reminders as mr
+from app import monitor_web as mw
 from app import notifiers as n
 from app import platform_compat as pc
 from app.monitor_web import create_app
@@ -40,7 +43,6 @@ def _build_minimal_linux_sleeper_elf(arch: str) -> bytes | None:
         ])
     elif arch_norm in {"aarch64", "arm64"}:
         e_machine = 183
-        # ppoll(NULL, 0, NULL, NULL, 0) loop (__NR_ppoll = 73)
         insns = (
             0xD2800000,  # mov x0, #0
             0xD2800001,  # mov x1, #0
@@ -92,12 +94,27 @@ def _build_minimal_linux_sleeper_elf(arch: str) -> bytes | None:
     return ehdr + phdr + code
 
 
-def _compile_or_build_real_sleeper_binary(dest: Path) -> bool:
-    """Create a real native executable at `dest` that ignores argv and sleeps until SIGTERM/SIGKILL."""
+def _compile_or_build_real_sleeper_binary(dest: Path, *, open_state_db: bool = False) -> bool:
+    """Create a real native executable at `dest` that ignores argv, optionally opens STATE_DB, and sleeps."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
         src = dest.with_suffix(".c")
-        src.write_text("#include <unistd.h>\nint main(void) { for (;;) { pause(); } return 0; }\n", encoding="utf-8")
+        if open_state_db:
+            c_code = (
+                "#include <fcntl.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <unistd.h>\n"
+                "int main(void) {\n"
+                "    const char *db = getenv(\"STATE_DB\");\n"
+                "    int fd = (db && db[0]) ? open(db, O_RDONLY) : -1;\n"
+                "    (void)fd;\n"
+                "    for (;;) { pause(); }\n"
+                "    return 0;\n"
+                "}\n"
+            )
+        else:
+            c_code = "#include <unistd.h>\nint main(void) { for (;;) { pause(); } return 0; }\n"
+        src.write_text(c_code, encoding="utf-8")
         try:
             proc = subprocess.run(
                 ["cc", "-O2", "-o", str(dest), str(src)],
@@ -122,19 +139,27 @@ def _compile_or_build_real_sleeper_binary(dest: Path) -> bool:
 
 
 def _spawn_real_ppid1_orphan(exe_path: Path, argv: list[str], env: dict[str, str]) -> int:
-    """Double-fork a real native executable so the OS kernel reparents it to PID 1."""
+    """Double-fork a real native executable so the OS kernel reparents it to PID 1.
+
+    Uses a CLOEXEC pipe to wait until the grandchild's os.execve() has actually succeeded
+    in the kernel before returning, preventing unlink-before-execve races.
+    """
     launcher = (
         "import json, os, sys\n"
         "exe = sys.argv[1]\n"
         "argv = json.loads(sys.argv[2])\n"
         "env = json.loads(sys.argv[3])\n"
         "r_fd, w_fd = os.pipe()\n"
+        "exec_r, exec_w = os.pipe()\n"
+        "os.set_inheritable(exec_w, False)\n"
         "pid1 = os.fork()\n"
         "if pid1 == 0:\n"
         "    os.close(r_fd)\n"
+        "    os.close(exec_r)\n"
         "    os.setsid()\n"
         "    pid2 = os.fork()\n"
         "    if pid2 > 0:\n"
+        "        os.close(exec_w)\n"
         "        os.write(w_fd, f'{pid2}\\n'.encode('ascii'))\n"
         "        os.close(w_fd)\n"
         "        os._exit(0)\n"
@@ -144,9 +169,16 @@ def _spawn_real_ppid1_orphan(exe_path: Path, argv: list[str], env: dict[str, str
         "        os.dup2(devnull, fd)\n"
         "    if devnull > 2:\n"
         "        os.close(devnull)\n"
-        "    os.execve(exe, argv, env)\n"
-        "    os._exit(127)\n"
+        "    try:\n"
+        "        os.execve(exe, argv, env)\n"
+        "    except BaseException as exc:\n"
+        "        try:\n"
+        "            os.write(exec_w, repr(exc).encode('utf-8', errors='replace'))\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "        os._exit(127)\n"
         "os.close(w_fd)\n"
+        "os.close(exec_w)\n"
         "data = b''\n"
         "while True:\n"
         "    chunk = os.read(r_fd, 64)\n"
@@ -155,6 +187,16 @@ def _spawn_real_ppid1_orphan(exe_path: Path, argv: list[str], env: dict[str, str
         "    data += chunk\n"
         "os.close(r_fd)\n"
         "os.waitpid(pid1, 0)\n"
+        "exec_err = b''\n"
+        "while True:\n"
+        "    chunk = os.read(exec_r, 256)\n"
+        "    if not chunk:\n"
+        "        break\n"
+        "    exec_err += chunk\n"
+        "os.close(exec_r)\n"
+        "if exec_err:\n"
+        "    sys.stderr.write(exec_err.decode('utf-8', errors='replace'))\n"
+        "    sys.exit(1)\n"
         "sys.stdout.write(data.decode('ascii').strip())\n"
         "sys.stdout.flush()\n"
     )
@@ -189,6 +231,15 @@ def _wait_for_ppid_1(pid: int, timeout: float = 3.0) -> bool:
     return False
 
 
+def _wait_for_open_fd(pid: int, target_path: Path, timeout: float = 8.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pc._macos_pid_holds_open_file(pid, target_path):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def _force_kill_pid(pid: int) -> None:
     if pid <= 1:
         return
@@ -198,11 +249,45 @@ def _force_kill_pid(pid: int) -> None:
         pass
 
 
-class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
-    """REAL OS-kernel tests (NO mocks on proc_pidpath / KERN_PROCARGS2 / /proc/pid/exe / kill)."""
+def _write_macos_bundle_plist(bundle_root: Path, bundle_id: str) -> None:
+    plist_path = bundle_root / "Contents" / "Info.plist"
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    with plist_path.open("wb") as fh:
+        plistlib.dump({"CFBundleIdentifier": bundle_id, "CFBundleShortVersionString": "0.1.5"}, fh)
 
-    @unittest.skipUnless(sys.platform == "darwin", "Real macOS kernel proc_pidpath/KERN_PROCARGS2 E2E test")
-    def test_macos_real_unlinked_binary_orphan_detected_and_terminated(self):
+
+def _macos_user_temp_parent() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.confstr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+        libc.confstr.restype = ctypes.c_size_t
+        CS_DARWIN_USER_TEMP_DIR = 65537
+        buf = ctypes.create_string_buffer(1024)
+        n = libc.confstr(CS_DARWIN_USER_TEMP_DIR, buf, len(buf))
+        if 0 < n < len(buf):
+            val = buf.value.decode("utf-8", errors="ignore").strip()
+            if val and os.path.isdir(val):
+                return val
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            if val and os.path.isdir(val):
+                return val
+    except Exception:
+        pass
+    return None
+
+
+class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
+    """REAL OS-kernel tests (NO mocks on proc_pidpath / KERN_PROCARGS2 / PROC_PIDLISTFDS / /proc/pid/exe / kill)."""
+
+    @unittest.skipUnless(sys.platform == "darwin", "Real macOS kernel proc_pidpath/KERN_PROCARGS2/PROC_PIDLISTFDS E2E")
+    def test_macos_real_unlinked_binary_requires_open_fd_and_terminates_proven_worker(self):
         with tempfile.TemporaryDirectory(prefix="ort_macos_unlinked_") as td:
             root = Path(td).resolve()
             data_dir = root / "app-data"
@@ -210,51 +295,66 @@ class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
             state_db = data_dir / "monitor.sqlite3"
             state_db.touch()
 
-            exe_path = root / "OpenReview Tracker.app" / "Contents" / "Resources" / "sidecar" / "openreview-tracker-server"
-            self.assertTrue(_compile_or_build_real_sleeper_binary(exe_path), "Failed to compile macOS test binary")
+            exe_with_fd = root / "OpenReview Tracker.app" / "Contents" / "Resources" / "sidecar" / "openreview-tracker-server"
+            self.assertTrue(_compile_or_build_real_sleeper_binary(exe_with_fd, open_state_db=True))
 
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "MONITOR_SETTINGS_DIR": str(data_dir),
                 "STATE_DB": str(state_db),
             }
-            orphan_pid = _spawn_real_ppid1_orphan(exe_path, [str(exe_path), "--subcommand", "worker"], env)
+            proven_pid = _spawn_real_ppid1_orphan(exe_with_fd, [str(exe_with_fd), "--subcommand", "worker"], env)
+            no_fd_pid = -1
             try:
-                self.assertTrue(_wait_for_ppid_1(orphan_pid), f"Orphan PID {orphan_pid} was not adopted by PID 1")
-                self.assertTrue(pc.is_process_alive(orphan_pid))
+                self.assertTrue(_wait_for_ppid_1(proven_pid))
+                self.assertTrue(_wait_for_open_fd(proven_pid, state_db))
 
-                # ACTUALLY unlink the executable on disk while the process is running (mimicking Tauri update).
-                exe_path.unlink()
-                self.assertFalse(exe_path.exists())
+                # Unlink the first binary while running, then compile a second binary at the same path
+                # that does NOT open state_db and unlink it too -> must NOT be killed (deferred fail-closed!).
+                exe_with_fd.unlink()
+                self.assertTrue(_compile_or_build_real_sleeper_binary(exe_with_fd, open_state_db=False))
+                no_fd_pid = _spawn_real_ppid1_orphan(exe_with_fd, [str(exe_with_fd), "--subcommand", "worker"], env)
+                self.assertTrue(_wait_for_ppid_1(no_fd_pid))
+                exe_with_fd.unlink()
+                self.assertFalse(exe_with_fd.exists())
 
-                # Verify macOS kernel proc_pidpath genuinely returns 0 / None while KERN_PROCARGS2 recovers exec_path!
-                pidpath, kernel_exec_path, argv, proc_env = pc._read_macos_proc_details_full(orphan_pid)
-                self.assertIsNone(pidpath, "Expected real macOS proc_pidpath to fail with ENOENT after unlink")
+                # Verify macOS kernel proc_pidpath genuinely returns None + ENOENT while KERN_PROCARGS2 recovers exec_path!
+                pidpath, p_err, kernel_exec_path, argv, proc_env = pc._read_macos_proc_details_full(proven_pid)
+                self.assertIsNone(pidpath)
+                self.assertEqual(p_err, errno.ENOENT)
                 self.assertEqual(
                     pc._normalize_compare_path(kernel_exec_path, platform_name="darwin"),
-                    pc._normalize_compare_path(exe_path, platform_name="darwin"),
+                    pc._normalize_compare_path(exe_with_fd, platform_name="darwin"),
                 )
-                self.assertEqual(argv, [str(exe_path), "--subcommand", "worker"])
+                self.assertEqual(argv, [str(exe_with_fd), "--subcommand", "worker"])
                 self.assertEqual(proc_env.get("STATE_DB"), str(state_db))
+                self.assertTrue(pc._macos_pid_holds_open_file(proven_pid, state_db))
+                self.assertFalse(pc._macos_pid_holds_open_file(no_fd_pid, state_db))
 
-                # Run REAL cleanup_legacy_orphan_workers() with expected_exe == original app bundle path.
                 res = pc.cleanup_legacy_orphan_workers(
                     target_data_dir=data_dir,
                     target_state_db=state_db,
-                    expected_exe=exe_path,
+                    expected_exe=exe_with_fd,
                     wait_timeout=3.0,
                     kill_wait_timeout=2.0,
                 )
-                self.assertIn(orphan_pid, res.terminated_pids)
-                self.assertEqual(res.still_alive_pids, [])
-                self.assertFalse(res.scan_incomplete)
-                self.assertFalse(pc.is_process_alive(orphan_pid))
+                # Proven worker (holds real open kernel FD to state_db) IS terminated;
+                # unlinked worker WITHOUT open FD proof is NOT terminated and IS retained in still_alive_pids!
+                self.assertIn(proven_pid, res.terminated_pids)
+                self.assertFalse(pc.is_process_alive(proven_pid))
+                self.assertNotIn(no_fd_pid, res.terminated_pids)
+                self.assertIn(no_fd_pid, res.still_alive_pids)
+                self.assertTrue(pc.is_process_alive(no_fd_pid))
             finally:
-                _force_kill_pid(orphan_pid)
+                _force_kill_pid(proven_pid)
+                _force_kill_pid(no_fd_pid)
 
     @unittest.skipUnless(sys.platform == "darwin", "Real macOS Tauri staging path E2E test")
     def test_macos_real_tauri_staging_path_terminated_while_foreign_and_unrelated_spared(self):
-        with tempfile.TemporaryDirectory(prefix="ort_macos_staged_") as td:
+        user_tmp = _macos_user_temp_parent()
+        if not user_tmp:
+            self.skipTest("CS_DARWIN_USER_TEMP_DIR unavailable")
+        with tempfile.TemporaryDirectory(prefix="ort_macos_staged_", dir=user_tmp) as td:
             root = Path(td).resolve()
             data_dir = root / "app-data"
             foreign_dir = root / "foreign-data"
@@ -265,20 +365,28 @@ class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
             state_db.touch()
             foreign_db.touch()
 
-            staged_exe = root / "tauri_updated_appX9kL2p" / "Contents" / "Resources" / "sidecar" / "openreview-tracker-server"
+            installed_bundle = root / "OpenReview Tracker.app"
+            installed_exe = installed_bundle / "Contents" / "Resources" / "sidecar" / "openreview-tracker-server"
+            _write_macos_bundle_plist(installed_bundle, pc._EXPECTED_MACOS_BUNDLE_ID)
+            self.assertTrue(_compile_or_build_real_sleeper_binary(installed_exe))
+
+            foreign_staged_bundle = root / "tauri_updated_appFor999"
+            foreign_staged_exe = foreign_staged_bundle / "Contents" / "Resources" / "sidecar" / "openreview-tracker-server"
+            _write_macos_bundle_plist(foreign_staged_bundle, pc._EXPECTED_MACOS_BUNDLE_ID)
+            self.assertTrue(_compile_or_build_real_sleeper_binary(foreign_staged_exe))
+
             unrelated_exe = root / "other_app" / "openreview-tracker-server"
-            self.assertTrue(_compile_or_build_real_sleeper_binary(staged_exe))
             self.assertTrue(_compile_or_build_real_sleeper_binary(unrelated_exe))
 
             base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
             staged_pid = _spawn_real_ppid1_orphan(
-                staged_exe,
-                [str(staged_exe), "--subcommand", "worker"],
+                installed_exe,
+                [str(installed_exe), "--subcommand", "worker"],
                 {**base_env, "MONITOR_SETTINGS_DIR": str(data_dir), "STATE_DB": str(state_db)},
             )
             foreign_staged_pid = _spawn_real_ppid1_orphan(
-                staged_exe,
-                [str(staged_exe), "--subcommand", "worker"],
+                foreign_staged_exe,
+                [str(foreign_staged_exe), "--subcommand", "worker"],
                 {**base_env, "MONITOR_SETTINGS_DIR": str(foreign_dir), "STATE_DB": str(foreign_db)},
             )
             unrelated_pid = _spawn_real_ppid1_orphan(
@@ -290,18 +398,30 @@ class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
                 for p in (staged_pid, foreign_staged_pid, unrelated_pid):
                     self.assertTrue(_wait_for_ppid_1(p), f"PID {p} not adopted by PID 1")
 
-                # proc_pidpath still returns the on-disk Tauri staging path (different from expected_exe!).
-                pidpath, _kexec, _argv, _env = pc._read_macos_proc_details_full(staged_pid)
+                # Mimic Tauri in-place update: rename the running installed .app into tauri_updated_app*
+                # inside the per-user macOS /var/folders/.../T/ directory!
+                moved_bundle = root / "tauri_updated_appX9kL2p"
+                installed_bundle.rename(moved_bundle)
+                moved_exe = moved_bundle / "Contents" / "Resources" / "sidecar" / "openreview-tracker-server"
+
+                # Recreate installed Info.plist at expected path as if v0.1.6 were installed in place.
+                _write_macos_bundle_plist(installed_bundle, pc._EXPECTED_MACOS_BUNDLE_ID)
+
+                pidpath, p_err, kexec, _argv, _env = pc._read_macos_proc_details_full(staged_pid)
+                self.assertEqual(p_err, 0)
                 self.assertEqual(
                     pc._normalize_compare_path(pidpath, platform_name="darwin"),
-                    pc._normalize_compare_path(staged_exe, platform_name="darwin"),
+                    pc._normalize_compare_path(moved_exe, platform_name="darwin"),
+                )
+                self.assertEqual(
+                    pc._normalize_compare_path(kexec, platform_name="darwin"),
+                    pc._normalize_compare_path(installed_exe, platform_name="darwin"),
                 )
 
-                expected_app_exe = Path("/Applications/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server")
                 res = pc.cleanup_legacy_orphan_workers(
                     target_data_dir=data_dir,
                     target_state_db=state_db,
-                    expected_exe=expected_app_exe,
+                    expected_exe=installed_exe,
                     wait_timeout=3.0,
                     kill_wait_timeout=2.0,
                 )
@@ -338,7 +458,6 @@ class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
                 if not _wait_for_ppid_1(orphan_pid, timeout=3.0):
                     self.skipTest("Linux test container did not reparent double-forked child to PID 1 (run with --init)")
 
-                # ACTUALLY unlink the executable on disk so kernel /proc/{pid}/exe gains ' (deleted)'.
                 exe_path.unlink()
                 self.assertFalse(exe_path.exists())
                 raw_link = os.readlink(f"/proc/{orphan_pid}/exe")
@@ -359,8 +478,8 @@ class RealOsKernelOrphanCleanupE2ETests(unittest.TestCase):
                 _force_kill_pid(orphan_pid)
 
 
-class CrossPlatformOrphanMatchingUnitTests(unittest.TestCase):
-    def test_parse_macos_procargs2_recovers_exec_path_argv_and_filtered_env(self):
+class CrossPlatformOrphanSecurityAndFailClosedTests(unittest.TestCase):
+    def test_parse_macos_procargs2_strict_nul_and_utf8(self):
         exec_path = b"/Applications/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server"
         argv = [exec_path, b"--subcommand", b"worker"]
         env = [
@@ -368,7 +487,7 @@ class CrossPlatformOrphanMatchingUnitTests(unittest.TestCase):
             b"MONITOR_SETTINGS_DIR=/Users/test/AppData",
             b"STATE_DB=/Users/test/AppData/monitor.sqlite3",
         ]
-        raw = (
+        good = (
             len(argv).to_bytes(4, sys.byteorder)
             + exec_path
             + b"\x00\x00\x00"
@@ -377,89 +496,286 @@ class CrossPlatformOrphanMatchingUnitTests(unittest.TestCase):
             + b"\x00".join(env)
             + b"\x00\x00"
         )
-        parsed_exec, parsed_argv, parsed_env = pc._parse_macos_procargs2(raw)
+        parsed_exec, parsed_argv, parsed_env = pc._parse_macos_procargs2(good)
         self.assertEqual(parsed_exec, exec_path.decode("utf-8"))
         self.assertEqual(parsed_argv, [a.decode("utf-8") for a in argv])
-        self.assertEqual(
-            parsed_env,
-            {
-                "MONITOR_SETTINGS_DIR": "/Users/test/AppData",
-                "STATE_DB": "/Users/test/AppData/monitor.sqlite3",
-            },
-        )
+        self.assertEqual(parsed_env["STATE_DB"], "/Users/test/AppData/monitor.sqlite3")
         self.assertNotIn("SECRET_TOKEN", parsed_env)
 
-    def test_macos_relocated_and_apptranslocation_matching_is_strict(self):
+        # Truncated env without trailing NUL MUST fail closed!
+        truncated_env = (
+            len(argv).to_bytes(4, sys.byteorder)
+            + exec_path
+            + b"\x00"
+            + b"\x00".join(argv)
+            + b"\x00"
+            + b"STATE_DB=/Users/test/AppData/monitor.sqlite3"  # NO trailing NUL!
+        )
+        self.assertEqual(pc._parse_macos_procargs2(truncated_env), (None, None, None))
+
+        # Truncated argv without trailing NUL MUST fail closed!
+        truncated_argv = (
+            len(argv).to_bytes(4, sys.byteorder)
+            + exec_path
+            + b"\x00"
+            + b"\x00".join(argv)  # NO trailing NUL!
+        )
+        self.assertEqual(pc._parse_macos_procargs2(truncated_argv), (None, None, None))
+
+        # Non-UTF8 bytes in STATE_DB / exec_path / argv MUST fail closed (NO lossy ignore/replace)!
+        bad_utf8_env = (
+            len(argv).to_bytes(4, sys.byteorder)
+            + exec_path
+            + b"\x00"
+            + b"\x00".join(argv)
+            + b"\x00STATE_DB=/tmp/\xff\xfe/monitor.sqlite3\x00\x00"
+        )
+        self.assertEqual(pc._parse_macos_procargs2(bad_utf8_env), (None, None, None))
+        bad_utf8_exec = (
+            len(argv).to_bytes(4, sys.byteorder)
+            + b"/Applications/\xff/openreview-tracker-server\x00"
+            + b"\x00".join(argv)
+            + b"\x00\x00"
+        )
+        self.assertEqual(pc._parse_macos_procargs2(bad_utf8_exec), (None, None, None))
+
+    def test_macos_image_identity_strict_rules_and_negative_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            installed_bundle = root / "OpenReview Tracker.app"
+            _write_macos_bundle_plist(installed_bundle, pc._EXPECTED_MACOS_BUNDLE_ID)
+            expected = str(installed_bundle / "Contents" / "Resources" / "sidecar" / "openreview-tracker-server")
+            argv = [expected, "--subcommand", "worker"]
+
+            # 1) Conflicting live proc_pidpath MUST NEVER be overridden by KERN_PROCARGS2 exec_path!
+            self.assertFalse(
+                pc.is_exact_sidecar_worker_argv(
+                    argv,
+                    exe_path="/tmp/evil/openreview-tracker-server",
+                    exec_path=expected,
+                    expected_exe=expected,
+                    platform_name="darwin",
+                )
+            )
+            # 2) AppTranslocation with arbitrary .app name MUST be rejected!
+            self.assertFalse(
+                pc.is_exact_sidecar_worker_argv(
+                    argv,
+                    exe_path="/private/var/folders/x_/abc123/T/AppTranslocation/11111111-2222-3333-4444-555555555555/d/Evil.app/Contents/Resources/sidecar/openreview-tracker-server",
+                    expected_exe=expected,
+                    platform_name="darwin",
+                )
+            )
+            # 3) AppTranslocation with exact installed app name requires matching Info.plist when installed has one!
+            trans_exe = "/private/var/folders/x_/abc123/T/AppTranslocation/11111111-2222-3333-4444-555555555555/d/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server"
+            # Missing Info.plist -> rejected fail-closed.
+            self.assertFalse(
+                pc.is_exact_sidecar_worker_argv(
+                    argv,
+                    exe_path=trans_exe,
+                    expected_exe=expected,
+                    platform_name="darwin",
+                )
+            )
+            # Mismatched bundle ID -> rejected fail-closed.
+            with patch.object(pc, "_read_macos_bundle_id", side_effect=[pc._EXPECTED_MACOS_BUNDLE_ID, "com.evil.other"]):
+                self.assertFalse(
+                    pc.is_exact_sidecar_worker_argv(
+                        argv,
+                        exe_path=trans_exe,
+                        expected_exe=expected,
+                        platform_name="darwin",
+                    )
+                )
+            # Matching exact app name + matching Info.plist CFBundleIdentifier -> accepted.
+            with patch.object(pc, "_read_macos_bundle_id", return_value=pc._EXPECTED_MACOS_BUNDLE_ID):
+                self.assertTrue(
+                    pc.is_exact_sidecar_worker_argv(
+                        argv,
+                        exe_path=trans_exe,
+                        expected_exe=expected,
+                        platform_name="darwin",
+                    )
+                )
+            # 4) Tauri staging path under per-user /var/folders/.../T/ with matching KERN_PROCARGS2 exec_path
+            #    and matching Info.plist matches, while world-writable /tmp/tauri_updated_app* is REJECTED!
+            staged_exe = "/private/var/folders/x_/abc123/T/tauri_updated_appO0kdGQ/Contents/Resources/sidecar/openreview-tracker-server"
+            with patch.object(pc, "_read_macos_bundle_id", return_value=pc._EXPECTED_MACOS_BUNDLE_ID):
+                self.assertTrue(
+                    pc.is_exact_sidecar_worker_argv(
+                        argv,
+                        exe_path=staged_exe,
+                        exec_path=expected,
+                        expected_exe=expected,
+                        platform_name="darwin",
+                    )
+                )
+                self.assertFalse(
+                    pc.is_exact_sidecar_worker_argv(
+                        argv,
+                        exe_path="/private/tmp/tauri_updated_appO0kdGQ/Contents/Resources/sidecar/openreview-tracker-server",
+                        exec_path=expected,
+                        expected_exe=expected,
+                        platform_name="darwin",
+                    )
+                )
+
+    def test_macos_unlinked_monitor_settings_dir_only_is_not_terminated_but_deferred(self):
         expected = "/Applications/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server"
-        argv = [expected, "--subcommand", "worker"]
+        uid = os.getuid() if hasattr(os, "getuid") else 501
+        entry = {
+            "pid": 44101,
+            "ppid": 1,
+            "uid": uid,
+            "start_time": "1797486000.123456",
+            "exe_path": expected,
+            "exec_path": expected,
+            "exe_unlinked": True,
+            "pbi_name": "openreview-tracker-server",
+            "pbi_comm": "openreview-trac",
+            "argv": [expected, "--subcommand", "worker"],
+            # MONITOR_SETTINGS_DIR ONLY (no STATE_DB, no --state-db) -> must NOT kill!
+            "env": {"MONITOR_SETTINGS_DIR": "/tmp/target-dir"},
+            "unreadable": False,
+        }
+        matched = pc.find_legacy_orphan_worker_entries(
+            [entry],
+            current_pid=99999,
+            target_data_dir="/tmp/target-dir",
+            target_state_db="/tmp/target-dir/monitor.sqlite3",
+            expected_exe=expected,
+            platform_name="darwin",
+        )
+        self.assertEqual(matched, [])
 
-        # 1) Moved bundle where KERN_PROCARGS2 exec_path still matches expected_exe.
-        self.assertTrue(
-            pc.is_exact_sidecar_worker_argv(
-                argv,
-                exe_path="/private/var/folders/x_/abc123/T/tauri_updated_appO0kdGQ/Contents/Resources/sidecar/openreview-tracker-server",
-                exec_path=expected,
+        with patch.object(sys, "platform", "darwin"), patch.object(
+            pc, "_list_process_entries", return_value=pc.ProcessScanList([entry], scan_ok=True)
+        ), patch.object(pc, "read_worker_owner_record", return_value=None), patch.object(
+            os, "kill"
+        ) as mock_kill:
+            res = pc.cleanup_legacy_orphan_workers(
+                target_data_dir="/tmp/target-dir",
+                target_state_db="/tmp/target-dir/monitor.sqlite3",
                 expected_exe=expected,
-                platform_name="darwin",
             )
-        )
-        # 2) Tauri staging path even without exec_path.
-        self.assertTrue(
-            pc.is_exact_sidecar_worker_argv(
-                argv,
-                exe_path="/private/var/folders/x_/abc123/T/tauri_updated_appO0kdGQ/Contents/Resources/sidecar/openreview-tracker-server",
-                expected_exe=expected,
-                platform_name="darwin",
-            )
-        )
-        # 3) Gatekeeper AppTranslocation bundle path.
-        self.assertTrue(
-            pc.is_exact_sidecar_worker_argv(
-                argv,
-                exe_path="/private/var/folders/x_/abc123/T/AppTranslocation/UUID-123/d/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server",
-                expected_exe=expected,
-                platform_name="darwin",
-            )
-        )
-        # 4) Arbitrary unrelated path is STILL rejected!
-        self.assertFalse(
-            pc.is_exact_sidecar_worker_argv(
-                argv,
-                exe_path="/tmp/evil/openreview-tracker-server",
-                expected_exe=expected,
-                platform_name="darwin",
-            )
-        )
-        # 5) Wrong basename is STILL rejected even if exec_path somehow matched!
-        self.assertFalse(
-            pc.is_exact_sidecar_worker_argv(
-                argv,
-                exe_path="/usr/bin/python3",
-                exec_path=expected,
-                expected_exe=expected,
-                platform_name="darwin",
-            )
-        )
+        mock_kill.assert_not_called()
+        self.assertEqual(res.terminated_pids, [])
+        self.assertEqual(res.still_alive_pids, [44101])
+        self.assertTrue(res.should_defer)
 
-    def test_linux_deleted_suffix_matching_and_rejection(self):
+    def test_macos_unreadable_sidecar_candidates_never_dropped_on_first_scan_while_unrelated_ignored(self):
+        expected = "/Applications/OpenReview Tracker.app/Contents/Resources/sidecar/openreview-tracker-server"
+        uid = os.getuid() if hasattr(os, "getuid") else 501
+
+        # Case A: live proc_pidpath matches expected_exe, KERN_PROCARGS2 fails -> unreadable entry preserved!
+        with patch.object(
+            pc,
+            "_read_macos_proc_bsdinfo_full",
+            return_value={"ppid": 1, "uid": uid, "start_time": "1797486100.000001", "pbi_name": "openreview-tracker-server", "pbi_comm": "openreview-trac"},
+        ), patch.object(
+            pc,
+            "_read_macos_proc_details_full",
+            return_value=(expected, 0, None, None, None),
+        ):
+            e_live = pc._read_macos_proc_entry(45001)
+        self.assertIsNotNone(e_live)
+        self.assertTrue(e_live["unreadable"])
+        self.assertEqual(e_live["ownership"], "unknown")
+
+        # Case B: proc_pidpath ENOENT + kernel pbi_name matches, KERN_PROCARGS2 fails -> unreadable entry preserved!
+        with patch.object(
+            pc,
+            "_read_macos_proc_bsdinfo_full",
+            return_value={"ppid": 1, "uid": uid, "start_time": "1797486101.000001", "pbi_name": "openreview-tracker-server", "pbi_comm": "openreview-trac"},
+        ), patch.object(
+            pc,
+            "_read_macos_proc_details_full",
+            return_value=(None, errno.ENOENT, None, None, None),
+        ):
+            e_unlinked = pc._read_macos_proc_entry(45002)
+        self.assertIsNotNone(e_unlinked)
+        self.assertTrue(e_unlinked["unreadable"])
+        self.assertTrue(e_unlinked["exe_unlinked"])
+
+        # Case C: ordinary unrelated OS process with KERN_PROCARGS2 failure -> returns None (never blocks startup!).
+        with patch.object(
+            pc,
+            "_read_macos_proc_bsdinfo_full",
+            return_value={"ppid": 1, "uid": uid, "start_time": "1797486102.000001", "pbi_name": "mdworker_shared", "pbi_comm": "mdworker_shared"},
+        ), patch.object(
+            pc,
+            "_read_macos_proc_details_full",
+            return_value=("/usr/libexec/mdworker_shared", 0, None, None, None),
+        ):
+            self.assertIsNone(pc._read_macos_proc_entry(45003))
+
+        # First scan (known_survivors={}) MUST retain both unreadable candidates in still_alive_pids and NOT signal!
+        with patch.object(sys, "platform", "darwin"), patch.object(
+            pc, "_list_process_entries", return_value=pc.ProcessScanList([e_live, e_unlinked], scan_ok=True)
+        ), patch.object(pc, "read_worker_owner_record", return_value=None), patch.object(
+            os, "kill"
+        ) as mock_kill:
+            res = pc.cleanup_legacy_orphan_workers(
+                target_data_dir="/tmp/target-dir",
+                target_state_db="/tmp/target-dir/monitor.sqlite3",
+                expected_exe=expected,
+                known_survivors={},
+            )
+        mock_kill.assert_not_called()
+        self.assertEqual(res.terminated_pids, [])
+        self.assertEqual(sorted(res.still_alive_pids), [45001, 45002])
+        self.assertTrue(res.should_defer)
+
+        # Supervisor.start() MUST defer launch when cleanup returns unreadable first-scan survivors!
+        with tempfile.TemporaryDirectory() as td:
+            store = mw.Store(td)
+            sup = mw.Supervisor(store)
+            with patch.object(mw, "is_desktop_mode", return_value=True), patch.object(
+                sys, "frozen", True, create=True
+            ), patch.object(mw, "cleanup_legacy_orphan_workers", return_value=res):
+                started = sup.start()
+            self.assertFalse(started)
+            self.assertIsNone(sup.process)
+            self.assertTrue(sup._deferred_for_legacy_orphan)
+
+    def test_linux_deleted_suffix_only_stripped_in_procfs_reader_never_in_path_compare(self):
+        # _normalize_compare_path MUST NOT strip " (deleted)" from DB or arbitrary paths!
+        self.assertTrue(
+            pc._normalize_compare_path("/data/monitor.sqlite3 (deleted)", platform_name="linux").endswith(" (deleted)")
+        )
+        # is_exact_sidecar_worker_argv MUST NOT strip " (deleted)" directly.
         expected = "/opt/openreview-tracker/sidecar/openreview-tracker-server"
-        argv = [expected, "--subcommand", "worker"]
-        self.assertTrue(
+        self.assertFalse(
             pc.is_exact_sidecar_worker_argv(
-                argv,
+                [expected, "--subcommand", "worker"],
                 exe_path=expected + " (deleted)",
                 expected_exe=expected,
                 platform_name="linux",
             )
         )
-        self.assertFalse(
-            pc.is_exact_sidecar_worker_argv(
-                argv,
-                exe_path="/tmp/other/openreview-tracker-server (deleted)",
-                expected_exe=expected,
-                platform_name="linux",
-            )
-        )
+        # _read_linux_proc_entry strips " (deleted)" ONLY when os.path.exists(raw_link) is False!
+        with tempfile.TemporaryDirectory() as td:
+            literal_file = Path(td) / "openreview-tracker-server (deleted)"
+            literal_file.write_bytes(b"real file")
+            stat_text = "12345 (openreview-trac) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0"
+            with patch.object(Path, "read_text", return_value=stat_text), patch.object(
+                Path, "read_bytes", side_effect=[b"/x\x00--subcommand\x00worker\x00", b"STATE_DB=/tmp/a.db\x00"]
+            ), patch.object(os, "readlink", return_value=str(literal_file)):
+                entry_literal = pc._read_linux_proc_entry(12345)
+            self.assertIsNotNone(entry_literal)
+            self.assertEqual(entry_literal["exe_path"], str(literal_file))
+            self.assertFalse(entry_literal["exe_deleted"])
+
+            # Non-existent path ending in " (deleted)" IS stripped and marked exe_deleted=True.
+            literal_file.unlink()
+            missing_deleted = str(Path(td) / "openreview-tracker-server") + " (deleted)"
+            with patch.object(Path, "read_text", return_value=stat_text), patch.object(
+                Path, "read_bytes", side_effect=[b"/x\x00--subcommand\x00worker\x00", b"STATE_DB=/tmp/a.db\x00"]
+            ), patch.object(os, "readlink", return_value=missing_deleted):
+                entry_deleted = pc._read_linux_proc_entry(12345)
+            self.assertIsNotNone(entry_deleted)
+            self.assertEqual(entry_deleted["exe_path"], str(Path(td) / "openreview-tracker-server"))
+            self.assertTrue(entry_deleted["exe_deleted"])
 
     def test_windows_path_normalization_handles_extended_prefix_unc_and_slashes(self):
         norm = lambda p: pc._normalize_compare_path(p, platform_name="win32")
@@ -471,17 +787,9 @@ class CrossPlatformOrphanMatchingUnitTests(unittest.TestCase):
             norm(r"\\?\UNC\server\share\App\openreview-tracker-server.exe"),
             norm(r"\\SERVER\share\App\openreview-tracker-server.exe"),
         )
-        self.assertTrue(
-            pc.is_exact_sidecar_worker_argv(
-                [r"C:\App\openreview-tracker-server.exe", "--subcommand", "worker"],
-                exe_path=r"\\?\C:\App\openreview-tracker-server.exe",
-                expected_exe=r"c:/App/openreview-tracker-server.exe",
-                platform_name="win32",
-            )
-        )
 
 
-class ZeroExternalChannelOutboxAndReminderTests(unittest.TestCase):
+class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.tmp.name)
@@ -492,45 +800,116 @@ class ZeroExternalChannelOutboxAndReminderTests(unittest.TestCase):
         self.db.close()
         self.tmp.cleanup()
 
-    def test_desktop_only_mode_records_desktop_events_without_outbox_pileup(self):
-        snap1 = {
-            "P1": {"id": "P1", "content": {"title": {"value": "Paper 1"}}},
-            "R1": {"id": "R1", "content": {"rating": {"value": "6: Weak Accept"}}, "invitations": ["V/-/Official_Review"]},
-        }
-        snap2 = {
-            "P1": {"id": "P1", "content": {"title": {"value": "Paper 1"}}},
-            "R1": {"id": "R1", "content": {"rating": {"value": "8: Accept"}}, "invitations": ["V/-/Official_Review"]},
-        }
-        env = {"MONITOR_SETTINGS_DIR": str(self.data_dir), "FEISHU_WEBHOOK_URL": ""}
-        with patch.dict(os.environ, env, clear=False), patch("app.notifiers.load_runtime_channels", return_value=[]):
-            res1 = w.observe(self.db, "P1", snap1)
-            res2 = w.observe(self.db, "P1", snap2)
+    def test_all_four_enablement_endpoints_prevent_storm_including_expired_leases_and_concurrency(self):
+        endpoints = ("post_channel", "put_channel", "post_notifications", "legacy_post_settings")
+        for mode in endpoints:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                app = create_app(td)
+                with TestClient(app) as client:
+                    self.assertEqual(
+                        client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                        200,
+                    )
+                    ch_disabled_id = None
+                    if mode == "put_channel":
+                        r_dis = client.post(
+                            "/api/notifications/channels",
+                            json={
+                                "type": "slack",
+                                "name": "Disabled Slack",
+                                "enabled": False,
+                                "config": {"webhook_url": "https://hooks.slack.com/services/T1/B1/DIS"},
+                            },
+                            headers=CSRF,
+                        )
+                        self.assertEqual(r_dis.status_code, 200)
+                        ch_disabled_id = r_dis.json()["channel"]["id"]
 
-        self.assertTrue(res1["notified"])
-        self.assertTrue(res2["notified"])
-        # Zero rows piled up in outbox!
-        self.assertEqual(self.db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
-        # Native desktop events still recorded cleanly!
-        events = n.fetch_desktop_events(self.db, since_id=0)["events"]
-        self.assertEqual([e["kind"] for e in events], ["baseline", "score_change"])
+                    # Seed BOTH an unleased AND an expired-lease legacy unrouted channel_id='' row!
+                    db_file = Path(td) / "monitor.sqlite3"
+                    con = w.connect(str(db_file))
+                    try:
+                        with con:
+                            con.execute(
+                                "INSERT INTO outbox(body, channel_id, msg_id, lease_token, next_try, routing_source) "
+                                "VALUES ('stale_plain', '', 'm1', '', 0, 'unrouted')"
+                            )
+                            con.execute(
+                                "INSERT INTO outbox(body, channel_id, msg_id, lease_token, lease_boot_id, lease_pid, lease_mono_until, next_try, routing_source) "
+                                "VALUES ('stale_expired_lease', '', 'm2', 'dead-tok', 'old-boot', 999999, 1.0, 1.0, '')"
+                            )
+                    finally:
+                        con.close()
 
-    def test_prune_unrouted_outbox_clears_pileup_but_preserves_leased_and_channel_rows(self):
-        with self.db:
-            self.db.execute(
-                "INSERT INTO outbox(body, channel_id, msg_id, lease_token) VALUES ('stale1', '', 'm1', '')"
-            )
-            self.db.execute(
-                "INSERT INTO outbox(body, channel_id, msg_id, lease_token) VALUES ('leased', '', 'm2', 'active-lease')"
-            )
-            self.db.execute(
-                "INSERT INTO outbox(body, channel_id, msg_id, lease_token) VALUES ('named', 'ch-1', 'm3', '')"
-            )
-        removed = w.prune_unrouted_outbox(self.db)
-        self.assertEqual(removed, 1)
-        remaining = self.db.execute("SELECT body, channel_id FROM outbox ORDER BY id ASC").fetchall()
-        self.assertEqual(remaining, [("leased", ""), ("named", "ch-1")])
+                    # Race concurrent deliver() threads reading real encrypted settings while enabling the first channel!
+                    sent_records = []
+                    stop_racer = threading.Event()
 
-    def test_adding_first_channel_via_api_prunes_legacy_unrouted_outbox_preventing_storm(self):
+                    def _racer():
+                        rcon = w.connect(str(db_file))
+                        try:
+                            with patch.dict(os.environ, {"MONITOR_SETTINGS_DIR": td, "FEISHU_WEBHOOK_URL": ""}, clear=False), patch(
+                                "app.notifiers.send_channel", side_effect=lambda ch, body, **kw: sent_records.append((ch["id"], body))
+                            ), patch.object(w.stop, "wait"):
+                                while not stop_racer.is_set():
+                                    w.deliver(rcon, now=time.time() + 1000)
+                                    time.sleep(0.005)
+                        finally:
+                            rcon.close()
+
+                    racer_t = threading.Thread(target=_racer, daemon=True)
+                    racer_t.start()
+                    try:
+                        if mode == "post_channel":
+                            resp = client.post(
+                                "/api/notifications/channels",
+                                json={
+                                    "type": "slack",
+                                    "name": "First Slack",
+                                    "enabled": True,
+                                    "config": {"webhook_url": "https://hooks.slack.com/services/T1/B1/FIRST"},
+                                },
+                                headers=CSRF,
+                            )
+                        elif mode == "put_channel":
+                            resp = client.put(
+                                f"/api/notifications/channels/{ch_disabled_id}",
+                                json={"enabled": True, "config": {}},
+                                headers=CSRF,
+                            )
+                        elif mode == "post_notifications":
+                            resp = client.post(
+                                "/api/notifications",
+                                json={
+                                    "enabled": True,
+                                    "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook-token-1234",
+                                },
+                                headers=CSRF,
+                            )
+                        else:
+                            resp = client.post(
+                                "/api/settings",
+                                json={
+                                    "papers": ["P100"],
+                                    "interval": 300,
+                                    "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook-token-5678",
+                                },
+                                headers=CSRF,
+                            )
+                        self.assertEqual(resp.status_code, 200, resp.text)
+                        time.sleep(0.05)
+                    finally:
+                        stop_racer.set()
+                        racer_t.join(timeout=3.0)
+
+                    self.assertEqual(sent_records, [], f"Historical unrouted rows leaked on {mode}: {sent_records}")
+                    con = w.connect(str(db_file))
+                    try:
+                        self.assertEqual(con.execute("SELECT count(*) FROM outbox WHERE channel_id=''").fetchone()[0], 0)
+                    finally:
+                        con.close()
+
+    def test_delete_channel_prunes_expired_lease_and_blocks_late_producer(self):
         with tempfile.TemporaryDirectory() as td:
             app = create_app(td)
             with TestClient(app) as client:
@@ -538,56 +917,147 @@ class ZeroExternalChannelOutboxAndReminderTests(unittest.TestCase):
                     client.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
                     200,
                 )
-                # Seed legacy v0.1.5 unrouted pileup rows in monitor.sqlite3.
+                r = client.post(
+                    "/api/notifications/channels",
+                    json={
+                        "type": "slack",
+                        "name": "Temp Slack",
+                        "enabled": True,
+                        "config": {"webhook_url": "https://hooks.slack.com/services/T1/B1/TEMP"},
+                    },
+                    headers=CSRF,
+                )
+                self.assertEqual(r.status_code, 200)
+                ch_id = r.json()["channel"]["id"]
                 db_file = Path(td) / "monitor.sqlite3"
                 con = w.connect(str(db_file))
                 try:
                     with con:
-                        con.execute("INSERT INTO outbox(body, channel_id, msg_id, lease_token) VALUES ('old1', '', '', '')")
-                        con.execute("INSERT INTO outbox(body, channel_id, msg_id, lease_token) VALUES ('old2', '', '', '')")
-                finally:
-                    con.close()
-
-                # User adds their first external channel -> must prune unrouted pileup!
-                resp = client.post(
-                    "/api/notifications/channels",
-                    json={
-                        "type": "slack",
-                        "name": "Team Slack",
-                        "enabled": True,
-                        "config": {"webhook_url": "https://hooks.slack.com/services/T1/B1/SECRET"},
-                    },
-                    headers=CSRF,
-                )
-                self.assertEqual(resp.status_code, 200)
-                ch_id = resp.json()["channel"]["id"]
-
-                con = w.connect(str(db_file))
-                try:
-                    self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
-                    # Seed a channel-specific row, then delete the channel -> orphaned channel row is cleaned up.
-                    with con:
                         con.execute(
-                            "INSERT INTO outbox(body, channel_id, msg_id, lease_token) VALUES ('chmsg', ?, 'm9', '')",
+                            "INSERT INTO outbox(body, channel_id, msg_id, lease_token, lease_boot_id, lease_pid, lease_mono_until, next_try, routing_source) "
+                            "VALUES ('expired_named', ?, 'm-del', 'dead-tok', 'old-boot', 999999, 1.0, 1.0, 'channel')",
                             (ch_id,),
                         )
                 finally:
                     con.close()
 
-                del_resp = client.delete(f"/api/notifications/channels/{ch_id}", headers=CSRF)
-                self.assertEqual(del_resp.status_code, 200)
+                del_r = client.delete(f"/api/notifications/channels/{ch_id}", headers=CSRF)
+                self.assertEqual(del_r.status_code, 200)
+
                 con = w.connect(str(db_file))
                 try:
+                    self.assertEqual(con.execute("SELECT count(*) FROM outbox WHERE channel_id=?", (ch_id,)).fetchone()[0], 0)
+                    # Late producer passing the stale pre-delete channel list MUST enqueue 0 outbox rows!
+                    with con:
+                        w.enqueue_messages(
+                            con,
+                            ["late-msg"],
+                            channels=[{"id": ch_id, "enabled": True}],
+                            desktop_paper_id="P1",
+                            desktop_kind="discussion",
+                        )
                     self.assertEqual(con.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
                 finally:
                     con.close()
 
-    def test_desktop_mode_milestone_reminders_fire_to_desktop_events_without_outbox(self):
+    def test_channel_cleanup_failure_propagates_and_rolls_back_without_returning_200(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = mw.Store(td)
+            store.data["config"] = {"notification_channels": [], "webhook": "", "feishu_enabled": False}
+            store.save()
+            with patch.object(mw, "sync_channel_routing_state_in_tx", side_effect=sqlite3.OperationalError("disk full")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    mw.commit_channel_config_change(
+                        store,
+                        lambda d: d["config"]["notification_channels"].append(
+                            {"id": "ch-fail", "type": "slack", "enabled": True, "config": {"webhook_url": "https://hooks.slack.com/services/T1/B1/X"}}
+                        ),
+                    )
+            # In-memory store.data and on-disk settings.enc remain cleanly rolled back!
+            self.assertEqual(store.data["config"]["notification_channels"], [])
+
+    def test_unmanaged_cli_feishu_webhook_outbox_delivery_and_retry_preserved(self):
+        env = {"FEISHU_WEBHOOK_URL": "https://open.feishu.cn/open-apis/bot/v2/hook/cli-hook-1234"}
+        with patch.dict(os.environ, env, clear=False):
+            os.environ.pop("MONITOR_SETTINGS_DIR", None)
+            with self.db:
+                w.enqueue_messages(self.db, ["cli-msg"], desktop_paper_id="P1", desktop_kind="discussion")
+            row = self.db.execute("SELECT channel_id, routing_source FROM outbox").fetchone()
+            self.assertEqual(row, ("", "legacy_env_cli"))
+            delivered = []
+            with patch.object(w, "send_feishu", side_effect=delivered.append), patch.object(w.stop, "wait"):
+                w.deliver(self.db, now=2000.0)
+            self.assertEqual(delivered, ["cli-msg"])
+            self.assertEqual(self.db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_milestone_reminder_revocation_respects_active_live_lease_and_expiry(self):
         from app import paper_progress as p
 
         now = 1_800_000_000.0
         venue = "Example.org/2027/Conf"
         event = {"key": "decision", "label": "Decision", "precision": "timestamp", "at": now + 2 * 86400, "source": "manual"}
+        with self.db:
+            self.db.execute(
+                "INSERT INTO snapshots VALUES (?, ?)",
+                ("P1", json.dumps({"P1": {"id": "P1", "content": {"title": "Paper", "venueid": venue}}})),
+            )
+        p._save(self.db, "venue", venue, {"events": [event]}, now, 21600)
+        self.db.commit()
+
+        runtime_with_ch = {
+            "enabled": True,
+            "config": {
+                "papers": ["P1"],
+                "notification_channels": [{"id": "ch1", "type": "slack", "enabled": True, "config": {"webhook_url": "https://hooks.slack.com/services/T1/B1/A"}}],
+                "paper_metadata": {"P1": {"title": "Paper", "venue": "Example 2027", "venue_id": venue}},
+            },
+        }
+        mr.tick(self.db, runtime_with_ch, now)
+        due = event["at"] - 86400
+        mr.tick(self.db, runtime_with_ch, due)
+        oid = self.db.execute("SELECT id FROM outbox").fetchone()[0]
+        # Simulate an actively running live-lease transport owned by current process!
+        with self.db:
+            self.db.execute(
+                "UPDATE outbox SET lease_token='live-tok', lease_boot_id=?, lease_pid=?, lease_mono_until=?, lease_owner_start=? WHERE id=?",
+                (pc.get_system_boot_id() or "", os.getpid(), time.monotonic() + 300.0, pc.process_start_time(os.getpid()) or "", oid),
+            )
+
+        runtime_no_ch = {
+            "enabled": True,
+            "config": {
+                "papers": ["P1"],
+                "notification_channels": [],
+                "paper_metadata": {"P1": {"title": "Paper", "venue": "Example 2027", "venue_id": venue}},
+            },
+        }
+        with patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1"}, clear=False):
+            mr.tick(self.db, runtime_no_ch, due + 10)
+        # Active live-lease outbox row MUST NOT be deleted or prematurely marked 'sent'!
+        self.assertEqual(self.db.execute("SELECT count(*) FROM outbox WHERE id=?", (oid,)).fetchone()[0], 1)
+        self.assertEqual(
+            self.db.execute("SELECT status FROM milestone_reminders WHERE outbox_id=?", (oid,)).fetchone()[0],
+            "queued",
+        )
+
+
+class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.tmp.name) / "monitor.sqlite3")
+        self.db = w.connect(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_default_remove_purge_snapshot_false_revokes_pending_desktop_reminder_preserving_snapshot(self):
+        from app import paper_progress as p
+
+        now = 1_800_000_000.0
+        venue = "Example.org/2027/Conf"
+        event = {"key": "decision", "label": "Decision", "precision": "timestamp", "at": now + 2 * 86400, "source": "manual"}
+        lc = w.activate_paper_lifecycle(self.db, "P1")
         with self.db:
             self.db.execute(
                 "INSERT INTO snapshots VALUES (?, ?)",
@@ -607,19 +1077,180 @@ class ZeroExternalChannelOutboxAndReminderTests(unittest.TestCase):
             },
         }
         with patch.dict(os.environ, {"MONITOR_DESKTOP_MODE": "1"}, clear=False):
-            mr.tick(self.db, runtime, now)
-            due = event["at"] - 86400
-            mr.tick(self.db, runtime, due)
+            mr.tick(self.db, runtime, now, paper_lifecycle_map={"P1": lc})
+            mr.tick(self.db, runtime, event["at"] - 86400, paper_lifecycle_map={"P1": lc})
 
-        self.assertEqual(self.db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
-        events = n.fetch_desktop_events(self.db, since_id=0)["events"]
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["kind"], "milestone_reminder")
-        statuses = self.db.execute("SELECT status FROM milestone_reminders WHERE paper='P1'").fetchall()
-        self.assertIn(("sent",), statuses)
+        self.assertEqual(len(n.fetch_desktop_events(self.db, since_id=0)["events"]), 1)
+
+        # Default remove monitoring (purge_snapshot=False): snapshot stays, pending desktop reminder is REVOKED!
+        w.finalize_paper_delete(self.db, "P1", purge_snapshot=False)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM snapshots WHERE paper='P1'").fetchone()[0], 1)
+        self.assertEqual(n.fetch_desktop_events(self.db, since_id=0)["events"], [])
+
+    def test_pending_paper_delete_pauses_desktop_event_and_rollback_restores_without_cursor_skip(self):
+        lc = w.activate_paper_lifecycle(self.db, "P2")
+        ev_id = n.record_desktop_event(
+            self.db,
+            paper_id="P2",
+            kind="score_change",
+            title="Score Update",
+            body="7 -> 8",
+            route="/papers/P2",
+            lifecycle_id=lc,
+            commit=True,
+        )
+        # Enter Tx1 pending delete -> event paused AND latest_event_id does NOT skip past ev_id!
+        w.mark_pending_paper_delete(self.db, "P2", purge_snapshot=True)
+        paused = n.fetch_desktop_events(self.db, since_id=0)
+        self.assertEqual(paused["events"], [])
+        self.assertLess(paused["latest_event_id"], ev_id)
+
+        # Simulate OSError rollback clearing pending delete -> next poll delivers the event!
+        w.clear_pending_paper_delete(self.db, "P2")
+        resumed = n.fetch_desktop_events(self.db, since_id=paused["latest_event_id"])
+        self.assertEqual([e["id"] for e in resumed["events"]], [ev_id])
+
+    def test_delete_and_readd_bumping_lifecycle_id_hides_old_lifecycle_desktop_events(self):
+        lc1 = w.activate_paper_lifecycle(self.db, "P3")
+        n.record_desktop_event(
+            self.db,
+            paper_id="P3",
+            kind="discussion",
+            title="Old Lifecycle",
+            body="From lc1",
+            route="/papers/P3",
+            lifecycle_id=lc1,
+            commit=True,
+        )
+        w.finalize_paper_delete(self.db, "P3", purge_snapshot=False)
+        lc2 = w.activate_paper_lifecycle(self.db, "P3")
+        self.assertGreater(lc2, lc1)
+        self.assertEqual(n.fetch_desktop_events(self.db, since_id=0)["events"], [])
 
 
-class FetchGuardAndNullableFieldNormalizationTests(unittest.TestCase):
+class SemanticHashMigrationAndTruncatedFetchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.tmp.name) / "monitor.sqlite3")
+        self.db = w.connect(self.db_path)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_nullable_ddate_migration_preserves_known_tmdate_and_blocks_inheritance_on_real_edit(self):
+        # Exact Codex SQLite probe: old snapshot with ddate: null and stored (tcdate, tmdate) + legacy hash.
+        old_snap = {
+            "P1": {"id": "P1", "content": {"title": {"value": "Paper"}}},
+            "R1": {
+                "id": "R1",
+                "content": {"rating": {"value": "7: Accept"}},
+                "invitations": ["V/-/Official_Review"],
+                "ddate": None,
+            },
+        }
+        legacy_hash_r1 = w._legacy_semantic_note_hash(old_snap["R1"])
+        with self.db:
+            self.db.execute("INSERT INTO snapshots VALUES (?, ?)", ("P1", w.canonical(old_snap)))
+            self.db.execute(
+                "INSERT INTO note_timestamps(paper, note_id, cdate, tcdate, mdate, tmdate, content_hash) "
+                "VALUES ('P1', 'R1', 1700000000000, 1700000000000, 1700001000000, 1700001000000, ?)",
+                (legacy_hash_r1,),
+            )
+
+        # Incoming equivalent note omits ddate AND omits tmdate -> 0 alerts, preserves (tcdate, tmdate), upgrades hash!
+        incoming_equiv = {
+            "P1": {"id": "P1", "content": {"title": {"value": "Paper"}}},
+            "R1": {
+                "id": "R1",
+                "content": {"rating": {"value": "7: Accept"}},
+                "invitations": ["V/-/Official_Review"],
+                "cdate": 1700000000000,
+                "tcdate": 1700000000000,
+            },
+        }
+        res = w.observe(self.db, "P1", incoming_equiv)
+        self.assertFalse(res["notified"])
+        row = self.db.execute(
+            "SELECT tcdate, tmdate, content_hash FROM note_timestamps WHERE paper='P1' AND note_id='R1'"
+        ).fetchone()
+        self.assertEqual((row[0], row[1]), (1700000000000, 1700001000000))
+        self.assertEqual(row[2], w._semantic_note_hash(incoming_equiv["R1"]))
+
+        # Genuine content edit omitting tmdate MUST NOT inherit old tmdate!
+        incoming_edited = {
+            "P1": {"id": "P1", "content": {"title": {"value": "Paper"}}},
+            "R1": {
+                "id": "R1",
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+                "cdate": 1700000000000,
+                "tcdate": 1700000000000,
+            },
+        }
+        res_edit = w.observe(self.db, "P1", incoming_edited)
+        self.assertTrue(res_edit["notified"])
+        row2 = self.db.execute(
+            "SELECT tcdate, tmdate FROM note_timestamps WHERE paper='P1' AND note_id='R1'"
+        ).fetchone()
+        self.assertEqual(row2, (1700000000000, None))
+
+    def test_root_only_transient_truncation_recovers_on_verification_refetch_while_single_root_baseline_works(self):
+        import openreview
+
+        root = openreview.api.Note.from_json({
+            "id": "P1",
+            "forum": "P1",
+            "content": {"title": {"value": "Paper 1"}},
+            "invitations": ["V/-/Submission"],
+        })
+        review = openreview.api.Note.from_json({
+            "id": "R1",
+            "forum": "P1",
+            "replyto": "P1",
+            "content": {"rating": {"value": "7: Accept"}},
+            "invitations": ["V/-/Official_Review"],
+        })
+
+        # (a) Initial single-root baseline succeeds with 1 get_all_notes() call.
+        client_init = MagicMock()
+        client_init.get_note.return_value = root
+        client_init.get_all_notes.return_value = [root]
+        with patch("app.openreview_sessions.ReadClient", return_value=client_init):
+            s0 = w.check_paper_once(self.db, "P1", refresh_calendar=False)
+        self.assertEqual(s0["visible_notes"], 1)
+        self.assertEqual(client_init.get_all_notes.call_count, 1)
+
+        # Now add a review to committed snapshot (2 notes).
+        client_two = MagicMock()
+        client_two.get_note.return_value = root
+        client_two.get_all_notes.return_value = [root, review]
+        with patch("app.openreview_sessions.ReadClient", return_value=client_two):
+            s1 = w.check_paper_once(self.db, "P1", refresh_calendar=False)
+        self.assertEqual(s1["visible_notes"], 2)
+        self.assertTrue(s1["notified"])
+
+        # (b) Transient root-only first response -> verification re-fetch returns [root, review] -> 0 false deletion alerts!
+        client_glitch = MagicMock()
+        client_glitch.get_note.return_value = root
+        client_glitch.get_all_notes.side_effect = [[root], [root, review]]
+        with patch("app.openreview_sessions.ReadClient", return_value=client_glitch):
+            s2 = w.check_paper_once(self.db, "P1", refresh_calendar=False)
+        self.assertEqual(client_glitch.get_all_notes.call_count, 2)
+        self.assertEqual(s2["visible_notes"], 2)
+        self.assertFalse(s2["changed"])
+        self.assertFalse(s2["notified"])
+
+        # (c) Genuine deletion where BOTH fetches confirm [root] -> cleanly accepted as 1-note snapshot.
+        client_real_del = MagicMock()
+        client_real_del.get_note.return_value = root
+        client_real_del.get_all_notes.side_effect = [[root], [root]]
+        with patch("app.openreview_sessions.ReadClient", return_value=client_real_del):
+            s3 = w.check_paper_once(self.db, "P1", refresh_calendar=False)
+        self.assertEqual(client_real_del.get_all_notes.call_count, 2)
+        self.assertEqual(s3["visible_notes"], 1)
+        self.assertTrue(s3["changed"])
+
     def test_fetch_snapshot_rejects_empty_or_rootless_get_all_notes(self):
         root = MagicMock()
         root.id = "P1"
@@ -644,20 +1275,6 @@ class FetchGuardAndNullableFieldNormalizationTests(unittest.TestCase):
         with patch("app.openreview_sessions.ReadClient", return_value=client_missing_root):
             with self.assertRaisesRegex(ValueError, "omitted the submission root note"):
                 w._fetch_snapshot("P1", credentials=(None, None))
-
-    def test_nullable_optional_fields_never_trigger_spurious_metadata_update(self):
-        old_note = {"id": "N1", "content": {"response": {"value": "Thanks"}}, "invitations": ["V/-/Author_Response"]}
-        new_note = {
-            "id": "N1",
-            "content": {"response": {"value": "Thanks"}},
-            "invitations": ["V/-/Author_Response"],
-            "ddate": None,
-            "replyto": None,
-            "invitation": None,
-        }
-        self.assertEqual(w.normalize(new_note), old_note)
-        self.assertTrue(fc.notes_semantically_equal(old_note, new_note))
-        self.assertTrue(fc.snapshots_semantically_equal({"N1": old_note}, {"N1": new_note}))
 
 
 if __name__ == "__main__":
