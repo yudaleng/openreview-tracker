@@ -2910,6 +2910,176 @@ class AtomicChannelEpochAndOutboxStormTests(unittest.TestCase):
             finally:
                 con_after.close()
 
+    def test_r8_p1_1_pre_v016_managed_web_and_desktop_upgrade_with_missing_settings_fails_closed_and_recovers(self):
+        from fastapi.testclient import TestClient
+        from app import monitor_web as mw
+
+        slack_url = "https://hooks.slack.com/services/T00000000/B00000000/r8p11upgrade"
+        desktop_token = "r8p11-desktop-token-0123456789abcdef"
+        desktop_headers = {**CSRF, "X-Monitor-Desktop-Token": desktop_token}
+        pid = "P_R8_UPGRADE"
+        snap_5 = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R8 Upgrade"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "5: Borderline"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+        snap_8 = {
+            pid: {"id": pid, "forum": pid, "content": {"title": {"value": "Paper R8 Upgrade"}}},
+            "R1": {
+                "id": "R1",
+                "forum": pid,
+                "replyto": pid,
+                "content": {"rating": {"value": "8: Strong Accept"}},
+                "invitations": ["V/-/Official_Review"],
+            },
+        }
+
+        for mode in ("pre_v016_web", "pre_v016_desktop", "pre_v016_worker_first_recovery"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                db_file = Path(td) / "monitor.sqlite3"
+                enc_path = Path(td) / "settings.enc"
+                away_path = Path(td) / "settings.enc.away"
+                key_path = Path(td) / "settings.key"
+
+                env_vars = {"MONITOR_SETTINGS_DIR": td}
+                if mode == "pre_v016_desktop":
+                    env_vars.update({"MONITOR_DESKTOP_MODE": "1", "MONITOR_DESKTOP_TOKEN": desktop_token})
+
+                with patch.dict(os.environ, env_vars, clear=False):
+                    # 1) Seed a pre-v0.1.6 managed directory: settings.key + settings.enc (Slack + paper) +
+                    #    SQLite with score-5 snapshot & paper_sync_meta, empty outbox, and NO channel_routing_state table!
+                    with TestClient(create_app(td), raise_server_exceptions=False) as client_seed:
+                        if mode == "pre_v016_desktop":
+                            self.assertEqual(client_seed.get("/api/state", headers=desktop_headers).status_code, 200)
+                            hdrs = desktop_headers
+                        else:
+                            self.assertEqual(
+                                client_seed.post("/api/setup", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                                200,
+                            )
+                            hdrs = CSRF
+                        r_ch = client_seed.post(
+                            "/api/notifications/channels",
+                            json={"type": "slack", "name": "Legacy Slack", "enabled": True, "config": {"webhook_url": slack_url}},
+                            headers=hdrs,
+                        )
+                        self.assertEqual(r_ch.status_code, 200)
+                        slack_ch_id = r_ch.json()["channel"]["id"]
+
+                    con_legacy = w.connect(str(db_file))
+                    try:
+                        w.activate_paper_lifecycle(con_legacy, pid)
+                        w.observe(con_legacy, pid, snap_5, silent=True)
+                        with con_legacy:
+                            con_legacy.execute("DELETE FROM outbox")
+                            # Strip v0.1.6 routing tables to exactly match an origin/main (v0.1.5) SQLite DB!
+                            con_legacy.execute("DROP TABLE IF EXISTS channel_routing_state")
+                            con_legacy.execute("DROP TABLE IF EXISTS pending_channel_sync")
+                    finally:
+                        con_legacy.close()
+
+                    self.assertTrue(key_path.exists())
+                    self.assertTrue(enc_path.exists())
+                    orig_enc_bytes = enc_path.read_bytes()
+
+                    # 2) Temporarily move settings.enc away (keeping settings.key) and start v0.1.6 lifespan!
+                    enc_path.rename(away_path)
+                    try:
+                        self.assertEqual(
+                            mw.sync_channel_routing_state_from_store(mw.Store(td)),
+                            "deferred_unreadable",
+                        )
+                        with TestClient(create_app(td), raise_server_exceptions=False) as client_up:
+                            # Both Web POST /api/setup AND Desktop GET /api/state MUST fail closed with HTTP 503
+                            # and MUST NOT create a blank settings.enc or commit verified zero-channel routing!
+                            self.assertEqual(
+                                client_up.post("/api/setup", json={"password": "overwrite-r8-123"}, headers=CSRF).status_code,
+                                503,
+                            )
+                            if mode == "pre_v016_desktop":
+                                self.assertEqual(client_up.get("/api/state", headers=desktop_headers).status_code, 503)
+                            else:
+                                self.assertEqual(client_up.get("/api/session").status_code, 503)
+                            self.assertFalse(enc_path.exists(), "Missing pre-v0.1.6 settings.enc MUST NOT be recreated blank!")
+
+                            # Worker check_paper_once() while settings.enc is still missing MUST NOT commit score 8!
+                            con_mid = w.connect(str(db_file))
+                            try:
+                                self.assertIsNone(w.read_channel_routing_state(con_mid))
+                                with patch.object(w, "fetch_snapshot", return_value=(snap_8, MagicMock(), snap_8[pid])):
+                                    with self.assertRaises(RuntimeError):
+                                        w.check_paper_once(con_mid, pid, refresh_calendar=False)
+                                stored_mid = json.loads(
+                                    con_mid.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                                )
+                                self.assertEqual(stored_mid["R1"]["content"]["rating"]["value"], "5: Borderline")
+                                self.assertEqual(con_mid.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+                            finally:
+                                con_mid.close()
+
+                            # 3) Restore original settings.enc inside the SAME running lifespan!
+                            away_path.rename(enc_path)
+                            self.assertEqual(enc_path.read_bytes(), orig_enc_bytes)
+
+                            if mode == "pre_v016_desktop":
+                                r_state = client_up.get("/api/state", headers=desktop_headers)
+                                self.assertEqual(r_state.status_code, 200)
+                                self.assertEqual(
+                                    [c["id"] for c in r_state.json()["notification_channels"]],
+                                    [slack_ch_id],
+                                )
+                            elif mode == "pre_v016_web":
+                                self.assertEqual(
+                                    client_up.post("/api/login", json={"password": "test-password-123"}, headers=CSRF).status_code,
+                                    200,
+                                )
+                                r_state = client_up.get("/api/state")
+                                self.assertEqual(r_state.status_code, 200)
+                                self.assertEqual(
+                                    [c["id"] for c in r_state.json()["notification_channels"]],
+                                    [slack_ch_id],
+                                )
+                            # (In pre_v016_worker_first_recovery, test worker recovery BEFORE any Web request!)
+
+                            # Real check_paper_once() for score 5 -> 8 commits score 8 AND creates 1 Slack outbox row!
+                            con_ok = w.connect(str(db_file))
+                            try:
+                                with patch.object(w, "fetch_snapshot", return_value=(snap_8, MagicMock(), snap_8[pid])):
+                                    res = w.check_paper_once(con_ok, pid, refresh_calendar=False)
+                                self.assertTrue(res["changed"])
+                                self.assertTrue(res["notified"])
+                                stored_ok = json.loads(
+                                    con_ok.execute("SELECT body FROM snapshots WHERE paper=?", (pid,)).fetchone()[0]
+                                )
+                                self.assertEqual(stored_ok["R1"]["content"]["rating"]["value"], "8: Strong Accept")
+                                self.assertEqual(
+                                    w.read_channel_routing_state(con_ok)["enabled_channel_ids"],
+                                    [slack_ch_id],
+                                )
+                                self.assertEqual(
+                                    con_ok.execute("SELECT channel_id FROM outbox").fetchall(),
+                                    [(slack_ch_id,)],
+                                )
+                            finally:
+                                con_ok.close()
+                    finally:
+                        if away_path.exists() and not enc_path.exists():
+                            away_path.rename(enc_path)
+
+        # Control: Store() on a brand-new directory does NOT eagerly write settings.key until first save!
+        with tempfile.TemporaryDirectory() as td_lazy:
+            store_lazy = mw.Store(td_lazy)
+            self.assertFalse((Path(td_lazy) / "settings.key").exists())
+            store_lazy.data = {"admin": {"mode": "desktop"}, "config": {}, "enabled": False}
+            store_lazy.save()
+            self.assertTrue((Path(td_lazy) / "settings.key").exists())
+            self.assertTrue((Path(td_lazy) / "settings.enc").exists())
+
 
 class DesktopEventRevocationAndLifecycleTests(unittest.TestCase):
     def setUp(self):
