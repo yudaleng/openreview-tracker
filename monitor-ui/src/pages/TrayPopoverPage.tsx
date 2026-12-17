@@ -151,7 +151,7 @@ export function TrayPopoverPage() {
   const activeCount = activeMonitors.length;
   const enabled = Boolean(state?.enabled);
   const running = Boolean(state?.running);
-  const appVersion = state?.app_version || '0.1.5';
+  const appVersion = state?.app_version || '0.1.6';
   const hasUpdate = hasActionableUpdate(cachedUpdate, appVersion);
 
   const statusTone: 'good' | 'warn' | 'muted' =

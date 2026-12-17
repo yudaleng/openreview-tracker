@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.1.6] - 2026-12-17
+
+### Highlights / 核心更新
+- **Cross-Platform Unlinked/Relocated Orphan Worker Cleanup / 三端原位升级孤儿进程彻底清理（P0）**：Fixed macOS `proc_pidpath()` returning `ENOENT` after Tauri in-place updates unlink old `.app` bundles (falling back safely to kernel `pbi_name` + `PROC_PIDLISTFDS` exact `(st_dev, st_ino)` open-DB verification + strict `KERN_PROCARGS2`, plus Tauri staging & Gatekeeper `AppTranslocation` Bundle ID checks), Linux `/proc/{pid}/exe` `" (deleted)"` / `st_nlink==0` detection, and Windows `\\?\` / 8.3 short-path normalization + `QueryFullProcessImageNameW` fallback.
+- **Zero-Channel Outbox Hygiene, Atomic Channel Routing & Desktop Milestone Reminders / 无外部渠道队列防堆积、原子渠道路由与纯桌面节点提醒**：Stopped unbounded `outbox` pileup and delayed notification storms when 0 external push channels are enabled (auto-pruning unrouted `channel_id=""` and deleted-channel queues via 2-phase `channel_config_gen` + drift-resync + lock-free pre-transport verification), enabled native desktop milestone reminders in desktop-only mode (`MONITOR_DESKTOP_MODE=1`), and fixed safe desktop event pagination (`bootstrap_cursor` / `next_cursor`) + revocation on paper removal.
+- **OpenReview Fetch Safety, Config Resilience & Desktop Tray Stability / 抓取截断防护、配置抗损与桌面托盘稳定性**：Rejected empty/rootless and double-checked transient root-only truncated `get_all_notes()` responses, unified nullable optional metadata hashing while preserving known `tmdate`, hardened desktop/Web `settings.enc` reads against transient `EIO`/corrupt overwrites (HTTP 503 fail-closed), and fixed desktop tray state reset on unexpected sidecar exit via lock-free main-thread serialization (`run_on_main_thread`).
+
+---
+
 ## [0.1.5] - 2026-12-17
 
 ### Highlights / 核心更新

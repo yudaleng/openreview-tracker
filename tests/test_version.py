@@ -11,7 +11,7 @@ from app.version import APP_VERSION, DEFAULT_GITHUB_REPO, check_latest_release, 
 
 class VersionHelpersTests(unittest.TestCase):
     def test_app_version_matches_pyproject(self):
-        self.assertEqual(APP_VERSION, "0.1.5")
+        self.assertEqual(APP_VERSION, "0.1.6")
         self.assertEqual(DEFAULT_GITHUB_REPO, "yudaleng/openreview-tracker")
 
     def test_semver_comparison(self):
