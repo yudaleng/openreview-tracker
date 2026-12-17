@@ -398,10 +398,16 @@ def test_card(*, lang=None):
     ])
 
 
-def encode_card(value, *, lang=None):
+def encode_card(value, *, lang=None, event_kind=None, reminder_id=None, paper_id=None):
     payload = {"kind": "feishu_card_v2", "card": value}
     if lang is not None:
         payload["lang"] = normalize_locale(lang)
+    if event_kind:
+        payload["event_kind"] = str(event_kind)
+    if reminder_id:
+        payload["reminder_id"] = str(reminder_id)
+    if paper_id:
+        payload["paper_id"] = str(paper_id)
     return json.dumps(payload, ensure_ascii=False)
 
 

@@ -4,11 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet
 
-from .i18n import get_configured_locale, normalize_locale, notification_copy
+from .i18n import all_localized_values, get_configured_locale, normalize_locale, notification_copy
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 GRACE = 300  # A short outage may recover; old reminders must not flood the chat.
@@ -21,6 +22,125 @@ def settings(config):
             "date_only_time": saved.get("date_only_time", "09:00")}
 
 
+_NON_MILESTONE_TITLE_KEYS = (
+    "title_score_update",
+    "title_paper_update",
+    "title_decision_update",
+    "title_baseline",
+    "title_check_error",
+    "title_notice",
+    "title_test_card",
+    "title_test_channel",
+)
+
+
+def _is_legacy_milestone_reminder_payload(
+    body_text: str,
+    paper_id: str,
+    *,
+    reminder_id: str | None = None,
+) -> bool:
+    """Strictly verify that a legacy outbox row payload is an authentic milestone reminder card for `paper_id`.
+
+    NEVER matches merely on orange header template + forum URL (real score-update cards also use
+    template='orange' and the same forum URL). Explicitly rejects update/score/decision/baseline
+    cards and requires unambiguous milestone reminder identity markers.
+    """
+    if not body_text or not paper_id:
+        return False
+    try:
+        parsed = json.loads(body_text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+
+    card_obj = None
+    if parsed.get("kind") == "feishu_card_v2":
+        env_kind = parsed.get("event_kind")
+        if env_kind is not None and env_kind != "milestone_reminder":
+            return False
+        env_rem_id = parsed.get("reminder_id")
+        if env_rem_id is not None and reminder_id is not None and str(env_rem_id) != str(reminder_id):
+            return False
+        env_pid = parsed.get("paper_id")
+        if env_pid is not None and str(env_pid) != str(paper_id):
+            return False
+        explicit_ev = parsed.get("event")
+        if isinstance(explicit_ev, dict):
+            if explicit_ev.get("kind") != "milestone_reminder":
+                return False
+            ev_pid = explicit_ev.get("paper_id")
+            if ev_pid and str(ev_pid) != str(paper_id):
+                return False
+        card_obj = parsed.get("card")
+    elif parsed.get("schema") == "2.0":
+        card_obj = parsed
+    else:
+        return False
+
+    if not isinstance(card_obj, dict):
+        return False
+    header = card_obj.get("header")
+    if not isinstance(header, dict) or header.get("template") != "orange":
+        return False
+    title = str(((header.get("title") or {}).get("content")) or "").strip()
+    if not title:
+        return False
+
+    for key in _NON_MILESTONE_TITLE_KEYS:
+        for disallowed in all_localized_values(key):
+            if title == disallowed or title.startswith(disallowed):
+                return False
+            tail = disallowed.split("·")[-1].strip() if "·" in disallowed else ""
+            if tail and title.endswith(tail):
+                return False
+
+    allowed_titles = set(all_localized_values("title_milestone")) | {"OpenReview Monitor · 节点提醒"}
+    if title not in allowed_titles:
+        return False
+
+    elements = (card_obj.get("body") or {}).get("elements")
+    if not isinstance(elements, list) or not elements:
+        return False
+
+    expected_urls = {
+        f"https://openreview.net/forum?id={paper_id}",
+        f"https://openreview.net/forum?id={quote(str(paper_id), safe='')}",
+    }
+    stage_markers = tuple(f"**{v}**" for v in all_localized_values("milestone_stage"))
+    next_markers = tuple(f"**{v}**" for v in all_localized_values("milestone_next"))
+    lead_markers = tuple(f"**{v}**" for v in all_localized_values("milestone_lead"))
+    disclaimer_markers = all_localized_values("milestone_disclaimer")
+    snapshot_footers = all_localized_values("footer_snapshot")
+
+    has_url = False
+    has_stage = False
+    has_next_and_lead = False
+    has_disclaimer = False
+
+    for el in elements:
+        if not isinstance(el, dict):
+            continue
+        tag = el.get("tag")
+        if tag == "markdown":
+            content = str(el.get("content") or "")
+            if any(footer in content for footer in snapshot_footers):
+                return False
+            if any(m in content for m in stage_markers):
+                has_stage = True
+            if any(m in content for m in next_markers) and any(m in content for m in lead_markers):
+                has_next_and_lead = True
+            if any(d in content for d in disclaimer_markers):
+                has_disclaimer = True
+        elif tag == "button":
+            for beh in el.get("behaviors") or []:
+                if isinstance(beh, dict) and str(beh.get("default_url") or "") in expected_urls:
+                    has_url = True
+
+    return has_url and has_stage and has_next_and_lead and has_disclaimer
+
+
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS milestone_reminders (
         id TEXT PRIMARY KEY, paper TEXT NOT NULL, due REAL NOT NULL,
@@ -28,8 +148,9 @@ def initialize(db):
         updated_at REAL NOT NULL)""")
     db.execute("CREATE INDEX IF NOT EXISTS reminder_outbox ON milestone_reminders(outbox_id)")
     # Safe legacy migration: backfill outbox.reminder_id ONLY for currently existing legacy reminder
-    # outbox rows that genuinely match the reminder's paper and orange milestone-card payload, and clear
-    # stale integer outbox_id pointers whose row is gone or was reused by an unrelated notification!
+    # outbox rows that strictly match an authentic milestone reminder card for this paper (never
+    # rebinding score-update or other unrelated cards that reused an old ROWID!), and clear stale
+    # integer outbox_id pointers whose row is gone or was reused.
     try:
         legacy_rows = db.execute(
             "SELECT id, paper, outbox_id FROM milestone_reminders WHERE status='queued' AND outbox_id IS NOT NULL"
@@ -44,7 +165,7 @@ def initialize(db):
             ).fetchone()
             if cand is not None and cand[2] is None:
                 body_text = str(cand[1] or "")
-                if f"forum?id={pid}" in body_text and '"template":"orange"' in body_text.replace(" ", ""):
+                if _is_legacy_milestone_reminder_payload(body_text, pid, reminder_id=rem_id):
                     db.execute(
                         "UPDATE outbox SET reminder_id=? WHERE id=? AND reminder_id IS NULL",
                         (rem_id, oid),
@@ -61,8 +182,10 @@ def read_runtime():
     if not directory:
         return {"enabled": False, "config": {}}
     from .monitor_accounts import read_settings_payload
-    data, _ = read_settings_payload(directory, locked=True)
-    return data if isinstance(data, dict) else {"enabled": False, "config": {}}
+    data, sig = read_settings_payload(directory, locked=True, strict=True)
+    if sig is None or not isinstance(data, dict):
+        raise FileNotFoundError(f"Managed settings.enc missing or unreadable in {directory}")
+    return data
 
 
 def target_time(event, prefs):
@@ -153,7 +276,13 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
     if not getattr(db, "in_transaction", False) and settings_dir and has_pending_channel_sync(db):
         reconcile_channel_routing_state_from_dir(settings_dir, db_path)
 
+    if not isinstance(runtime, dict):
+        raise ValueError("Invalid runtime settings payload")
     config = runtime.get("config", {})
+    if config is None:
+        config = {}
+    elif not isinstance(config, dict):
+        raise ValueError("Invalid runtime config payload")
     prefs = settings(config)
     enabled_channels = get_enabled_channels(config)
     pre_channel_ids = _target_channel_ids(enabled_channels)
@@ -190,6 +319,9 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
             rendered_cards[key] = encode_card(
                 reminder_card(pid, metadata, progress, event, target, minutes, lang=lang),
                 lang=lang,
+                event_kind="milestone_reminder",
+                reminder_id=key,
+                paper_id=pid,
             )
 
     # Acquire Level 2 outbox_dispatch_lock BEFORE Level 3 SQLite BEGIN IMMEDIATE when revoking/updating

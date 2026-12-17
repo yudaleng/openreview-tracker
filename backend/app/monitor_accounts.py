@@ -58,20 +58,38 @@ def settings_file_lock(directory, *, exclusive=True):
         yield
 
 
-def read_settings_payload(directory, *, cipher=None, locked=True):
-    """Read and decrypt settings.enc, returning (data_dict, stat_signature)."""
+def read_settings_payload(directory, *, cipher=None, locked=True, strict=False):
+    """Read and decrypt settings.enc, returning (data_dict, stat_signature).
+
+    When strict=True:
+    - Missing settings.enc returns (None, None) instead of folding to ({}, None).
+    - Non-dict decrypted JSON payloads (or non-dict config fields) raise ValueError
+      instead of silently folding to {}.
+    """
     root = Path(directory)
     enc_path = root / "settings.enc"
     key_path = root / "settings.key"
 
     def _read():
         if not enc_path.exists():
-            return {}, None
+            return (None, None) if strict else ({}, None)
         active_cipher = cipher or Fernet(key_path.read_bytes())
         sig = settings_file_signature(enc_path)
         raw = enc_path.read_bytes()
+        if sig is None:
+            sig = settings_file_signature(enc_path)
         data = json.loads(active_cipher.decrypt(raw))
-        return (data if isinstance(data, dict) else {}), sig
+        if not isinstance(data, dict):
+            if strict:
+                raise ValueError("settings.enc payload must be a JSON object")
+            return {}, sig
+        if strict:
+            if sig is None:
+                raise FileNotFoundError(str(enc_path))
+            raw_cfg = data.get("config")
+            if raw_cfg is not None and not isinstance(raw_cfg, dict):
+                raise ValueError("settings.enc config must be a JSON object")
+        return data, sig
 
     if not locked:
         return _read()

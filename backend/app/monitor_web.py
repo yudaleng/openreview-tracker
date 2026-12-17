@@ -399,16 +399,36 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
 def reconcile_pending_channel_sync_unlocked(store: Store) -> str:
     """Reconcile any crash/commit-interrupted 2-phase channel publish while caller holds settings.lock (Level 1).
 
-    Returns 'none', 'rolled_forward', or 'rolled_back'.
+    Strict decision:
+    - Missing (sig is None), unreadable, undecryptable, or non-dict settings.enc -> 'deferred_unreadable' (KEEP pending!)
+    - Verified disk config matching target_fingerprint -> 'rolled_forward' (Tx2 + clear pending)
+    - Verified disk config matching previous_fingerprint (or empty legacy previous_fingerprint) -> 'rolled_back' (clear pending)
+    - Verified disk config differing from both previous and target -> 'rolled_forward' (sync SQLite to live disk config)
+    Returns 'none', 'rolled_forward', 'rolled_back', or 'deferred_unreadable'.
     """
-    store.reload_unlocked()
     dbfile = store.directory / "monitor.sqlite3"
     if not dbfile.exists():
+        store.reload_unlocked()
         return "none"
     with closing(connect_state_db(str(dbfile))) as probe_db:
         if not has_pending_channel_sync(probe_db):
+            store.reload_unlocked()
             return "none"
-    cfg = store.data.get("config", {})
+    try:
+        disk_data, disk_sig = read_settings_payload(
+            store.directory, cipher=store.cipher, locked=False, strict=True
+        )
+    except Exception:
+        return "deferred_unreadable"
+    if disk_sig is None or not isinstance(disk_data, dict):
+        return "deferred_unreadable"
+    raw_cfg = disk_data.get("config")
+    if raw_cfg is not None and not isinstance(raw_cfg, dict):
+        return "deferred_unreadable"
+    store.data = disk_data
+    store._disk_sig = disk_sig
+    store._snapshot_worker_fields()
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     disk_fp = settings_routing_fingerprint(cfg)
     disk_enabled = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
     disk_hashes = compute_channel_hashes(cfg)
@@ -432,9 +452,24 @@ def reconcile_pending_channel_sync_unlocked(store: Store) -> str:
                     )
                     db.commit()
                     return "rolled_forward"
-                db.execute("DELETE FROM pending_channel_sync WHERE id = 1")
+                prev_fp = pending.get("previous_fingerprint", "")
+                if not prev_fp or disk_fp == prev_fp:
+                    db.execute("DELETE FROM pending_channel_sync WHERE id = 1")
+                    db.commit()
+                    return "rolled_back"
+                # Verified live settings.enc has a newer valid config differing from both previous and target:
+                # safely sync SQLite routing state to live disk config so routing never deadlocks.
+                finalize_channel_sync_in_tx(
+                    db,
+                    enabled_channel_ids=disk_enabled,
+                    channel_hashes=disk_hashes,
+                    synced_fingerprint=disk_fp,
+                    settings_dir_managed=True,
+                    old_enabled_ids=pending["old_enabled_ids"],
+                    prune_removed_ids=set(pending["removed_ids"]),
+                )
                 db.commit()
-                return "rolled_back"
+                return "rolled_forward"
             except Exception:
                 if db.in_transaction:
                     db.rollback()
@@ -451,7 +486,8 @@ def sync_channel_routing_state_from_store(store: Store) -> None:
     """Initialize/sync SQLite channel_routing_state with current settings under strict 1 -> 2 -> 3 lock order."""
     dbfile = store.directory / "monitor.sqlite3"
     with settings_file_lock(store.directory, exclusive=True):
-        reconcile_pending_channel_sync_unlocked(store)
+        if reconcile_pending_channel_sync_unlocked(store) == "deferred_unreadable":
+            return
         cfg = store.data.get("config", {})
         enabled_ids = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
         channel_hashes = compute_channel_hashes(cfg)
@@ -515,10 +551,12 @@ def commit_channel_config_change(store: Store, mutate_fn, *, deleted_channel_ids
     """
     dbfile = store.directory / "monitor.sqlite3"
     with settings_file_lock(store.directory, exclusive=True):
-        reconcile_pending_channel_sync_unlocked(store)
+        if reconcile_pending_channel_sync_unlocked(store) == "deferred_unreadable":
+            raise RuntimeError("Settings file unavailable while reconciling pending channel sync")
         original_data = copy.deepcopy(store.data)
         old_cfg = original_data.get("config", {})
         old_enabled_ids = [ch["id"] for ch in get_enabled_channels(old_cfg) if ch.get("id")]
+        previous_fp = settings_routing_fingerprint(old_cfg)
         saved_to_disk = False
         try:
             result = mutate_fn(store.data)
@@ -532,6 +570,7 @@ def commit_channel_config_change(store: Store, mutate_fn, *, deleted_channel_ids
                     mark_pending_channel_sync(
                         db,
                         target_fingerprint=target_fp,
+                        previous_fingerprint=previous_fp,
                         old_enabled_ids=old_enabled_ids,
                         new_enabled_ids=new_enabled_ids,
                         new_channel_hashes=new_hashes,

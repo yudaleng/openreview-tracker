@@ -1459,7 +1459,15 @@ def fetch_desktop_events(db, *, since_id: int = 0, limit: int = 50) -> dict[str,
     }
 
 
-def load_runtime_channels(*, raise_on_error: bool = False) -> list[dict[str, Any]]:
+class ManagedSettingsMissingError(FileNotFoundError):
+    """Raised in managed mode when settings.enc does not currently exist on disk."""
+
+
+def load_runtime_channels(
+    *,
+    raise_on_error: bool = False,
+    raise_on_missing: bool = False,
+) -> list[dict[str, Any]]:
     """Load enabled notification channels from MONITOR_SETTINGS_DIR or legacy env vars.
 
     In managed mode (MONITOR_SETTINGS_DIR set), NEVER fall back to startup FEISHU_WEBHOOK_URL env var
@@ -1469,11 +1477,20 @@ def load_runtime_channels(*, raise_on_error: bool = False) -> list[dict[str, Any
     if directory:
         try:
             from .monitor_accounts import read_settings_payload
-            data, _ = read_settings_payload(directory)
+            data, sig = read_settings_payload(directory, strict=True)
+            if sig is None:
+                if raise_on_missing:
+                    raise ManagedSettingsMissingError(f"Managed settings.enc missing in {directory}")
+                return []
             if not isinstance(data, dict):
-                raise RuntimeError("Invalid settings payload")
-            cfg = data.get("config", {})
-            return get_enabled_channels(cfg if isinstance(cfg, dict) else {})
+                raise ValueError("Invalid settings payload")
+            raw_cfg = data.get("config")
+            if raw_cfg is not None and not isinstance(raw_cfg, dict):
+                raise ValueError("Invalid settings config")
+            cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+            return get_enabled_channels(cfg)
+        except ManagedSettingsMissingError:
+            raise
         except Exception:
             if raise_on_error:
                 raise
