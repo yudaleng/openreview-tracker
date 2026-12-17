@@ -1484,10 +1484,9 @@ def load_runtime_channels(
                 return []
             if not isinstance(data, dict):
                 raise ValueError("Invalid settings payload")
-            raw_cfg = data.get("config")
-            if raw_cfg is not None and not isinstance(raw_cfg, dict):
+            if "config" in data and not isinstance(data["config"], dict):
                 raise ValueError("Invalid settings config")
-            cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+            cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
             return get_enabled_channels(cfg)
         except ManagedSettingsMissingError:
             raise

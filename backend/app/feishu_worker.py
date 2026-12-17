@@ -1930,11 +1930,10 @@ def reconcile_channel_routing_state_from_dir(settings_dir: str | Path, db_path: 
                         # Missing settings.enc (sig is None) or non-dict payload: NEVER fold to {} or clear pending!
                         db.commit()
                         return "deferred_unreadable"
-                    raw_cfg = data.get("config")
-                    if raw_cfg is not None and not isinstance(raw_cfg, dict):
+                    if "config" in data and not isinstance(data["config"], dict):
                         db.commit()
                         return "deferred_unreadable"
-                    disk_cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+                    disk_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
                     disk_fp = settings_routing_fingerprint(disk_cfg)
                     if disk_fp == pending["target_fingerprint"]:
                         disk_enabled = [ch["id"] for ch in get_enabled_channels(disk_cfg) if ch.get("id")]

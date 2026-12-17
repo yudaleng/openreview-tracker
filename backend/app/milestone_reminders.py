@@ -278,11 +278,9 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
 
     if not isinstance(runtime, dict):
         raise ValueError("Invalid runtime settings payload")
-    config = runtime.get("config", {})
-    if config is None:
-        config = {}
-    elif not isinstance(config, dict):
+    if "config" in runtime and not isinstance(runtime["config"], dict):
         raise ValueError("Invalid runtime config payload")
+    config = runtime.get("config", {})
     prefs = settings(config)
     enabled_channels = get_enabled_channels(config)
     pre_channel_ids = _target_channel_ids(enabled_channels)

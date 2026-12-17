@@ -167,19 +167,20 @@ class Store:
         self._loaded_paper_accounts = {}
         self._loaded_paper_failovers = {}
         self.data = {}
-        if self.path.exists():
-            try:
+        try:
+            if self.path.exists():
                 loaded, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=True, strict=True)
                 if sig is not None and isinstance(loaded, dict):
                     self.data = loaded
                     self._disk_sig = sig
                     self._snapshot_worker_fields()
-            except (OSError, ValueError, InvalidToken):
-                # Temporarily unreadable/corrupt/non-dict settings.enc: leave self.data={} and _disk_sig=None
-                # so startup does not cache a bad signature and later file restoration hot-reloads cleanly.
-                self.data = {}
-                self._disk_sig = None
-        if "config" in self.data:
+        except (OSError, ValueError, InvalidToken):
+            # Temporarily unreadable/corrupt/non-dict settings.enc (including stat() EIO/EACCES):
+            # leave self.data={} and _disk_sig=None so startup does not crash or cache a bad signature
+            # and later file restoration hot-reloads cleanly.
+            self.data = {}
+            self._disk_sig = None
+        if isinstance(self.data.get("config"), dict):
             changed = migrate_accounts(self.data["config"])
             if normalize_paper_states(self.data["config"]):
                 changed = True
@@ -405,9 +406,9 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
                 return summary
             if disk_sig is None or not isinstance(disk_data, dict):
                 return summary
-            raw_cfg = disk_data.get("config")
-            if raw_cfg is not None and not isinstance(raw_cfg, dict):
+            if "config" in disk_data and not isinstance(disk_data["config"], dict):
                 return summary
+            raw_cfg = disk_data.get("config")
             store.data = disk_data
             store._disk_sig = disk_sig
             store._snapshot_worker_fields()
@@ -452,9 +453,9 @@ def reconcile_pending_channel_sync_unlocked(store: Store) -> str:
         return "deferred_unreadable"
     if disk_sig is None or not isinstance(disk_data, dict):
         return "deferred_unreadable"
-    raw_cfg = disk_data.get("config")
-    if raw_cfg is not None and not isinstance(raw_cfg, dict):
+    if "config" in disk_data and not isinstance(disk_data["config"], dict):
         return "deferred_unreadable"
+    raw_cfg = disk_data.get("config")
     store.data = disk_data
     store._disk_sig = disk_sig
     store._snapshot_worker_fields()
@@ -588,9 +589,9 @@ def sync_channel_routing_state_from_store(store: Store) -> str:
 
         if not isinstance(disk_data, dict):
             return "deferred_unreadable"
-        raw_cfg = disk_data.get("config")
-        if raw_cfg is not None and not isinstance(raw_cfg, dict):
+        if "config" in disk_data and not isinstance(disk_data["config"], dict):
             return "deferred_unreadable"
+        raw_cfg = disk_data.get("config")
 
         store.data = disk_data
         store._disk_sig = disk_sig
@@ -1151,11 +1152,12 @@ def _valid_desktop_token(candidate: str | None) -> bool:
 
 
 def _sqlite_has_prior_managed_state(directory: Path) -> bool:
-    """Return True if monitor.sqlite3 already contains prior verified managed routing or paper state.
+    """Return True if monitor.sqlite3 already contains prior verified managed Web/Desktop routing state.
 
-    Preserves legacy CLI-to-Web migration (unmanaged channel_id='' outbox rows with an unconfigured
-    gen=0 / synced_fingerprint='' placeholder) while blocking accidental blank re-initialization when
-    a previously configured settings.enc is temporarily missing.
+    Only inspects managed routing/sync metadata (pending_channel_sync, channel_routing_state with
+    synced_fingerprint / channel_config_gen > 0 / enabled_channel_ids, or named channel outbox rows)
+    so an existing unmanaged CLI database (which has snapshots, paper_sync_meta, and legacy_env_cli
+    outbox rows, but no prior managed settings.enc) can still initialize Web cleanly via /api/setup.
     """
     dbfile = Path(directory) / "monitor.sqlite3"
     if not dbfile.exists():
@@ -1176,12 +1178,6 @@ def _sqlite_has_prior_managed_state(directory: Path) -> bool:
                     return True
             except sqlite3.OperationalError:
                 pass
-            for tbl in ("snapshots", "paper_sync_meta"):
-                try:
-                    if db.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchone() is not None:
-                        return True
-                except sqlite3.OperationalError:
-                    continue
     except sqlite3.Error:
         return True
     return False
@@ -1192,8 +1188,8 @@ def _strict_verify_settings_unlocked(store: Store) -> tuple[dict | None, tuple |
 
     - Valid readable settings.enc -> updates store.data / store._disk_sig and returns (data, sig).
     - Genuinely absent settings.enc (ENOENT) with NO prior SQLite managed state -> returns (None, None).
-    - ANY read/decrypt/JSON/non-dict error (incl. EIO/EACCES) OR temporarily missing settings.enc
-      when SQLite already has prior managed state -> raises HTTPException(503) fail-closed!
+    - ANY read/decrypt/JSON/non-dict error (incl. EIO/EACCES and explicit config: null) OR temporarily
+      missing settings.enc when SQLite already has prior managed state -> raises HTTPException(503) fail-closed!
     """
     try:
         disk_data, disk_sig = read_settings_payload(
@@ -1208,8 +1204,7 @@ def _strict_verify_settings_unlocked(store: Store) -> tuple[dict | None, tuple |
     if disk_sig is not None:
         if not isinstance(disk_data, dict):
             raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
-        raw_cfg = disk_data.get("config")
-        if raw_cfg is not None and not isinstance(raw_cfg, dict):
+        if "config" in disk_data and not isinstance(disk_data["config"], dict):
             raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
         if store._disk_sig != disk_sig:
             store.data = disk_data
@@ -1219,7 +1214,7 @@ def _strict_verify_settings_unlocked(store: Store) -> tuple[dict | None, tuple |
 
     # Verify ENOENT directly so stat errors (EIO/EACCES) or race conditions never masquerade as absent.
     try:
-        os.stat(store.path)
+        store.path.stat()
         raise HTTPException(503, "Settings file is temporarily unreadable; please retry shortly.")
     except FileNotFoundError:
         pass
