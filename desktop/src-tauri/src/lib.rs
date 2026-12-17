@@ -428,6 +428,7 @@ struct DesktopState {
     locale: AppLocale,
     labels: Labels,
     last_popover_blur: Option<Instant>,
+    tray_epoch: u64,
 }
 
 struct ManagedSidecar {
@@ -539,11 +540,14 @@ impl DesktopState {
             locale,
             labels: labels_for(locale),
             last_popover_blur: None,
+            tray_epoch: 0,
         }
     }
 
-    fn tray_snapshot(&self) -> TraySnapshot {
+    fn tray_snapshot(&mut self) -> TraySnapshot {
+        self.tray_epoch = self.tray_epoch.saturating_add(1);
         TraySnapshot {
+            epoch: self.tray_epoch,
             open_label: self.open_menu_label(),
             sync_label: self.labels.sync_now,
             sync_enabled: self.active_count > 0,
@@ -705,6 +709,7 @@ impl DesktopState {
 
 #[derive(Debug, Clone)]
 struct TraySnapshot {
+    epoch: u64,
     open_label: String,
     sync_label: &'static str,
     sync_enabled: bool,
@@ -718,6 +723,25 @@ struct TraySnapshot {
     unread_count: usize,
 }
 
+#[derive(Clone, Default)]
+struct TrayApplyGate {
+    last_applied_epoch: Arc<Mutex<u64>>,
+}
+
+impl TrayApplyGate {
+    fn try_apply<F: FnOnce()>(&self, epoch: u64, apply_fn: F) -> bool {
+        let Ok(mut last) = self.last_applied_epoch.lock() else {
+            return false;
+        };
+        if epoch < *last {
+            return false;
+        }
+        *last = epoch;
+        apply_fn();
+        true
+    }
+}
+
 #[derive(Clone)]
 struct TrayHandles {
     open_item: MenuItem<Wry>,
@@ -727,28 +751,31 @@ struct TrayHandles {
     update_item: MenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     tray: TrayIcon<Wry>,
+    apply_gate: TrayApplyGate,
 }
 
 impl TrayHandles {
     fn apply_snapshot(&self, snap: &TraySnapshot) {
-        let _ = self.open_item.set_text(&snap.open_label);
-        let _ = self.sync_item.set_text(snap.sync_label);
-        let _ = self.sync_item.set_enabled(snap.sync_enabled);
-        let _ = self.toggle_item.set_text(snap.toggle_label);
-        let _ = self.toggle_item.set_enabled(snap.toggle_enabled);
-        let _ = self.autostart_item.set_text(snap.autostart_label);
-        let _ = self.autostart_item.set_checked(snap.autostart_checked);
-        let _ = self.update_item.set_text(snap.update_label);
-        let _ = self.quit_item.set_text(snap.quit_label);
-        let _ = self.tray.set_tooltip(Some(&snap.tooltip));
-        #[cfg(target_os = "macos")]
-        {
-            if snap.unread_count > 0 {
-                let _ = self.tray.set_title(Some(format!("{}", snap.unread_count)));
-            } else {
-                let _ = self.tray.set_title(Some(""));
+        self.apply_gate.try_apply(snap.epoch, || {
+            let _ = self.open_item.set_text(&snap.open_label);
+            let _ = self.sync_item.set_text(snap.sync_label);
+            let _ = self.sync_item.set_enabled(snap.sync_enabled);
+            let _ = self.toggle_item.set_text(snap.toggle_label);
+            let _ = self.toggle_item.set_enabled(snap.toggle_enabled);
+            let _ = self.autostart_item.set_text(snap.autostart_label);
+            let _ = self.autostart_item.set_checked(snap.autostart_checked);
+            let _ = self.update_item.set_text(snap.update_label);
+            let _ = self.quit_item.set_text(snap.quit_label);
+            let _ = self.tray.set_tooltip(Some(&snap.tooltip));
+            #[cfg(target_os = "macos")]
+            {
+                if snap.unread_count > 0 {
+                    let _ = self.tray.set_title(Some(format!("{}", snap.unread_count)));
+                } else {
+                    let _ = self.tray.set_title(Some(""));
+                }
             }
-        }
+        });
     }
 }
 
@@ -1260,6 +1287,9 @@ fn mark_sidecar_exited_if_current(
         if guard.sidecar_generation == generation {
             guard.base_url = None;
             guard.running = false;
+            // Advance sidecar_generation immediately so any in-flight /api/state or /api/events
+            // response from the exited sidecar is strictly rejected and cannot flip running back to true.
+            guard.sidecar_generation = guard.sidecar_generation.saturating_add(1);
             Some(guard.tray_snapshot())
         } else {
             None
@@ -1590,8 +1620,42 @@ async fn post_sidecar_action(
         .await;
 }
 
+fn apply_api_state_response(
+    shared: &Arc<Mutex<DesktopState>>,
+    request_generation: u64,
+    payload: &ApiStateResponse,
+) -> (Option<(PathBuf, AppLocale)>, Option<TraySnapshot>) {
+    let error_count = payload
+        .monitors
+        .iter()
+        .filter(|m| m.status != "archived" && m.failures > 0)
+        .count();
+    let Ok(mut guard) = shared.lock() else {
+        return (None, None);
+    };
+    if guard.sidecar_generation != request_generation || guard.base_url.is_none() {
+        return (None, None);
+    }
+    guard.active_count = payload.active_count;
+    guard.enabled = payload.enabled;
+    guard.running = payload.running;
+    guard.error_count = error_count;
+    let mut persist = None;
+    if let Some(raw_lang) = payload.language.as_deref() {
+        if let Some(loc) = match_supported_locale(raw_lang) {
+            if guard.locale != loc {
+                guard.set_locale(loc);
+                if let Some(dir) = guard.data_dir.clone() {
+                    persist = Some((dir, loc));
+                }
+            }
+        }
+    }
+    (persist, Some(guard.tray_snapshot()))
+}
+
 /// Atomically claim strictly-new desktop events under `shared` lock, verifying `sidecar_generation`
-/// and advancing `last_event_id` monotonically BEFORE any OS notifications are shown outside the lock.
+/// and active `base_url`, advancing `last_event_id` monotonically BEFORE OS notifications are shown.
 fn claim_desktop_events_from_payload(
     shared: &Arc<Mutex<DesktopState>>,
     request_generation: u64,
@@ -1602,7 +1666,7 @@ fn claim_desktop_events_from_payload(
     let Ok(mut guard) = shared.lock() else {
         return (Vec::new(), None);
     };
-    if guard.sidecar_generation != request_generation {
+    if guard.sidecar_generation != request_generation || guard.base_url.is_none() {
         return (Vec::new(), None);
     }
     if was_initial_sync || guard.last_event_id.is_none() {
@@ -1662,37 +1726,8 @@ async fn poll_sidecar_once(
     {
         if resp.status().is_success() {
             if let Ok(payload) = resp.json::<ApiStateResponse>().await {
-                let error_count = payload
-                    .monitors
-                    .iter()
-                    .filter(|m| m.status != "archived" && m.failures > 0)
-                    .count();
-                let (locale_to_save, tray_snap) = {
-                    if let Ok(mut guard) = shared.lock() {
-                        if guard.sidecar_generation != request_generation {
-                            (None, None)
-                        } else {
-                            guard.active_count = payload.active_count;
-                            guard.enabled = payload.enabled;
-                            guard.running = payload.running;
-                            guard.error_count = error_count;
-                            let mut persist = None;
-                            if let Some(raw_lang) = payload.language.as_deref() {
-                                if let Some(loc) = match_supported_locale(raw_lang) {
-                                    if guard.locale != loc {
-                                        guard.set_locale(loc);
-                                        if let Some(dir) = guard.data_dir.clone() {
-                                            persist = Some((dir, loc));
-                                        }
-                                    }
-                                }
-                            }
-                            (persist, Some(guard.tray_snapshot()))
-                        }
-                    } else {
-                        (None, None)
-                    }
-                };
+                let (locale_to_save, tray_snap) =
+                    apply_api_state_response(shared, request_generation, &payload);
                 if let Some((dir, loc)) = locale_to_save {
                     save_persisted_locale(&dir, loc);
                 }
@@ -2472,8 +2507,9 @@ pub fn run() {
                 update_item,
                 quit_item,
                 tray: tray.clone(),
+                apply_gate: TrayApplyGate::default(),
             };
-            let init_snap = shared_setup.lock().ok().map(|guard| guard.tray_snapshot());
+            let init_snap = shared_setup.lock().ok().map(|mut guard| guard.tray_snapshot());
             if let Some(snap) = init_snap {
                 handles.apply_snapshot(&snap);
             }
@@ -3423,6 +3459,7 @@ mod tests {
             {
                 let mut guard = shared.lock().unwrap();
                 guard.sidecar_generation = 2;
+                guard.base_url = Some("http://127.0.0.1:18765".into());
                 guard.last_event_id = Some(41);
             }
 
@@ -3525,28 +3562,75 @@ mod tests {
     }
 
     #[test]
-    fn mark_sidecar_exited_only_clears_matching_generation() {
+    fn mark_sidecar_exited_invalidates_generation_rejects_late_polls_and_orders_tray_epochs() {
         let shared = Arc::new(Mutex::new(DesktopState::new("tok".into(), AppLocale::En)));
-        {
+        let earlier_running_snap = {
             let mut guard = shared.lock().unwrap();
             guard.sidecar_generation = 3;
             guard.base_url = Some("http://127.0.0.1:18888".into());
             guard.running = true;
-        }
-        // Stale generation 2 exiting late must NOT clobber generation 3.
+            guard.last_event_id = Some(10);
+            guard.tray_snapshot()
+        };
+
+        // Stale generation 2 exiting late must NOT clobber active generation 3.
         assert!(mark_sidecar_exited_if_current(&shared, 2).is_none());
         {
             let guard = shared.lock().unwrap();
+            assert_eq!(guard.sidecar_generation, 3);
             assert!(guard.running);
             assert_eq!(guard.base_url.as_deref(), Some("http://127.0.0.1:18888"));
         }
-        // Matching generation 3 exiting cleanly clears running & base_url and emits a tray snapshot.
-        let snap = mark_sidecar_exited_if_current(&shared, 3);
-        assert!(snap.is_some());
+
+        // Matching generation 3 exiting clears running & base_url AND advances sidecar_generation (3 -> 4).
+        let stopped_snap = mark_sidecar_exited_if_current(&shared, 3).expect("must emit stopped snapshot");
+        assert!(stopped_snap.epoch > earlier_running_snap.epoch);
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.sidecar_generation, 4);
+            assert!(!guard.running);
+            assert!(guard.base_url.is_none());
+        }
+
+        // Late in-flight /api/state response captured with generation=3 MUST be rejected (running stays false!).
+        let late_state = ApiStateResponse {
+            active_count: 2,
+            enabled: true,
+            running: true,
+            language: Some("en".into()),
+            monitors: Vec::new(),
+        };
+        let (persist_late, snap_late) = apply_api_state_response(&shared, 3, &late_state);
+        assert!(persist_late.is_none());
+        assert!(snap_late.is_none());
         {
             let guard = shared.lock().unwrap();
             assert!(!guard.running);
             assert!(guard.base_url.is_none());
         }
+
+        // Late in-flight /api/events response captured with generation=3 MUST also be rejected.
+        let late_events = DesktopEventsResponse {
+            events: vec![DesktopEventItem {
+                id: 11,
+                title: "Late".into(),
+                body: "After exit".into(),
+            }],
+            latest_event_id: 11,
+        };
+        let (claimed_late, ev_snap_late) =
+            claim_desktop_events_from_payload(&shared, 3, false, late_events, false);
+        assert!(claimed_late.is_empty());
+        assert!(ev_snap_late.is_none());
+
+        // Even an out-of-order tray application of the older running snapshot after the newer stopped
+        // snapshot is strictly dropped by TrayApplyGate.
+        let gate = TrayApplyGate::default();
+        let mut applied_epochs = Vec::new();
+        assert!(gate.try_apply(stopped_snap.epoch, || applied_epochs.push(stopped_snap.epoch)));
+        assert!(!gate.try_apply(earlier_running_snap.epoch, || {
+            applied_epochs.push(earlier_running_snap.epoch)
+        }));
+        assert_eq!(applied_epochs, vec![stopped_snap.epoch]);
     }
 }
