@@ -53,6 +53,7 @@ from .feishu_worker import (
 from .paper_probe import metadata_from_note
 from .monitor_accounts import (
     atomic_write_bytes,
+    has_managed_directory_artifacts,
     migrate_accounts,
     normalize_failover_entry,
     normalize_paper_failovers,
@@ -157,11 +158,20 @@ class Store:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
-        keyfile = self.directory / "settings.key"
-        if not keyfile.exists():
-            atomic_write(keyfile, Fernet.generate_key())
-        self.cipher = Fernet(keyfile.read_bytes())
+        self.key_path = self.directory / "settings.key"
         self.path = self.directory / "settings.enc"
+        self._key_bytes: bytes | None = None
+        self._cipher: Fernet | None = None
+        self._key_loaded_from_disk = False
+        # Load existing settings.key if present, but NEVER eagerly create settings.key on disk
+        # before the first save() so pre-v0.1.6 managed directories remain unambiguously distinct
+        # from brand-new or unmanaged CLI directories.
+        try:
+            self._load_existing_key()
+        except (OSError, ValueError):
+            self._key_bytes = None
+            self._cipher = None
+            self._key_loaded_from_disk = False
         self.lock = _StoreLock(self)
         self._disk_sig = None
         self._loaded_paper_accounts = {}
@@ -169,13 +179,20 @@ class Store:
         self.data = {}
         try:
             if self.path.exists():
-                loaded, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=True, strict=True)
+                if not self._key_loaded_from_disk:
+                    self._load_existing_key()
+                loaded, sig = read_settings_payload(
+                    self.directory,
+                    cipher=(self._cipher if self._key_loaded_from_disk else None),
+                    locked=True,
+                    strict=True,
+                )
                 if sig is not None and isinstance(loaded, dict):
                     self.data = loaded
                     self._disk_sig = sig
                     self._snapshot_worker_fields()
         except (OSError, ValueError, InvalidToken):
-            # Temporarily unreadable/corrupt/non-dict settings.enc (including stat() EIO/EACCES):
+            # Temporarily unreadable/corrupt/non-dict settings.enc or settings.key (including stat() EIO/EACCES):
             # leave self.data={} and _disk_sig=None so startup does not crash or cache a bad signature
             # and later file restoration hot-reloads cleanly.
             self.data = {}
@@ -190,6 +207,38 @@ class Store:
                 changed = True
             if changed:
                 self.save()
+
+    def _load_existing_key(self) -> bool:
+        """Load settings.key from disk if it already exists; returns True if loaded."""
+        try:
+            self.key_path.stat()
+        except FileNotFoundError:
+            return False
+        key_bytes = self.key_path.read_bytes()
+        self._cipher = Fernet(key_bytes)
+        self._key_bytes = key_bytes
+        self._key_loaded_from_disk = True
+        return True
+
+    @property
+    def cipher(self) -> Fernet:
+        if not self._key_loaded_from_disk:
+            try:
+                self._load_existing_key()
+            except (OSError, ValueError):
+                pass
+        if self._cipher is None:
+            self._key_bytes = Fernet.generate_key()
+            self._cipher = Fernet(self._key_bytes)
+        return self._cipher
+
+    def _read_cipher_or_none(self) -> Fernet | None:
+        if not self._key_loaded_from_disk:
+            try:
+                self._load_existing_key()
+            except (OSError, ValueError):
+                return None
+        return self._cipher if self._key_loaded_from_disk else None
 
     def _snapshot_worker_fields(self):
         cfg = self.data.get("config") if isinstance(self.data, dict) else None
@@ -210,7 +259,9 @@ class Store:
         if live_sig is None or live_sig == self._disk_sig:
             return False
         try:
-            data, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=False, strict=True)
+            data, sig = read_settings_payload(
+                self.directory, cipher=self._read_cipher_or_none(), locked=False, strict=True
+            )
         except Exception:
             return False
         if sig is None or not isinstance(data, dict):
@@ -268,6 +319,18 @@ class Store:
 
     def save_unlocked(self):
         """Atomically persist settings.enc when caller already holds settings_file_lock(exclusive=True)."""
+        # Persist settings.key (0o600) lazily on first save; if settings.key already exists on disk,
+        # load it instead of ever overwriting an existing encryption key!
+        try:
+            self.key_path.stat()
+            if not self._key_loaded_from_disk:
+                self._load_existing_key()
+        except FileNotFoundError:
+            if self._key_bytes is None:
+                self._key_bytes = Fernet.generate_key()
+                self._cipher = Fernet(self._key_bytes)
+            atomic_write(self.key_path, self._key_bytes)
+            self._key_loaded_from_disk = True
         current_sig = settings_file_signature(self.path)
         if current_sig is not None and current_sig != self._disk_sig:
             try:
@@ -400,7 +463,7 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
         if rows:
             try:
                 disk_data, disk_sig = read_settings_payload(
-                    store.directory, cipher=store.cipher, locked=False, strict=True
+                    store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
                 )
             except Exception:
                 return summary
@@ -447,7 +510,7 @@ def reconcile_pending_channel_sync_unlocked(store: Store) -> str:
             return "none"
     try:
         disk_data, disk_sig = read_settings_payload(
-            store.directory, cipher=store.cipher, locked=False, strict=True
+            store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
         )
     except Exception:
         return "deferred_unreadable"
@@ -532,41 +595,22 @@ def sync_channel_routing_state_from_store(store: Store) -> str:
             return "deferred_unreadable"
         try:
             disk_data, disk_sig = read_settings_payload(
-                store.directory, cipher=store.cipher, locked=False, strict=True
+                store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
             )
         except Exception:
             # Unreadable, undecryptable, unparseable, or non-dict settings.enc: NEVER wipe verified SQLite routing!
             return "deferred_unreadable"
 
         if disk_sig is None:
-            # Missing settings.enc: only initialize empty managed routing on genuine first-run with no prior state.
-            if dbfile.exists():
-                try:
-                    with closing(connect_state_db(str(dbfile))) as probe_db:
-                        if has_pending_channel_sync(probe_db):
-                            return "deferred_unreadable"
-                        cur_state = read_channel_routing_state(probe_db)
-                        if cur_state is not None and (
-                            cur_state["channel_config_gen"] > 0
-                            or bool(cur_state.get("synced_fingerprint", ""))
-                            or bool(cur_state["enabled_channel_ids"])
-                        ):
-                            return "deferred_unreadable"
-                except sqlite3.Error:
-                    return "deferred_unreadable"
+            # Missing settings.enc: if prior managed artifacts (settings.key / openreview-sessions.enc)
+            # or prior verified SQLite routing state exist, preserve directory state and defer cleanly!
+            if _has_prior_managed_state(store.directory):
+                return "deferred_unreadable"
             with outbox_dispatch_lock(dbfile):
                 with closing(connect_state_db(str(dbfile))) as db:
                     db.execute("BEGIN IMMEDIATE")
                     try:
-                        if has_pending_channel_sync(db):
-                            db.commit()
-                            return "deferred_unreadable"
-                        cur_state = read_channel_routing_state(db)
-                        if cur_state is not None and (
-                            cur_state["channel_config_gen"] > 0
-                            or bool(cur_state.get("synced_fingerprint", ""))
-                            or bool(cur_state["enabled_channel_ids"])
-                        ):
+                        if _has_prior_managed_state(store.directory):
                             db.commit()
                             return "deferred_unreadable"
                         # Brand-new unconfigured directory (no settings.enc yet): record an unconfigured
@@ -1151,16 +1195,28 @@ def _valid_desktop_token(candidate: str | None) -> bool:
     return hmac.compare_digest(candidate.strip(), expected)
 
 
-def _sqlite_has_prior_managed_state(directory: Path) -> bool:
-    """Return True if monitor.sqlite3 already contains prior verified managed Web/Desktop routing state.
+def _has_prior_managed_state(directory: Path) -> bool:
+    """Return True if `directory` already has prior managed Web/Desktop artifacts or SQLite routing state.
 
-    Only inspects managed routing/sync metadata (pending_channel_sync, channel_routing_state with
-    synced_fingerprint / channel_config_gen > 0 / enabled_channel_ids, or named channel outbox rows)
-    so an existing unmanaged CLI database (which has snapshots, paper_sync_meta, and legacy_env_cli
-    outbox rows, but no prior managed settings.enc) can still initialize Web cleanly via /api/setup.
+    Returns True (fail-closed) when ANY of:
+    - Managed encryption/session artifacts exist on disk (`settings.key` or `openreview-sessions.enc`,
+      or stat'ing them raises a non-ENOENT OSError such as EIO/EACCES) — catches pre-v0.1.6 managed
+      Web/Desktop installations that lack a v0.1.6 channel_routing_state table!
+    - SQLite has prior managed routing/sync records (pending_channel_sync, channel_routing_state with
+      synced_fingerprint != '' / channel_config_gen > 0 / non-empty enabled_channel_ids, or named
+      managed channel outbox rows).
+    Returns False for brand-new empty directories AND unmanaged CLI directories (which have snapshots,
+    paper_sync_meta, and legacy_env_cli outbox rows, but NEVER settings.key / openreview-sessions.enc).
     """
-    dbfile = Path(directory) / "monitor.sqlite3"
-    if not dbfile.exists():
+    root = Path(directory)
+    if has_managed_directory_artifacts(root):
+        return True
+    dbfile = root / "monitor.sqlite3"
+    try:
+        db_exists = dbfile.exists()
+    except OSError:
+        return True
+    if not db_exists:
         return False
     try:
         with closing(connect_state_db(str(dbfile))) as db:
@@ -1183,17 +1239,36 @@ def _sqlite_has_prior_managed_state(directory: Path) -> bool:
     return False
 
 
+def _sqlite_routing_needs_sync(directory: Path) -> bool:
+    """Return True if SQLite channel_routing_state is absent or lacks a synced_fingerprint (with no pending sync)."""
+    dbfile = Path(directory) / "monitor.sqlite3"
+    if not dbfile.exists():
+        return True
+    try:
+        with closing(connect_state_db(str(dbfile))) as db:
+            if has_pending_channel_sync(db):
+                return False
+            cur_state = read_channel_routing_state(db)
+            return (
+                cur_state is None
+                or not cur_state["settings_dir_managed"]
+                or not cur_state.get("synced_fingerprint", "")
+            )
+    except sqlite3.Error:
+        return False
+
+
 def _strict_verify_settings_unlocked(store: Store) -> tuple[dict | None, tuple | None]:
     """Strictly read and verify settings.enc while caller holds settings_file_lock.
 
     - Valid readable settings.enc -> updates store.data / store._disk_sig and returns (data, sig).
-    - Genuinely absent settings.enc (ENOENT) with NO prior SQLite managed state -> returns (None, None).
+    - Genuinely absent settings.enc (ENOENT) with NO prior managed artifacts/SQLite state -> returns (None, None).
     - ANY read/decrypt/JSON/non-dict error (incl. EIO/EACCES and explicit config: null) OR temporarily
-      missing settings.enc when SQLite already has prior managed state -> raises HTTPException(503) fail-closed!
+      missing settings.enc when prior managed state exists -> raises HTTPException(503) fail-closed!
     """
     try:
         disk_data, disk_sig = read_settings_payload(
-            store.directory, cipher=store.cipher, locked=False, strict=True
+            store.directory, cipher=store._read_cipher_or_none(), locked=False, strict=True
         )
     except Exception as exc:
         raise HTTPException(
@@ -1224,7 +1299,7 @@ def _strict_verify_settings_unlocked(store: Store) -> tuple[dict | None, tuple |
             "Settings file is temporarily unreadable; please retry shortly.",
         ) from exc
 
-    if _sqlite_has_prior_managed_state(store.directory):
+    if _has_prior_managed_state(store.directory):
         raise HTTPException(
             503,
             "Settings file is temporarily missing while existing data is present; please retry shortly.",
@@ -1289,6 +1364,8 @@ def ensure_desktop_initialized(store: Store) -> bool:
                 changed = True
         if changed:
             store.save_unlocked()
+            _sync_initial_routing_state_unlocked(store)
+        elif disk_sig is not None and _sqlite_routing_needs_sync(store.directory):
             _sync_initial_routing_state_unlocked(store)
         return changed
 
@@ -1498,7 +1575,9 @@ def create_app(directory=None, static_dir=None):
             raise HTTPException(401, "桌面令牌无效")
         with store.lock:
             with settings_file_lock(store.directory, exclusive=False):
-                _strict_verify_settings_unlocked(store)
+                _disk_data, disk_sig = _strict_verify_settings_unlocked(store)
+            if disk_sig is not None and _sqlite_routing_needs_sync(store.directory):
+                sync_channel_routing_state_from_store(store)
             has_admin = "admin" in store.data
         cookie = request.cookies.get("monitor_session", "")
         try:
@@ -1621,7 +1700,9 @@ def create_app(directory=None, static_dir=None):
                 raise HTTPException(429, "登录尝试过多，请 5 分钟后重试")
         with app.state.store.lock:
             with settings_file_lock(app.state.store.directory, exclusive=False):
-                _strict_verify_settings_unlocked(app.state.store)
+                _disk_data, disk_sig = _strict_verify_settings_unlocked(app.state.store)
+            if disk_sig is not None and _sqlite_routing_needs_sync(app.state.store.directory):
+                sync_channel_routing_state_from_store(app.state.store)
             admin = app.state.store.data.get("admin")
         if (
             not isinstance(admin, dict)

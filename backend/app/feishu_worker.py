@@ -1975,6 +1975,68 @@ def reconcile_channel_routing_state_from_dir(settings_dir: str | Path, db_path: 
                     raise
 
 
+def sync_unsynced_channel_routing_from_dir(settings_dir: str | Path, db_path: str | Path | None) -> str:
+    """Sync SQLite channel_routing_state from settings.enc when routing state is absent/unsynced (e.g. post-upgrade recovery).
+
+    Fast steady-state no-op when channel_routing_state already has a synced_fingerprint or pending_channel_sync exists.
+    Enforces universal lock order: Level 1 (settings.lock) -> Level 2 (outbox_dispatch.lock) -> Level 3 (SQLite).
+    Returns 'already_synced', 'synced', or 'deferred_unreadable'.
+    """
+    if not settings_dir or not db_path:
+        return "already_synced"
+    with closing(connect(str(db_path))) as probe_db:
+        if has_pending_channel_sync(probe_db):
+            return "already_synced"
+        cur_state = read_channel_routing_state(probe_db)
+        if cur_state is not None and cur_state["settings_dir_managed"] and cur_state.get("synced_fingerprint", ""):
+            return "already_synced"
+    from .monitor_accounts import read_settings_payload, settings_file_lock
+    from .notifiers import get_enabled_channels
+    from .platform_compat import outbox_dispatch_lock
+
+    with settings_file_lock(settings_dir, exclusive=True):
+        with outbox_dispatch_lock(db_path):
+            with closing(connect(str(db_path))) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    if has_pending_channel_sync(db):
+                        db.commit()
+                        return "already_synced"
+                    cur_state = read_channel_routing_state(db)
+                    if cur_state is not None and cur_state["settings_dir_managed"] and cur_state.get("synced_fingerprint", ""):
+                        db.commit()
+                        return "already_synced"
+                    try:
+                        data, sig = read_settings_payload(settings_dir, locked=False, strict=True)
+                    except Exception:
+                        db.commit()
+                        return "deferred_unreadable"
+                    if sig is None or not isinstance(data, dict):
+                        db.commit()
+                        return "deferred_unreadable"
+                    if "config" in data and not isinstance(data["config"], dict):
+                        db.commit()
+                        return "deferred_unreadable"
+                    disk_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+                    disk_fp = settings_routing_fingerprint(disk_cfg)
+                    disk_enabled = [ch["id"] for ch in get_enabled_channels(disk_cfg) if ch.get("id")]
+                    disk_hashes = compute_channel_hashes(disk_cfg)
+                    sync_channel_routing_state_in_tx(
+                        db,
+                        enabled_channel_ids=disk_enabled,
+                        channel_hashes=disk_hashes,
+                        synced_fingerprint=disk_fp,
+                        settings_dir_managed=True,
+                        old_enabled_ids=None,
+                    )
+                    db.commit()
+                    return "synced"
+                except Exception:
+                    if db.in_transaction:
+                        db.rollback()
+                    raise
+
+
 def _ensure_outbox_columns(db):
     cols = {row[1] for row in db.execute("PRAGMA table_info(outbox)").fetchall()}
     additions = [
@@ -2249,6 +2311,14 @@ def _assert_managed_channel_read_resolvable(
                 "Managed settings.enc temporarily missing while channels are configured; "
                 "deferring snapshot/notification commit for retry"
             )
+        settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
+        if settings_dir:
+            from .monitor_accounts import has_managed_directory_artifacts
+            if has_managed_directory_artifacts(settings_dir):
+                raise RuntimeError(
+                    "Managed settings.enc temporarily missing while managed directory artifacts exist; "
+                    "deferring snapshot/notification commit for retry"
+                )
 
 
 def prune_unrouted_outbox(db, *, now: float | None = None) -> int:
@@ -2390,8 +2460,11 @@ def enqueue_messages(
     """
     settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
     if not getattr(db, "in_transaction", False):
-        if settings_dir and has_pending_channel_sync(db):
-            reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+        if settings_dir:
+            if has_pending_channel_sync(db):
+                reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+            else:
+                sync_unsynced_channel_routing_from_dir(settings_dir, _db_file_path(db))
     channel_read_state = "confirmed"
     channel_read_error = None
     if channel_ids is None:
@@ -2463,10 +2536,13 @@ def observe(
         pre_channel_ids = _target_channel_ids(channels) if (not silent and channels is not None) else ([] if silent else None)
     else:
         settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
-        if settings_dir and has_pending_channel_sync(db):
-            # Reconcile any interrupted 2-phase channel publish BEFORE pre-reading settings/channels
-            # and BEFORE entering observe()'s SQLite BEGIN IMMEDIATE (strict 1 -> 2 -> 3 lock order).
-            reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+        if settings_dir:
+            if has_pending_channel_sync(db):
+                # Reconcile any interrupted 2-phase channel publish BEFORE pre-reading settings/channels
+                # and BEFORE entering observe()'s SQLite BEGIN IMMEDIATE (strict 1 -> 2 -> 3 lock order).
+                reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+            else:
+                sync_unsynced_channel_routing_from_dir(settings_dir, _db_file_path(db))
         if silent:
             pre_channel_ids = []
         elif channels is not None:
@@ -3390,10 +3466,13 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
     eff_lease = _OUTBOX_CLAIM_LEASE_SECONDS if lease_seconds is None else float(lease_seconds)
 
     settings_dir = os.getenv("MONITOR_SETTINGS_DIR", "").strip()
-    if sender is None and settings_dir and has_pending_channel_sync(db):
-        # Always reconcile interrupted 2-phase channel publishes BEFORE empty-outbox early return
-        # so 0->1 enablement failures recover even when outbox is empty!
-        reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+    if sender is None and settings_dir:
+        if has_pending_channel_sync(db):
+            # Always reconcile interrupted 2-phase channel publishes BEFORE empty-outbox early return
+            # so 0->1 enablement failures recover even when outbox is empty!
+            reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
+        else:
+            sync_unsynced_channel_routing_from_dir(settings_dir, _db_file_path(db))
 
     distinct_channels = [
         row[0] for row in db.execute("SELECT DISTINCT channel_id FROM outbox ORDER BY channel_id").fetchall()

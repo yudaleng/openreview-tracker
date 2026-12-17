@@ -49,6 +49,25 @@ def settings_file_signature(path):
         return None
 
 
+def has_managed_directory_artifacts(directory) -> bool:
+    """Return True if managed encryption/session artifacts (settings.key / openreview-sessions.enc) exist.
+
+    Fails closed (returns True) on non-ENOENT stat OSError (e.g. EIO/EACCES).
+    """
+    if not directory:
+        return False
+    root = Path(directory)
+    for artifact in ("settings.key", "openreview-sessions.enc"):
+        try:
+            (root / artifact).stat()
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
 @contextmanager
 def settings_file_lock(directory, *, exclusive=True):
     """Cross-process advisory lock coordinating settings.enc reads and atomic writes."""
