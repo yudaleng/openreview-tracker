@@ -1252,6 +1252,21 @@ fn build_sidecar_command(
     cmd
 }
 
+fn mark_sidecar_exited_if_current(
+    shared: &Arc<Mutex<DesktopState>>,
+    generation: u64,
+) -> Option<TraySnapshot> {
+    shared.lock().ok().and_then(|mut guard| {
+        if guard.sidecar_generation == generation {
+            guard.base_url = None;
+            guard.running = false;
+            Some(guard.tray_snapshot())
+        } else {
+            None
+        }
+    })
+}
+
 async fn run_sidecar_lifecycle(
     sidecar_exe: PathBuf,
     data_dir_str: String,
@@ -1352,6 +1367,7 @@ async fn run_sidecar_lifecycle(
         return;
     };
     let mut reader = BufReader::new(stdout).lines();
+    let mut published_generation: Option<u64> = None;
 
     while let Ok(Some(line)) = reader.next_line().await {
         let trimmed = line.trim();
@@ -1360,6 +1376,7 @@ async fn run_sidecar_lifecycle(
                 let tray_snap = ready_shared.lock().ok().map(|mut guard| {
                     guard.base_url = Some(signal.url.clone());
                     guard.sidecar_generation = guard.sidecar_generation.saturating_add(1);
+                    published_generation = Some(guard.sidecar_generation);
                     guard.tray_snapshot()
                 });
                 if let Some(snap) = tray_snap {
@@ -1401,6 +1418,14 @@ async fn run_sidecar_lifecycle(
                     let _ = tx.send(Ok(signal.url.clone()));
                 }
             }
+        }
+    }
+
+    // If the sidecar exited unexpectedly while still the active generation, reflect the stopped
+    // state in the tray immediately instead of leaving stale "running" status behind.
+    if let Some(generation) = published_generation {
+        if let Some(snap) = mark_sidecar_exited_if_current(&ready_shared, generation) {
+            ready_handles.apply_snapshot(&snap);
         }
     }
 
@@ -3497,5 +3522,31 @@ mod tests {
                 .await
                 .expect("stored notify permit must wake polling loop immediately");
         });
+    }
+
+    #[test]
+    fn mark_sidecar_exited_only_clears_matching_generation() {
+        let shared = Arc::new(Mutex::new(DesktopState::new("tok".into(), AppLocale::En)));
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.sidecar_generation = 3;
+            guard.base_url = Some("http://127.0.0.1:18888".into());
+            guard.running = true;
+        }
+        // Stale generation 2 exiting late must NOT clobber generation 3.
+        assert!(mark_sidecar_exited_if_current(&shared, 2).is_none());
+        {
+            let guard = shared.lock().unwrap();
+            assert!(guard.running);
+            assert_eq!(guard.base_url.as_deref(), Some("http://127.0.0.1:18888"));
+        }
+        // Matching generation 3 exiting cleanly clears running & base_url and emits a tray snapshot.
+        let snap = mark_sidecar_exited_if_current(&shared, 3);
+        assert!(snap.is_some());
+        {
+            let guard = shared.lock().unwrap();
+            assert!(!guard.running);
+            assert!(guard.base_url.is_none());
+        }
     }
 }
