@@ -307,12 +307,19 @@ def _extract_legacy_outbox_paper_id(body, *, reminder_id=None, db=None) -> str:
     return _scan_plain_text(body)
 
 
+_NULLABLE_OPTIONAL_NOTE_KEYS = frozenset(("ddate", "replyto", "invitation"))
+
+
 def normalize(note):
     """Track visible content, note kind and timestamps; ignore volatile API details."""
-    return {k: note[k] for k in (
-        "id", "content", "invitations", "invitation", "signatures", "replyto",
-        "cdate", "tcdate", "mdate", "tmdate", "ddate",
-    ) if k in note}
+    return {
+        k: note[k]
+        for k in (
+            "id", "content", "invitations", "invitation", "signatures", "replyto",
+            "cdate", "tcdate", "mdate", "tmdate", "ddate",
+        )
+        if k in note and not (k in _NULLABLE_OPTIONAL_NOTE_KEYS and note[k] is None)
+    }
 
 
 def _clean_timestamp_ms(value):
@@ -1272,7 +1279,11 @@ def _fetch_snapshot(pid, with_context=False, *, credentials=None, allow_login=Tr
     if root.forum != pid:
         raise ValueError("Configure the submission forum ID, not a reply ID")
     notes = client.get_all_notes(forum=pid)
+    if not notes:
+        raise ValueError("OpenReview returned an empty forum note list")
     notes_by_id = {n.id: _serialize_note(n) for n in notes}
+    if root.id not in notes_by_id:
+        raise ValueError("OpenReview forum note list omitted the submission root note")
     notes_by_id[root.id] = _serialize_note(root)
     return (notes_by_id, client, root) if with_context else notes_by_id
 
@@ -1616,14 +1627,36 @@ def _classify_desktop_event_kind(before, after, cards):
 
 def _target_channel_ids(channels=None):
     if channels is not None:
-        ids = [ch["id"] for ch in channels if ch.get("enabled", True) and ch.get("id")]
-        return ids or [""]
+        return [ch["id"] for ch in channels if ch.get("enabled", True) and ch.get("id")]
     if os.getenv("MONITOR_SETTINGS_DIR"):
         from .notifiers import load_runtime_channels
         enabled = load_runtime_channels()
         if enabled:
             return [ch["id"] for ch in enabled]
+        if os.getenv("FEISHU_WEBHOOK_URL", "").strip():
+            return [""]
+        return []
     return [""]
+
+
+def prune_unrouted_outbox(db) -> int:
+    """Drop unrouted channel_id='' outbox rows (not actively leased) when no external channel is enabled."""
+    if db is None:
+        return 0
+    started_tx = False
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        started_tx = True
+    try:
+        cur = db.execute("DELETE FROM outbox WHERE channel_id = '' AND COALESCE(lease_token, '') = ''")
+        deleted = int(cur.rowcount or 0)
+        if started_tx:
+            db.commit()
+        return deleted
+    except Exception:
+        if started_tx and db.in_transaction:
+            db.rollback()
+        raise
 
 
 def _enqueue_messages_in_tx(
@@ -1640,7 +1673,7 @@ def _enqueue_messages_in_tx(
     desktop_route="",
 ):
     """Transactional outbox + desktop_events insert using pre-resolved channel_ids (NEVER touches settings.lock)."""
-    resolved_ids = list(channel_ids) if channel_ids else [""]
+    resolved_ids = [""] if channel_ids is None else list(channel_ids)
     eff_paper_id = str(paper_id or desktop_paper_id or "")
     eff_lifecycle_id = int(lifecycle_id) if lifecycle_id is not None and int(lifecycle_id) > 0 else 0
     rows = []
@@ -1702,7 +1735,7 @@ def enqueue_messages(
             )
         resolved_ids = _target_channel_ids(channels)
     else:
-        resolved_ids = list(channel_ids) or [""]
+        resolved_ids = list(channel_ids)
     return _enqueue_messages_in_tx(
         db,
         messages,
@@ -1751,11 +1784,11 @@ def observe(
             )
         eff_lang = normalize_locale(lang) if lang else normalize_locale(os.getenv("MONITOR_LANGUAGE"))
         pre_venue_prefs = None if venue_prefs is _UNSET else venue_prefs
-        pre_channel_ids = _target_channel_ids(channels) if (not silent and channels is not None) else [""]
+        pre_channel_ids = _target_channel_ids(channels) if (not silent and channels is not None) else ([] if silent else [""])
     else:
         eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
         pre_venue_prefs = _load_venue_score_prefs(pid, snapshot) if venue_prefs is _UNSET else venue_prefs
-        pre_channel_ids = _target_channel_ids(channels) if not silent else [""]
+        pre_channel_ids = _target_channel_ids(channels) if not silent else []
 
     from .score_history import backfill_score_history_timestamps, record_snapshot_score_changes
 
@@ -2675,6 +2708,9 @@ def notification_loop(path, expected_ppid=None, expected_start_time=None, *, pap
                 tick(db, runtime, time.time(), paper_lifecycle_map=paper_lifecycle_map)
                 if os.getenv("FEISHU_WEBHOOK_URL") or has_enabled_channels(runtime.get("config", {})):
                     deliver(db)
+                elif os.getenv("MONITOR_SETTINGS_DIR"):
+                    with outbox_dispatch_lock(path):
+                        prune_unrouted_outbox(db)
             except Exception:
                 # Never deliver queued reminders without reconciling the current settings.
                 log.warning("Notification scheduling unavailable; retaining queue for retry")

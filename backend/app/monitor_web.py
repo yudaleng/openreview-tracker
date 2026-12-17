@@ -36,6 +36,7 @@ from .feishu_worker import (
     mark_pending_paper_delete,
     paper_id,
     pending_silent_resyncs,
+    prune_unrouted_outbox,
     read_transaction,
     set_silent_resync,
     tombstone_paper_generation,
@@ -82,6 +83,7 @@ from .notifiers import (
     ensure_channels_list,
     fetch_desktop_events,
     get_channels,
+    get_enabled_channels,
     make_test_message,
     mask_channel,
     new_channel_id,
@@ -2001,6 +2003,32 @@ def create_app(directory=None, static_dir=None):
             ],
         }
 
+    def _prune_outbox_after_channel_change(
+        store: Store,
+        *,
+        prune_unrouted: bool = False,
+        deleted_channel_id: str | None = None,
+    ) -> None:
+        """Clean up stale unrouted or deleted-channel outbox rows strictly obeying Level 2 -> Level 3 locks."""
+        if not prune_unrouted and not deleted_channel_id:
+            return
+        dbfile = store.directory / "monitor.sqlite3"
+        if not dbfile.is_file():
+            return
+        try:
+            with outbox_dispatch_lock(dbfile):
+                with closing(connect_state_db(str(dbfile))) as db:
+                    if prune_unrouted:
+                        prune_unrouted_outbox(db)
+                    if deleted_channel_id:
+                        with db:
+                            db.execute(
+                                "DELETE FROM outbox WHERE channel_id = ? AND COALESCE(lease_token, '') = ''",
+                                (deleted_channel_id,),
+                            )
+        except Exception:
+            pass
+
     @app.post("/api/notifications/channels", dependencies=[Depends(require_admin)])
     def create_notification_channel(data: NotificationChannelCreate):
         ctype = data.type.strip().lower()
@@ -2013,6 +2041,7 @@ def create_app(directory=None, static_dir=None):
         store = app.state.store
         with store.lock:
             cfg = store.data.setdefault("config", {})
+            had_enabled = bool(get_enabled_channels(cfg))
             channels = ensure_channels_list(cfg)
             if len(channels) >= MAX_CHANNELS:
                 raise HTTPException(400, f"最多配置 {MAX_CHANNELS} 个通知渠道。")
@@ -2027,7 +2056,10 @@ def create_app(directory=None, static_dir=None):
             }
             channels.append(entry)
             sync_legacy_feishu_fields(cfg)
+            has_enabled_after = bool(get_enabled_channels(cfg))
             store.save()
+            if not had_enabled and has_enabled_after:
+                _prune_outbox_after_channel_change(store, prune_unrouted=True)
             app.state.supervisor.restart()
         return {"message": "通知渠道已添加。", "channel": mask_channel(entry)}
 
@@ -2036,6 +2068,7 @@ def create_app(directory=None, static_dir=None):
         store = app.state.store
         with store.lock:
             cfg = store.data.setdefault("config", {})
+            had_enabled = bool(get_enabled_channels(cfg))
             channels = ensure_channels_list(cfg)
             target = next((ch for ch in channels if ch.get("id") == channel_id), None)
             if target is None:
@@ -2057,7 +2090,10 @@ def create_app(directory=None, static_dir=None):
             target["config"] = normalized_cfg
             target["updated_at"] = time.time()
             sync_legacy_feishu_fields(cfg)
+            has_enabled_after = bool(get_enabled_channels(cfg))
             store.save()
+            if not had_enabled and has_enabled_after:
+                _prune_outbox_after_channel_change(store, prune_unrouted=True)
             app.state.supervisor.restart()
             masked = mask_channel(target)
         return {"message": "通知渠道已更新。", "channel": masked}
@@ -2074,6 +2110,7 @@ def create_app(directory=None, static_dir=None):
             cfg["notification_channels"] = remaining
             sync_legacy_feishu_fields(cfg)
             store.save()
+            _prune_outbox_after_channel_change(store, deleted_channel_id=channel_id)
             app.state.supervisor.restart()
         return {"message": "通知渠道已删除。", "id": channel_id}
 
@@ -2109,13 +2146,17 @@ def create_app(directory=None, static_dir=None):
         store = app.state.store
         with store.lock:
             cfg = store.data.setdefault("config", {})
+            had_enabled = bool(get_enabled_channels(cfg))
             webhook = data.webhook.strip() or cfg.get("webhook", "")
             if (webhook and not valid_webhook(webhook)) or (data.enabled and not webhook):
                 raise HTTPException(400, "请填写有效的飞书自定义机器人 Webhook。")
             feishu_secret = "" if data.clear_feishu_secret else (data.feishu_secret or cfg.get("feishu_secret", ""))
             cfg.update(webhook=webhook, feishu_enabled=data.enabled, feishu_secret=feishu_secret)
             sync_legacy_feishu_into_channels(cfg, webhook, feishu_secret, data.enabled)
+            has_enabled_after = bool(get_enabled_channels(cfg))
             store.save()
+            if not had_enabled and has_enabled_after:
+                _prune_outbox_after_channel_change(store, prune_unrouted=True)
             app.state.supervisor.restart()
         return {"message": "通知设置已保存。"}
 

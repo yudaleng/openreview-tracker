@@ -199,13 +199,19 @@ def score_change_blocks(before, after, *, schemas=None, venue_prefs=None, lang=N
 
 VOLATILE_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "mdate", "tmdate"))
 EXTRA_TIMESTAMP_KEYS = frozenset(("cdate", "tcdate", "tmdate"))
+_NULLABLE_OPTIONAL_NOTE_KEYS = frozenset(("ddate", "replyto", "invitation"))
 _BACKFILL_TIMESTAMP_KEYS = VOLATILE_TIMESTAMP_KEYS
 
 
 def _semantic_note(note):
     if not isinstance(note, dict):
         return note
-    return {k: v for k, v in note.items() if k not in VOLATILE_TIMESTAMP_KEYS}
+    return {
+        k: v
+        for k, v in note.items()
+        if k not in VOLATILE_TIMESTAMP_KEYS
+        and not (k in _NULLABLE_OPTIONAL_NOTE_KEYS and v is None)
+    }
 
 
 def notes_semantically_equal(old, new):

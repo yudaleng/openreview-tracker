@@ -119,11 +119,12 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
     prefs = settings(config)
     enabled_channels = get_enabled_channels(config)
     pre_channel_ids = _target_channel_ids(enabled_channels)
+    desktop_mode = os.getenv("MONITOR_DESKTOP_MODE", "").strip().lower() in {"1", "true", "yes"}
     lang = get_configured_locale(config)
     lc_map = paper_lifecycle_map if isinstance(paper_lifecycle_map, dict) else {}
 
     active = {}
-    if runtime.get("enabled") and prefs["enabled"] and enabled_channels:
+    if runtime.get("enabled") and prefs["enabled"] and (enabled_channels or desktop_mode):
         with read_transaction(db):
             snapshots = load_all_snapshots(db)
             for pid in active_papers(config):
@@ -196,6 +197,13 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
             if key in active and paper_ok and status in {"pending", "queued"}:
                 expires = active[key][2]
                 db.execute("UPDATE milestone_reminders SET expires=? WHERE id=?", (expires, key))
+                if status == "queued" and not enabled_channels and oid is not None:
+                    db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, key))
+                    db.execute(
+                        "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? WHERE id=?",
+                        (now, key),
+                    )
+                    continue
             if status in {"pending", "queued"} and (key not in active or not paper_ok or now >= expires):
                 if oid is not None:
                     db.execute("DELETE FROM outbox WHERE id=? OR reminder_id=?", (oid, key))
@@ -243,10 +251,18 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
                     desktop_kind="milestone_reminder",
                     desktop_route=f"/papers/{pid}",
                 )
-                db.execute(
-                    "UPDATE milestone_reminders SET outbox_id=? WHERE id=? AND status='queued'",
-                    (oid, key),
-                )
+                if oid is None and not pre_channel_ids:
+                    # Desktop-only mode with 0 external channels: already recorded in desktop_events.
+                    db.execute(
+                        "UPDATE milestone_reminders SET status='sent',outbox_id=NULL,updated_at=? "
+                        "WHERE id=? AND status='queued'",
+                        (now, key),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE milestone_reminders SET outbox_id=? WHERE id=? AND status='queued'",
+                        (oid, key),
+                    )
         # Sent/skipped records are only needed while their events could recur in this window.
         db.execute(
             "DELETE FROM milestone_reminders WHERE status IN ('sent','skipped') AND expires < ?",
