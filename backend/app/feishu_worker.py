@@ -2422,8 +2422,11 @@ def _assert_managed_channel_read_resolvable(
     db,
     channel_read_state: str,
     channel_read_error: Exception | None = None,
+    *,
+    expected_live_ids: list[str] | None = None,
+    expected_live_hashes: dict[str, str] | None = None,
 ) -> None:
-    """Refuse to commit notification-bearing state when managed settings are unreadable or unexpectedly missing."""
+    """Refuse to commit notification-bearing state when managed settings are unreadable, missing, or drifted."""
     if channel_read_state == "unreadable":
         err_name = type(channel_read_error).__name__ if channel_read_error is not None else "error"
         raise RuntimeError(
@@ -2448,6 +2451,25 @@ def _assert_managed_channel_read_resolvable(
         if settings_dir and has_prior_managed_state(settings_dir, db=db):
             raise RuntimeError(
                 "Managed settings.enc temporarily missing while prior managed state exists; "
+                "deferring snapshot/notification commit for retry"
+            )
+        return
+    if channel_read_state == "confirmed" and expected_live_ids is not None:
+        routing_state = read_channel_routing_state(db)
+        if (
+            routing_state is not None
+            and routing_state["settings_dir_managed"]
+            and (
+                not routing_state.get("synced_fingerprint", "")
+                or routing_state["enabled_channel_ids"] != expected_live_ids
+                or (
+                    expected_live_hashes is not None
+                    and routing_state.get("channel_hashes", {}) != expected_live_hashes
+                )
+            )
+        ):
+            raise RuntimeError(
+                "Managed SQLite channel_routing_state drifted from live settings; "
                 "deferring snapshot/notification commit for retry"
             )
 
@@ -2490,6 +2512,8 @@ def _enqueue_messages_in_tx(
     desktop_route="",
     channel_read_state="confirmed",
     channel_read_error=None,
+    expected_live_ids=None,
+    expected_live_hashes=None,
 ):
     """Transactional outbox + desktop_events insert using pre-resolved channel_ids (NEVER touches settings.lock)."""
     started_tx = False
@@ -2497,7 +2521,13 @@ def _enqueue_messages_in_tx(
         db.execute("BEGIN IMMEDIATE")
         started_tx = True
     try:
-        _assert_managed_channel_read_resolvable(db, channel_read_state, channel_read_error)
+        _assert_managed_channel_read_resolvable(
+            db,
+            channel_read_state,
+            channel_read_error,
+            expected_live_ids=expected_live_ids,
+            expected_live_hashes=expected_live_hashes,
+        )
         routing_state = read_channel_routing_state(db)
         channel_gen = 0
         managed = False
@@ -2595,6 +2625,8 @@ def enqueue_messages(
         reconcile_channel_routing_state_from_dir(settings_dir, _db_file_path(db))
     channel_read_state = "confirmed"
     channel_read_error = None
+    expected_live_ids = None
+    expected_live_hashes = None
     if channel_ids is None:
         if channels is None and in_outer_tx and settings_dir:
             raise RuntimeError(
@@ -2612,8 +2644,17 @@ def enqueue_messages(
                 and channel_read_state == "confirmed"
                 and _sqlite_routing_drifted_from_live(db, resolved_ids, live_hashes)
             ):
-                sync_managed_channel_routing_if_drifted(settings_dir, _db_file_path(db))
-                resolved_ids, channel_read_state, channel_read_error = _resolve_managed_channel_ids()
+                drift_res = sync_managed_channel_routing_if_drifted(settings_dir, _db_file_path(db))
+                if drift_res == "deferred_unreadable":
+                    channel_read_state = "unreadable"
+                    channel_read_error = RuntimeError(
+                        "Managed channel routing drift sync deferred because settings.enc was unreadable"
+                    )
+                else:
+                    resolved_ids, live_hashes, channel_read_state, channel_read_error = _resolve_managed_channel_ids(with_hashes=True)
+            if channel_read_state == "confirmed":
+                expected_live_ids = list(resolved_ids)
+                expected_live_hashes = dict(live_hashes)
     else:
         resolved_ids = list(channel_ids)
     return _enqueue_messages_in_tx(
@@ -2629,6 +2670,8 @@ def enqueue_messages(
         desktop_route=desktop_route,
         channel_read_state=channel_read_state,
         channel_read_error=channel_read_error,
+        expected_live_ids=expected_live_ids,
+        expected_live_hashes=expected_live_hashes,
     )
 
 
@@ -2656,6 +2699,8 @@ def observe(
     in_outer_tx = bool(getattr(db, "in_transaction", False))
     channel_read_state = "confirmed"
     channel_read_error = None
+    expected_live_ids = None
+    expected_live_hashes = None
     if in_outer_tx:
         if os.getenv("MONITOR_SETTINGS_DIR") and (
             lang is None
@@ -2688,8 +2733,17 @@ def observe(
             if channel_read_state == "confirmed" and _sqlite_routing_drifted_from_live(db, pre_channel_ids, live_hashes):
                 # External settings.enc restore or unsynced pre-v0.1.6 DB: re-sync SQLite routing atomically
                 # under strict 1 -> 2 -> 3 lock order before entering observe()'s BEGIN IMMEDIATE!
-                sync_managed_channel_routing_if_drifted(settings_dir, _db_file_path(db))
-                pre_channel_ids, channel_read_state, channel_read_error = _resolve_managed_channel_ids()
+                drift_res = sync_managed_channel_routing_if_drifted(settings_dir, _db_file_path(db))
+                if drift_res == "deferred_unreadable":
+                    channel_read_state = "unreadable"
+                    channel_read_error = RuntimeError(
+                        "Managed channel routing drift sync deferred because settings.enc was unreadable"
+                    )
+                else:
+                    pre_channel_ids, live_hashes, channel_read_state, channel_read_error = _resolve_managed_channel_ids(with_hashes=True)
+            if channel_read_state == "confirmed":
+                expected_live_ids = list(pre_channel_ids)
+                expected_live_hashes = dict(live_hashes)
         eff_lang = normalize_locale(lang) if lang else load_runtime_locale()
         pre_venue_prefs = _load_venue_score_prefs(pid, snapshot) if venue_prefs is _UNSET else venue_prefs
 
@@ -2778,7 +2832,13 @@ def observe(
                 # refuse to advance the snapshot and silently drop this user-visible update; roll back
                 # cleanly so the next poll retries after reconcile_channel_routing_state() succeeds!
                 raise RuntimeError("Pending channel routing sync unresolved; deferring snapshot commit for retry")
-            _assert_managed_channel_read_resolvable(db, channel_read_state, channel_read_error)
+            _assert_managed_channel_read_resolvable(
+                db,
+                channel_read_state,
+                channel_read_error,
+                expected_live_ids=expected_live_ids,
+                expected_live_hashes=expected_live_hashes,
+            )
             schemas, venue_prefs = _score_context(db, pid, snapshot, venue_prefs=pre_venue_prefs)
             if previous_snapshot is not None:
                 cards = update_cards(pid, previous_snapshot, snapshot, schemas=schemas, venue_prefs=venue_prefs, lang=eff_lang)
@@ -3381,6 +3441,22 @@ def _outbox_lease_heartbeat(
         thread.join(timeout=2.0)
 
 
+def _load_managed_channels_and_digest(settings_dir: str) -> tuple[list[dict], str | None]:
+    """Atomically read enabled managed channels AND the exact SHA-256 of the same settings.enc ciphertext bytes."""
+    from .monitor_accounts import read_settings_payload
+    from .notifiers import get_enabled_channels
+
+    data, sig, raw_digest = read_settings_payload(
+        settings_dir, locked=True, strict=True, return_digest=True
+    )
+    if sig is None or not isinstance(data, dict):
+        return [], None
+    if "config" in data and not isinstance(data["config"], dict):
+        raise ValueError("Invalid settings config")
+    cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+    return get_enabled_channels(cfg), raw_digest
+
+
 def _verify_outbox_ready_for_transport(
     db,
     oid: int,
@@ -3391,19 +3467,28 @@ def _verify_outbox_ready_for_transport(
     now: float | None = None,
     enforce_unrouted_gate: bool = True,
     expected_channel_hash: str | None = None,
+    settings_dir: str | None = None,
+    expected_settings_sha256: str | None = None,
 ) -> tuple[bool, str]:
     """Pre-transport linearization gate executed immediately before EVERY send_fn() invocation.
 
     Linearization contract: any permanent delete (removing outbox / milestone_reminders / setting
-    paper_sync_meta.active=0 / pending_paper_deletes) or SIGTERM (stop.set()) committed or delivered
-    before transport starts is strictly observed here and cancels external delivery with 0 transport
-    calls. Pure SQLite read (NEVER touches settings.lock -> preserves universal lock order).
+    paper_sync_meta.active=0 / pending_paper_deletes), external settings.enc replacement (verified
+    lock-free via SHA-256 digest of raw ciphertext bytes), or SIGTERM (stop.set()) committed before
+    transport starts is strictly observed here and cancels external delivery with 0 transport calls.
+    NEVER acquires settings.lock -> strictly preserves universal lock order (1 -> 2 -> 3).
 
-    Returns (allowed, reason) where reason is '' when allowed, or one of
-    'stop', 'missing_or_revoked', 'reminder_revoked', 'pending_delete', 'paper_inactive'.
+    Returns (allowed, reason).
     """
     if stop.is_set():
         return False, "stop"
+    if settings_dir and expected_settings_sha256:
+        try:
+            live_raw = (Path(settings_dir) / "settings.enc").read_bytes()
+        except OSError:
+            return False, "paused_settings_changed"
+        if hashlib.sha256(live_raw).hexdigest() != expected_settings_sha256:
+            return False, "paused_settings_changed"
     try:
         row = db.execute(
             "SELECT id, body, reminder_id, paper_id, lifecycle_id, channel_id, routing_source "
@@ -3482,6 +3567,8 @@ def _deliver_single_channel(
     lease_seconds=_OUTBOX_CLAIM_LEASE_SECONDS,
     enforce_unrouted_gate: bool = True,
     expected_channel_hash: str | None = None,
+    settings_dir: str | None = None,
+    expected_settings_sha256: str | None = None,
 ):
     from .milestone_reminders import mark_sent
     for _ in range(20):
@@ -3533,6 +3620,8 @@ def _deliver_single_channel(
                         now=gate_now,
                         enforce_unrouted_gate=enforce_unrouted_gate,
                         expected_channel_hash=expected_channel_hash,
+                        settings_dir=settings_dir,
+                        expected_settings_sha256=expected_settings_sha256,
                     )
                     if ready and not stop.is_set():
                         send_fn(body)
@@ -3565,6 +3654,7 @@ def _deliver_single_channel(
                 "pending_delete",
                 "pending_channel_sync",
                 "channel_config_changed",
+                "paused_settings_changed",
                 "legacy_cli_isolated",
             }:
                 with db:
@@ -3579,6 +3669,7 @@ def _deliver_single_channel(
                     "stop",
                     "pending_channel_sync",
                     "channel_config_changed",
+                    "paused_settings_changed",
                     "legacy_cli_isolated",
                 }:
                     break
@@ -3640,9 +3731,13 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
     if has_pending_channel_sync(db):
         return
 
+    expected_settings_sha256 = None
     if channels is None:
         try:
-            active_list = load_runtime_channels(raise_on_error=bool(settings_dir))
+            if settings_dir:
+                active_list, expected_settings_sha256 = _load_managed_channels_and_digest(settings_dir)
+            else:
+                active_list = load_runtime_channels(raise_on_error=False)
         except Exception:
             # Managed-mode settings.enc is unreadable/undecryptable: stay paused cleanly,
             # NEVER fall back to startup FEISHU_WEBHOOK_URL env var!
@@ -3678,6 +3773,8 @@ def deliver(db, sender=None, now=None, channels=None, *, lease_seconds=None):
             realtime,
             lease_seconds=eff_lease,
             expected_channel_hash=ch_hash,
+            settings_dir=settings_dir or None,
+            expected_settings_sha256=expected_settings_sha256,
         )
 
 

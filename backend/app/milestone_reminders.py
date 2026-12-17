@@ -266,6 +266,7 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
         read_channel_routing_state,
         read_transaction,
         reconcile_channel_routing_state_from_dir,
+        settings_routing_fingerprint,
         sync_managed_channel_routing_if_drifted,
     )
     from .notifiers import get_enabled_channels
@@ -278,7 +279,8 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
         if has_pending_channel_sync(db):
             reconcile_channel_routing_state_from_dir(settings_dir, db_path)
         else:
-            sync_managed_channel_routing_if_drifted(settings_dir, db_path)
+            if sync_managed_channel_routing_if_drifted(settings_dir, db_path) == "deferred_unreadable":
+                return
 
     if not isinstance(runtime, dict):
         raise ValueError("Invalid runtime settings payload")
@@ -343,6 +345,19 @@ def tick(db, runtime, now, *, paper_lifecycle_map=None):
             paper_pending_delete_cache: dict[str, bool] = {}
             paper_allowed_cache: dict[str, bool] = {}
             routing_state = read_channel_routing_state(db)
+            if (
+                settings_dir
+                and routing_state is not None
+                and routing_state["settings_dir_managed"]
+                and (
+                    not routing_state.get("synced_fingerprint", "")
+                    or routing_state.get("synced_fingerprint", "") != settings_routing_fingerprint(config)
+                )
+            ):
+                # Live runtime config drifted from SQLite channel_routing_state: defer cleanly for retry.
+                if started_tx:
+                    db.commit()
+                return
             auth_enabled_channels = (
                 list(routing_state["enabled_channel_ids"])
                 if (routing_state is not None and routing_state["settings_dir_managed"])

@@ -1,5 +1,6 @@
 """Saved OpenReview accounts, locked encrypted settings I/O, and per-paper credential selection."""
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -89,11 +90,12 @@ def settings_file_lock(directory, *, exclusive=True):
         yield
 
 
-def read_settings_payload(directory, *, cipher=None, locked=True, strict=False):
-    """Read and decrypt settings.enc, returning (data_dict, stat_signature).
+def read_settings_payload(directory, *, cipher=None, locked=True, strict=False, return_digest=False):
+    """Read and decrypt settings.enc, returning (data_dict, stat_signature) — or
+    (data_dict, stat_signature, raw_sha256_hex) when return_digest=True.
 
     When strict=True:
-    - Missing settings.enc returns (None, None) instead of folding to ({}, None).
+    - Missing settings.enc returns (None, None) (or (None, None, None)) instead of folding to ({}, None).
     - Non-dict decrypted JSON payloads (or non-dict config fields) raise ValueError
       instead of silently folding to {}.
     """
@@ -105,19 +107,22 @@ def read_settings_payload(directory, *, cipher=None, locked=True, strict=False):
         try:
             st = enc_path.stat()
         except FileNotFoundError:
+            if return_digest:
+                return (None, None, None) if strict else ({}, None, None)
             return (None, None) if strict else ({}, None)
         active_cipher = cipher or Fernet(key_path.read_bytes())
         sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         raw = enc_path.read_bytes()
+        raw_digest = hashlib.sha256(raw).hexdigest() if return_digest else None
         data = json.loads(active_cipher.decrypt(raw))
         if not isinstance(data, dict):
             if strict:
                 raise ValueError("settings.enc payload must be a JSON object")
-            return {}, sig
+            return ({}, sig, raw_digest) if return_digest else ({}, sig)
         if strict:
             if "config" in data and not isinstance(data["config"], dict):
                 raise ValueError("settings.enc config must be a JSON object")
-        return data, sig
+        return (data, sig, raw_digest) if return_digest else (data, sig)
 
     if not locked:
         return _read()
