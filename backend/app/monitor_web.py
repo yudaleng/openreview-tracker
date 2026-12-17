@@ -168,8 +168,17 @@ class Store:
         self._loaded_paper_failovers = {}
         self.data = {}
         if self.path.exists():
-            self.data, self._disk_sig = read_settings_payload(self.directory, cipher=self.cipher, locked=True)
-            self._snapshot_worker_fields()
+            try:
+                loaded, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=True, strict=True)
+                if sig is not None and isinstance(loaded, dict):
+                    self.data = loaded
+                    self._disk_sig = sig
+                    self._snapshot_worker_fields()
+            except (OSError, ValueError, InvalidToken):
+                # Temporarily unreadable/corrupt/non-dict settings.enc: leave self.data={} and _disk_sig=None
+                # so startup does not cache a bad signature and later file restoration hot-reloads cleanly.
+                self.data = {}
+                self._disk_sig = None
         if "config" in self.data:
             changed = migrate_accounts(self.data["config"])
             if normalize_paper_states(self.data["config"]):
@@ -199,7 +208,12 @@ class Store:
         live_sig = settings_file_signature(self.path)
         if live_sig is None or live_sig == self._disk_sig:
             return False
-        data, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=False)
+        try:
+            data, sig = read_settings_payload(self.directory, cipher=self.cipher, locked=False, strict=True)
+        except Exception:
+            return False
+        if sig is None or not isinstance(data, dict):
+            return False
         self.data = data
         self._disk_sig = sig
         self._snapshot_worker_fields()
@@ -382,6 +396,22 @@ def reconcile_pending_deletes_unlocked(store: Store) -> dict[str, list[str]]:
             rows = db.execute("SELECT paper, purge_snapshot FROM pending_paper_deletes").fetchall()
         except sqlite3.OperationalError:
             rows = []
+        if rows:
+            try:
+                disk_data, disk_sig = read_settings_payload(
+                    store.directory, cipher=store.cipher, locked=False, strict=True
+                )
+            except Exception:
+                return summary
+            if disk_sig is None or not isinstance(disk_data, dict):
+                return summary
+            raw_cfg = disk_data.get("config")
+            if raw_cfg is not None and not isinstance(raw_cfg, dict):
+                return summary
+            store.data = disk_data
+            store._disk_sig = disk_sig
+            store._snapshot_worker_fields()
+            monitored = set((raw_cfg if isinstance(raw_cfg, dict) else {}).get("papers", []))
         for pid, purge_flag in rows:
             if pid in monitored:
                 clear_pending_paper_delete(db, pid)
@@ -482,13 +512,87 @@ def reconcile_channel_routing_state(store: Store) -> str:
         return reconcile_pending_channel_sync_unlocked(store)
 
 
-def sync_channel_routing_state_from_store(store: Store) -> None:
-    """Initialize/sync SQLite channel_routing_state with current settings under strict 1 -> 2 -> 3 lock order."""
+def sync_channel_routing_state_from_store(store: Store) -> str:
+    """Initialize/sync SQLite channel_routing_state with current settings under strict 1 -> 2 -> 3 lock order.
+
+    Strictly verifies settings.enc before mutating SQLite channel_routing_state:
+    - Unreadable, undecryptable, unparseable, or non-dict settings.enc -> 'deferred_unreadable'
+      (preserves any previously verified SQLite routing state completely intact).
+    - Missing settings.enc (sig is None):
+        * If SQLite ALREADY has a synced managed routing state (channel_config_gen > 0, non-empty
+          synced_fingerprint, non-empty enabled_channel_ids, or pending_channel_sync) -> 'deferred_unreadable'.
+        * If SQLite has NO prior synced managed state -> initializes first-run managed state with [] ('synced').
+    - Verified readable settings.enc (sig is not None and valid dict, including valid 0-channel config) ->
+      syncs Store memory and SQLite channel_routing_state normally ('synced').
+    """
     dbfile = store.directory / "monitor.sqlite3"
     with settings_file_lock(store.directory, exclusive=True):
         if reconcile_pending_channel_sync_unlocked(store) == "deferred_unreadable":
-            return
-        cfg = store.data.get("config", {})
+            return "deferred_unreadable"
+        try:
+            disk_data, disk_sig = read_settings_payload(
+                store.directory, cipher=store.cipher, locked=False, strict=True
+            )
+        except Exception:
+            # Unreadable, undecryptable, unparseable, or non-dict settings.enc: NEVER wipe verified SQLite routing!
+            return "deferred_unreadable"
+
+        if disk_sig is None:
+            # Missing settings.enc: only initialize empty managed routing on genuine first-run with no prior state.
+            if dbfile.exists():
+                try:
+                    with closing(connect_state_db(str(dbfile))) as probe_db:
+                        if has_pending_channel_sync(probe_db):
+                            return "deferred_unreadable"
+                        cur_state = read_channel_routing_state(probe_db)
+                        if cur_state is not None and (
+                            cur_state["channel_config_gen"] > 0
+                            or bool(cur_state.get("synced_fingerprint", ""))
+                            or bool(cur_state["enabled_channel_ids"])
+                        ):
+                            return "deferred_unreadable"
+                except sqlite3.Error:
+                    return "deferred_unreadable"
+            with outbox_dispatch_lock(dbfile):
+                with closing(connect_state_db(str(dbfile))) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        if has_pending_channel_sync(db):
+                            db.commit()
+                            return "deferred_unreadable"
+                        cur_state = read_channel_routing_state(db)
+                        if cur_state is not None and (
+                            cur_state["channel_config_gen"] > 0
+                            or bool(cur_state.get("synced_fingerprint", ""))
+                            or bool(cur_state["enabled_channel_ids"])
+                        ):
+                            db.commit()
+                            return "deferred_unreadable"
+                        sync_channel_routing_state_in_tx(
+                            db,
+                            enabled_channel_ids=[],
+                            channel_hashes={},
+                            synced_fingerprint="",
+                            settings_dir_managed=True,
+                            old_enabled_ids=[],
+                        )
+                        db.commit()
+                        return "synced"
+                    except Exception:
+                        if db.in_transaction:
+                            db.rollback()
+                        raise
+
+        if not isinstance(disk_data, dict):
+            return "deferred_unreadable"
+        raw_cfg = disk_data.get("config")
+        if raw_cfg is not None and not isinstance(raw_cfg, dict):
+            return "deferred_unreadable"
+
+        store.data = disk_data
+        store._disk_sig = disk_sig
+        store._snapshot_worker_fields()
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
         enabled_ids = [ch["id"] for ch in get_enabled_channels(cfg) if ch.get("id")]
         channel_hashes = compute_channel_hashes(cfg)
         current_fp = settings_routing_fingerprint(cfg)
@@ -507,12 +611,12 @@ def sync_channel_routing_state_from_store(store: Store) -> None:
                         and cur_state.get("synced_fingerprint", "") == current_fp
                     ):
                         if enabled_ids:
-                            return
+                            return "synced"
                         unrouted_count = db.execute(
                             "SELECT count(*) FROM outbox WHERE channel_id='' AND COALESCE(routing_source, '') != 'legacy_env_cli'"
                         ).fetchone()[0]
                         if unrouted_count == 0:
-                            return
+                            return "synced"
             except sqlite3.Error:
                 pass
         with outbox_dispatch_lock(dbfile):
@@ -525,9 +629,10 @@ def sync_channel_routing_state_from_store(store: Store) -> None:
                         channel_hashes=channel_hashes,
                         synced_fingerprint=current_fp,
                         settings_dir_managed=True,
-                        old_enabled_ids=enabled_ids,
+                        old_enabled_ids=None,
                     )
                     db.commit()
+                    return "synced"
                 except Exception:
                     if db.in_transaction:
                         db.rollback()
@@ -1262,9 +1367,11 @@ def create_app(directory=None, static_dir=None):
                     ensure_desktop_initialized(store)
                 return
             raise HTTPException(401, "桌面令牌无效")
+        with store.lock:
+            has_admin = "admin" in store.data
         cookie = request.cookies.get("monitor_session", "")
         try:
-            if store.cipher.decrypt(cookie.encode(), ttl=86400) != b"admin" or "admin" not in store.data:
+            if store.cipher.decrypt(cookie.encode(), ttl=86400) != b"admin" or not has_admin:
                 raise InvalidToken
         except (InvalidToken, ValueError):
             raise HTTPException(401, "请先登录管理后台") from None
@@ -1376,7 +1483,8 @@ def create_app(directory=None, static_dir=None):
         with app.state.attempt_lock:
             if not _record_login_attempt(app.state.attempts, ip, now):
                 raise HTTPException(429, "登录尝试过多，请 5 分钟后重试")
-        admin = app.state.store.data.get("admin")
+        with app.state.store.lock:
+            admin = app.state.store.data.get("admin")
         if (
             not isinstance(admin, dict)
             or not admin.get("hash")
