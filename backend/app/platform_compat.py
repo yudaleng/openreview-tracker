@@ -1383,9 +1383,11 @@ def _read_linux_proc_entry(pid: int) -> dict | None:
             return None
         raw_exe_link = os.readlink(f"/proc/{pid}/exe")
         exe_deleted = False
+        ambiguous_exe = False
+        stripped_exe_path: str | None = None
         if raw_exe_link.endswith(" (deleted)"):
             # Distinguish Linux kernel-deleted vnode (st_nlink == 0 or different inode from disk path)
-            # from a live file whose literal name ends with " (deleted)".
+            # from same-inode hard-link / literal " (deleted)" filename ambiguity.
             is_kernel_deleted = False
             try:
                 exe_st = os.stat(f"/proc/{pid}/exe")
@@ -1396,6 +1398,11 @@ def _read_linux_proc_entry(pid: int) -> dict | None:
                         disk_st = os.stat(raw_exe_link)
                         if (exe_st.st_dev, exe_st.st_ino) != (disk_st.st_dev, disk_st.st_ino):
                             is_kernel_deleted = True
+                        else:
+                            # Same (st_dev, st_ino) with st_nlink > 0: could be an unlinked original binary
+                            # with a remaining hard link named "<path> (deleted)", OR a live literal-suffix binary.
+                            ambiguous_exe = True
+                            stripped_exe_path = raw_exe_link[: -len(" (deleted)")]
                     except OSError:
                         is_kernel_deleted = True
             except OSError:
@@ -1423,6 +1430,8 @@ def _read_linux_proc_entry(pid: int) -> dict | None:
             "start_time": start_time,
             "exe_path": exe_path,
             "exe_deleted": exe_deleted,
+            "ambiguous_exe": ambiguous_exe,
+            "stripped_exe_path": stripped_exe_path,
             "argv": argv,
             "env": env,
         }
@@ -2443,6 +2452,50 @@ def cleanup_legacy_orphan_workers(
                     if bsd_o is None or bsd_o.get("ppid") == 1:
                         handled_pids.add(opid)
                         _record_alive(opid, str(ostart))
+
+        elif sys.platform.startswith("linux"):
+            # Fail-closed retention of Linux same-inode hard-link / literal " (deleted)" ambiguous
+            # same-DB worker candidates: NEVER signal them, and DO defer startup while alive so
+            # we never launch a competing worker alongside a hard-linked unlinked worker!
+            excluded_set = {os.getpid()} | {int(p) for p in exclude_pids if p}
+            norm_db = _normalize_compare_path(target_state_db, platform_name="linux")
+            norm_dir = _normalize_compare_path(target_data_dir, platform_name="linux")
+            norm_expected = _normalize_compare_path(expected_exe, platform_name="linux") if expected_exe else ""
+            for entry in entries:
+                if not isinstance(entry, dict) or not entry.get("ambiguous_exe"):
+                    continue
+                pid = entry.get("pid")
+                if (
+                    isinstance(pid, bool)
+                    or not isinstance(pid, int)
+                    or pid <= 1
+                    or pid in handled_pids
+                    or pid in excluded_set
+                    or entry.get("ppid") != 1
+                ):
+                    continue
+                stripped = str(entry.get("stripped_exe_path") or "").strip()
+                if not stripped:
+                    continue
+                if not is_exact_sidecar_worker_argv(
+                    entry.get("argv"),
+                    exe_path=stripped,
+                    expected_exe=expected_exe,
+                    platform_name="linux",
+                ):
+                    continue
+                start_time = entry.get("start_time")
+                env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+                argv_db = _normalize_compare_path(_extract_state_db_arg(entry.get("argv")), platform_name="linux")
+                env_db = _normalize_compare_path(env.get("STATE_DB"), platform_name="linux")
+                proc_db = argv_db or env_db
+                if proc_db and norm_db and proc_db != norm_db:
+                    _record_other_db(pid, start_time)
+                    continue
+                env_dir = _normalize_compare_path(env.get("MONITOR_SETTINGS_DIR"), platform_name="linux")
+                if (proc_db and norm_db and proc_db == norm_db) or (env_dir and norm_dir and env_dir == norm_dir):
+                    handled_pids.add(pid)
+                    _record_alive(pid, start_time)
 
     # Cross-round continuity: never drop previously confirmed same-DB survivors if this round's
     # scan timed out, returned empty, or transiently failed to read process metadata.
